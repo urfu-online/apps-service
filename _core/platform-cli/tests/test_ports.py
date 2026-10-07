@@ -11,7 +11,16 @@ from pathlib import Path
 import pytest
 
 from apps_platform.core import ports
-from apps_platform.core.models import ServiceCatalog, ServiceManifest, ServiceRef, Visibility
+from apps_platform.core.models import (
+    ContainerFact,
+    DependencyStatus,
+    ResourceRow,
+    ServiceCatalog,
+    ServiceManifest,
+    ServiceMatch,
+    ServiceRef,
+    Visibility,
+)
 
 #: Закрытый список портов ADR-002 — ровно 8, новых быть не может.
 EXPECTED_PORTS = frozenset(
@@ -53,8 +62,14 @@ class FakeServiceDiscovery:
 
 
 class FakeDockerReader:
-    def inspect(self, service: str) -> object:
-        return {"service": service}
+    def container_facts(self) -> list[object]:
+        return []
+
+    def service_stats(self, matches: list[object]) -> list[object]:
+        return []
+
+    def engine_info(self) -> object:
+        return None
 
 
 class FakeCaddyReader:
@@ -189,9 +204,27 @@ def test_serviceref_discovery_contract_signature() -> None:
     assert refs and all(isinstance(ref, ServiceRef) for ref in refs)
 
 
+def test_docker_reader_contract_signatures() -> None:
+    """DockerReader — контракт §5.1 (T4): container_facts / service_stats / engine_info.
+
+    ``service_stats`` принимает готовые ``ServiceMatch`` (сопоставление — домен T2):
+    адаптер не вычисляет сопоставление и не выдумывает ``ResourceRow.service``.
+    """
+    hints_facts = typing.get_type_hints(ports.DockerReader.container_facts)
+    assert hints_facts["return"] == list[ContainerFact]
+    hints_stats = typing.get_type_hints(ports.DockerReader.service_stats)
+    assert hints_stats["matches"] == list[ServiceMatch]
+    assert hints_stats["return"] == list[ResourceRow]
+    hints_info = typing.get_type_hints(ports.DockerReader.engine_info)
+    assert hints_info["return"] == DependencyStatus
+
+
 def test_stub_ports_docstrings_declare_phase() -> None:
-    """Каждая заготовка порта в docstring указывает фазу наполнения «наполняется в Pn»."""
-    stubs = EXPECTED_PORTS - {"ServiceDiscovery"}
+    """Каждая заготовка порта в docstring указывает фазу наполнения «наполняется в Pn».
+
+    ``DockerReader`` исключён: контракт §5.1 наполнен в P2 (T4).
+    """
+    stubs = EXPECTED_PORTS - {"ServiceDiscovery", "DockerReader"}
     for name in stubs:
         doc = inspect.getdoc(getattr(ports, name)) or ""
         assert "наполняется в P" in doc, f"{name}: в docstring нет фазы наполнения"

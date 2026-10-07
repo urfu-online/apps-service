@@ -89,7 +89,13 @@ class FakeDiscovery:
 
 
 class FakeDocker:
-    def inspect(self, service: str) -> object:
+    def container_facts(self) -> list[object]:
+        return []
+
+    def service_stats(self, matches: list[object]) -> list[object]:
+        return []
+
+    def engine_info(self) -> object:
         return None
 
 

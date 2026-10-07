@@ -1,0 +1,1163 @@
+[
+  {
+    "Id": "0101010101010101010101010101010101010101010101010101010101010101",
+    "Created": "2026-10-04T18:11:53.123456789Z",
+    "Path": "/docker-entrypoint.sh",
+    "Args": [
+      "run"
+    ],
+    "State": {
+      "Status": "running",
+      "Running": true,
+      "Paused": false,
+      "Restarting": false,
+      "OOMKilled": false,
+      "Dead": false,
+      "Pid": 20001,
+      "ExitCode": 0,
+      "Error": "",
+      "StartedAt": "2026-10-04T18:11:54Z",
+      "FinishedAt": "0001-01-01T00:00:00Z"
+    },
+    "RestartCount": 0,
+    "Driver": "overlay2",
+    "Platform": "linux",
+    "Image": "sha256:0101010101010101010101010101010101010101010101010101010101010101",
+    "ResolvConfPath": "/var/lib/docker/containers/0101010101010101010101010101010101010101010101010101010101010101/0101010101010101010101010101010101010101010101010101010101010101-resolv.conf",
+    "HostnamePath": "/var/lib/docker/containers/0101010101010101010101010101010101010101010101010101010101010101/0101010101010101010101010101010101010101010101010101010101010101-hostname",
+    "HostsPath": "/var/lib/docker/containers/0101010101010101010101010101010101010101010101010101010101010101/0101010101010101010101010101010101010101010101010101010101010101-hosts",
+    "LogPath": "/var/lib/docker/containers/0101010101010101010101010101010101010101010101010101010101010101/0101010101010101010101010101010101010101010101010101010101010101-json.log",
+    "Name": "/caddy-caddy-1",
+    "NetworkSettings": {
+      "Bridge": "",
+      "SandboxID": "01010101010101010101010101",
+      "Ports": {
+        "80/tcp": [
+          {
+            "HostIp": "0.0.0.0",
+            "HostPort": "80"
+          }
+        ],
+        "443/tcp": [
+          {
+            "HostIp": "0.0.0.0",
+            "HostPort": "443"
+          }
+        ]
+      },
+      "Networks": {
+        "platform_network": {
+          "IPAMConfig": null,
+          "Links": null,
+          "Aliases": null,
+          "MacAddress": "02:42:ac:12:00:02",
+          "DriverOpts": null,
+          "GwPriority": 0,
+          "NetworkID": "net01010101010101010101010101",
+          "EndpointID": "ep01010101010101010101010101",
+          "IPAddress": "172.18.0.2",
+          "IPPrefixLen": 16,
+          "IPv6Gateway": "",
+          "GlobalIPv6Address": "",
+          "GlobalIPv6PrefixLen": 0,
+          "DNSNames": [
+            "caddy-caddy-1",
+            "caddy",
+            "caddy"
+          ]
+        }
+      }
+    },
+    "Mounts": [],
+    "Config": {
+      "Hostname": "010101010101",
+      "Domainname": "",
+      "User": "",
+      "AttachStdin": false,
+      "Image": "caddy:2-alpine",
+      "Labels": {
+        "com.docker.compose.project": "caddy",
+        "com.docker.compose.service": "caddy",
+        "com.docker.compose.version": "5.0.0",
+        "com.docker.compose.config-hash": "0c9f2b7c4d5e6a81b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f6071829",
+        "com.docker.compose.project.config_files": "_core/caddy/docker-compose.yml",
+        "com.docker.compose.project.working_dir": "/apps/_core/caddy"
+      }
+    }
+  },
+  {
+    "Id": "0202020202020202020202020202020202020202020202020202020202020202",
+    "Created": "2026-10-04T18:11:53.123456789Z",
+    "Path": "/docker-entrypoint.sh",
+    "Args": [
+      "run"
+    ],
+    "State": {
+      "Status": "running",
+      "Running": true,
+      "Paused": false,
+      "Restarting": false,
+      "OOMKilled": false,
+      "Dead": false,
+      "Pid": 20002,
+      "ExitCode": 0,
+      "Error": "",
+      "StartedAt": "2026-10-04T18:11:54Z",
+      "FinishedAt": "0001-01-01T00:00:00Z"
+    },
+    "RestartCount": 0,
+    "Driver": "overlay2",
+    "Platform": "linux",
+    "Image": "sha256:0202020202020202020202020202020202020202020202020202020202020202",
+    "ResolvConfPath": "/var/lib/docker/containers/0202020202020202020202020202020202020202020202020202020202020202/0202020202020202020202020202020202020202020202020202020202020202-resolv.conf",
+    "HostnamePath": "/var/lib/docker/containers/0202020202020202020202020202020202020202020202020202020202020202/0202020202020202020202020202020202020202020202020202020202020202-hostname",
+    "HostsPath": "/var/lib/docker/containers/0202020202020202020202020202020202020202020202020202020202020202/0202020202020202020202020202020202020202020202020202020202020202-hosts",
+    "LogPath": "/var/lib/docker/containers/0202020202020202020202020202020202020202020202020202020202020202/0202020202020202020202020202020202020202020202020202020202020202-json.log",
+    "Name": "/master-master-1",
+    "NetworkSettings": {
+      "Bridge": "",
+      "SandboxID": "02020202020202020202020202",
+      "Ports": {
+        "8000/tcp": [
+          {
+            "HostIp": "0.0.0.0",
+            "HostPort": "8001"
+          }
+        ]
+      },
+      "Networks": {
+        "platform_network": {
+          "IPAMConfig": null,
+          "Links": null,
+          "Aliases": null,
+          "MacAddress": "02:42:ac:12:00:02",
+          "DriverOpts": null,
+          "GwPriority": 0,
+          "NetworkID": "net02020202020202020202020202",
+          "EndpointID": "ep02020202020202020202020202",
+          "IPAddress": "172.18.0.3",
+          "IPPrefixLen": 16,
+          "IPv6Gateway": "",
+          "GlobalIPv6Address": "",
+          "GlobalIPv6PrefixLen": 0,
+          "DNSNames": [
+            "master-master-1",
+            "master",
+            "master"
+          ]
+        }
+      }
+    },
+    "Mounts": [],
+    "Config": {
+      "Hostname": "020202020202",
+      "Domainname": "",
+      "User": "",
+      "AttachStdin": false,
+      "Image": "master:latest",
+      "Labels": {
+        "com.docker.compose.project": "master",
+        "com.docker.compose.service": "master",
+        "com.docker.compose.version": "5.0.0",
+        "com.docker.compose.config-hash": "0c9f2b7c4d5e6a81b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f6071829",
+        "com.docker.compose.project.config_files": "_core/master/docker-compose.yml",
+        "com.docker.compose.project.working_dir": "/apps/_core/master"
+      }
+    }
+  },
+  {
+    "Id": "0303030303030303030303030303030303030303030303030303030303030303",
+    "Created": "2026-10-04T18:11:53.123456789Z",
+    "Path": "/docker-entrypoint.sh",
+    "Args": [
+      "run"
+    ],
+    "State": {
+      "Status": "running",
+      "Running": true,
+      "Paused": false,
+      "Restarting": false,
+      "OOMKilled": false,
+      "Dead": false,
+      "Pid": 20003,
+      "ExitCode": 0,
+      "Error": "",
+      "StartedAt": "2026-10-04T18:11:54Z",
+      "FinishedAt": "0001-01-01T00:00:00Z",
+      "Health": {
+        "Status": "healthy",
+        "FailingStreak": 0,
+        "Log": [
+          {
+            "Start": "2026-10-06T10:00:00Z",
+            "End": "2026-10-06T10:00:01Z",
+            "ExitCode": 0,
+            "Output": "OK"
+          }
+        ]
+      }
+    },
+    "RestartCount": 0,
+    "Driver": "overlay2",
+    "Platform": "linux",
+    "Image": "sha256:0303030303030303030303030303030303030303030303030303030303030303",
+    "ResolvConfPath": "/var/lib/docker/containers/0303030303030303030303030303030303030303030303030303030303030303/0303030303030303030303030303030303030303030303030303030303030303-resolv.conf",
+    "HostnamePath": "/var/lib/docker/containers/0303030303030303030303030303030303030303030303030303030303030303/0303030303030303030303030303030303030303030303030303030303030303-hostname",
+    "HostsPath": "/var/lib/docker/containers/0303030303030303030303030303030303030303030303030303030303030303/0303030303030303030303030303030303030303030303030303030303030303-hosts",
+    "LogPath": "/var/lib/docker/containers/0303030303030303030303030303030303030303030303030303030303030303/0303030303030303030303030303030303030303030303030303030303030303-json.log",
+    "Name": "/support-zammad-web",
+    "NetworkSettings": {
+      "Bridge": "",
+      "SandboxID": "03030303030303030303030303",
+      "Ports": {},
+      "Networks": {
+        "platform_network": {
+          "IPAMConfig": null,
+          "Links": null,
+          "Aliases": null,
+          "MacAddress": "02:42:ac:12:00:02",
+          "DriverOpts": null,
+          "GwPriority": 0,
+          "NetworkID": "net03030303030303030303030303",
+          "EndpointID": "ep03030303030303030303030303",
+          "IPAddress": "172.18.0.4",
+          "IPPrefixLen": 16,
+          "IPv6Gateway": "",
+          "GlobalIPv6Address": "",
+          "GlobalIPv6PrefixLen": 0,
+          "DNSNames": [
+            "support-zammad-web",
+            "zammad-web",
+            "support"
+          ]
+        }
+      }
+    },
+    "Mounts": [],
+    "Config": {
+      "Hostname": "030303030303",
+      "Domainname": "",
+      "User": "",
+      "AttachStdin": false,
+      "Image": "zammad/zammad:6.4",
+      "Labels": {
+        "com.docker.compose.project": "support",
+        "com.docker.compose.service": "zammad-web",
+        "com.docker.compose.version": "5.0.0",
+        "com.docker.compose.config-hash": "0c9f2b7c4d5e6a81b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f6071829",
+        "com.docker.compose.project.config_files": "services/support/docker-compose.yml",
+        "com.docker.compose.project.working_dir": "/apps/services/support",
+        "platform.service": "support",
+        "platform.visibility": "public",
+        "platform.version": "1.4.2",
+        "platform.managed": "true"
+      }
+    }
+  },
+  {
+    "Id": "0404040404040404040404040404040404040404040404040404040404040404",
+    "Created": "2026-10-04T18:11:53.123456789Z",
+    "Path": "/docker-entrypoint.sh",
+    "Args": [
+      "run"
+    ],
+    "State": {
+      "Status": "running",
+      "Running": true,
+      "Paused": false,
+      "Restarting": false,
+      "OOMKilled": false,
+      "Dead": false,
+      "Pid": 20004,
+      "ExitCode": 0,
+      "Error": "",
+      "StartedAt": "2026-10-04T18:11:54Z",
+      "FinishedAt": "0001-01-01T00:00:00Z",
+      "Health": {
+        "Status": "healthy",
+        "FailingStreak": 0,
+        "Log": [
+          {
+            "Start": "2026-10-06T10:00:00Z",
+            "End": "2026-10-06T10:00:01Z",
+            "ExitCode": 0,
+            "Output": "OK"
+          }
+        ]
+      }
+    },
+    "RestartCount": 0,
+    "Driver": "overlay2",
+    "Platform": "linux",
+    "Image": "sha256:0404040404040404040404040404040404040404040404040404040404040404",
+    "ResolvConfPath": "/var/lib/docker/containers/0404040404040404040404040404040404040404040404040404040404040404/0404040404040404040404040404040404040404040404040404040404040404-resolv.conf",
+    "HostnamePath": "/var/lib/docker/containers/0404040404040404040404040404040404040404040404040404040404040404/0404040404040404040404040404040404040404040404040404040404040404-hostname",
+    "HostsPath": "/var/lib/docker/containers/0404040404040404040404040404040404040404040404040404040404040404/0404040404040404040404040404040404040404040404040404040404040404-hosts",
+    "LogPath": "/var/lib/docker/containers/0404040404040404040404040404040404040404040404040404040404040404/0404040404040404040404040404040404040404040404040404040404040404-json.log",
+    "Name": "/support-zammad-worker",
+    "NetworkSettings": {
+      "Bridge": "",
+      "SandboxID": "04040404040404040404040404",
+      "Ports": {},
+      "Networks": {
+        "platform_network": {
+          "IPAMConfig": null,
+          "Links": null,
+          "Aliases": null,
+          "MacAddress": "02:42:ac:12:00:02",
+          "DriverOpts": null,
+          "GwPriority": 0,
+          "NetworkID": "net04040404040404040404040404",
+          "EndpointID": "ep04040404040404040404040404",
+          "IPAddress": "172.18.0.5",
+          "IPPrefixLen": 16,
+          "IPv6Gateway": "",
+          "GlobalIPv6Address": "",
+          "GlobalIPv6PrefixLen": 0,
+          "DNSNames": [
+            "support-zammad-worker",
+            "zammad-worker",
+            "support"
+          ]
+        }
+      }
+    },
+    "Mounts": [],
+    "Config": {
+      "Hostname": "040404040404",
+      "Domainname": "",
+      "User": "",
+      "AttachStdin": false,
+      "Image": "zammad/zammad:6.4",
+      "Labels": {
+        "com.docker.compose.project": "support",
+        "com.docker.compose.service": "zammad-worker",
+        "com.docker.compose.version": "5.0.0",
+        "com.docker.compose.config-hash": "0c9f2b7c4d5e6a81b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f6071829",
+        "com.docker.compose.project.config_files": "/apps/services/support/docker-compose.yml",
+        "com.docker.compose.project.working_dir": "/apps/services/support"
+      }
+    }
+  },
+  {
+    "Id": "0505050505050505050505050505050505050505050505050505050505050505",
+    "Created": "2026-10-04T18:11:53.123456789Z",
+    "Path": "/docker-entrypoint.sh",
+    "Args": [
+      "run"
+    ],
+    "State": {
+      "Status": "running",
+      "Running": true,
+      "Paused": false,
+      "Restarting": false,
+      "OOMKilled": false,
+      "Dead": false,
+      "Pid": 20005,
+      "ExitCode": 0,
+      "Error": "",
+      "StartedAt": "2026-10-04T18:11:54Z",
+      "FinishedAt": "0001-01-01T00:00:00Z",
+      "Health": {
+        "Status": "healthy",
+        "FailingStreak": 0,
+        "Log": [
+          {
+            "Start": "2026-10-06T10:00:00Z",
+            "End": "2026-10-06T10:00:01Z",
+            "ExitCode": 0,
+            "Output": "OK"
+          }
+        ]
+      }
+    },
+    "RestartCount": 0,
+    "Driver": "overlay2",
+    "Platform": "linux",
+    "Image": "sha256:0505050505050505050505050505050505050505050505050505050505050505",
+    "ResolvConfPath": "/var/lib/docker/containers/0505050505050505050505050505050505050505050505050505050505050505/0505050505050505050505050505050505050505050505050505050505050505-resolv.conf",
+    "HostnamePath": "/var/lib/docker/containers/0505050505050505050505050505050505050505050505050505050505050505/0505050505050505050505050505050505050505050505050505050505050505-hostname",
+    "HostsPath": "/var/lib/docker/containers/0505050505050505050505050505050505050505050505050505050505050505/0505050505050505050505050505050505050505050505050505050505050505-hosts",
+    "LogPath": "/var/lib/docker/containers/0505050505050505050505050505050505050505050505050505050505050505/0505050505050505050505050505050505050505050505050505050505050505-json.log",
+    "Name": "/support-vk-bridge",
+    "NetworkSettings": {
+      "Bridge": "",
+      "SandboxID": "05050505050505050505050505",
+      "Ports": {},
+      "Networks": {
+        "platform_network": {
+          "IPAMConfig": null,
+          "Links": null,
+          "Aliases": null,
+          "MacAddress": "02:42:ac:12:00:02",
+          "DriverOpts": null,
+          "GwPriority": 0,
+          "NetworkID": "net05050505050505050505050505",
+          "EndpointID": "ep05050505050505050505050505",
+          "IPAddress": "172.18.0.6",
+          "IPPrefixLen": 16,
+          "IPv6Gateway": "",
+          "GlobalIPv6Address": "",
+          "GlobalIPv6PrefixLen": 0,
+          "DNSNames": [
+            "support-vk-bridge",
+            "vk-bridge",
+            "support"
+          ]
+        }
+      }
+    },
+    "Mounts": [],
+    "Config": {
+      "Hostname": "050505050505",
+      "Domainname": "",
+      "User": "",
+      "AttachStdin": false,
+      "Image": "vk-bridge:2.1",
+      "Labels": {
+        "com.docker.compose.project": "support",
+        "com.docker.compose.service": "vk-bridge",
+        "com.docker.compose.version": "5.0.0",
+        "com.docker.compose.config-hash": "0c9f2b7c4d5e6a81b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f6071829",
+        "com.docker.compose.project.config_files": "/apps/services/support/docker-compose.yml",
+        "com.docker.compose.project.working_dir": "/apps/services/support"
+      }
+    }
+  },
+  {
+    "Id": "0606060606060606060606060606060606060606060606060606060606060606",
+    "Created": "2026-10-04T18:11:53.123456789Z",
+    "Path": "/docker-entrypoint.sh",
+    "Args": [
+      "run"
+    ],
+    "State": {
+      "Status": "running",
+      "Running": true,
+      "Paused": false,
+      "Restarting": false,
+      "OOMKilled": false,
+      "Dead": false,
+      "Pid": 20006,
+      "ExitCode": 0,
+      "Error": "",
+      "StartedAt": "2026-10-04T18:11:54Z",
+      "FinishedAt": "0001-01-01T00:00:00Z",
+      "Health": {
+        "Status": "healthy",
+        "FailingStreak": 0,
+        "Log": [
+          {
+            "Start": "2026-10-06T10:00:00Z",
+            "End": "2026-10-06T10:00:01Z",
+            "ExitCode": 0,
+            "Output": "OK"
+          }
+        ]
+      }
+    },
+    "RestartCount": 0,
+    "Driver": "overlay2",
+    "Platform": "linux",
+    "Image": "sha256:0606060606060606060606060606060606060606060606060606060606060606",
+    "ResolvConfPath": "/var/lib/docker/containers/0606060606060606060606060606060606060606060606060606060606060606/0606060606060606060606060606060606060606060606060606060606060606-resolv.conf",
+    "HostnamePath": "/var/lib/docker/containers/0606060606060606060606060606060606060606060606060606060606060606/0606060606060606060606060606060606060606060606060606060606060606-hostname",
+    "HostsPath": "/var/lib/docker/containers/0606060606060606060606060606060606060606060606060606060606060606/0606060606060606060606060606060606060606060606060606060606060606-hosts",
+    "LogPath": "/var/lib/docker/containers/0606060606060606060606060606060606060606060606060606060606060606/0606060606060606060606060606060606060606060606060606060606060606-json.log",
+    "Name": "/support-postgres",
+    "NetworkSettings": {
+      "Bridge": "",
+      "SandboxID": "06060606060606060606060606",
+      "Ports": {},
+      "Networks": {
+        "platform_network": {
+          "IPAMConfig": null,
+          "Links": null,
+          "Aliases": null,
+          "MacAddress": "02:42:ac:12:00:02",
+          "DriverOpts": null,
+          "GwPriority": 0,
+          "NetworkID": "net06060606060606060606060606",
+          "EndpointID": "ep06060606060606060606060606",
+          "IPAddress": "172.18.0.7",
+          "IPPrefixLen": 16,
+          "IPv6Gateway": "",
+          "GlobalIPv6Address": "",
+          "GlobalIPv6PrefixLen": 0,
+          "DNSNames": [
+            "support-postgres",
+            "postgres",
+            "support"
+          ]
+        }
+      }
+    },
+    "Mounts": [],
+    "Config": {
+      "Hostname": "060606060606",
+      "Domainname": "",
+      "User": "",
+      "AttachStdin": false,
+      "Image": "postgres:16",
+      "Labels": {
+        "com.docker.compose.project": "support",
+        "com.docker.compose.service": "postgres",
+        "com.docker.compose.version": "5.0.0",
+        "com.docker.compose.config-hash": "0c9f2b7c4d5e6a81b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f6071829",
+        "com.docker.compose.project.config_files": "/apps/services/support/docker-compose.yml",
+        "com.docker.compose.project.working_dir": "/apps/services/support"
+      }
+    }
+  },
+  {
+    "Id": "0707070707070707070707070707070707070707070707070707070707070707",
+    "Created": "2026-10-04T18:11:53.123456789Z",
+    "Path": "/docker-entrypoint.sh",
+    "Args": [
+      "run"
+    ],
+    "State": {
+      "Status": "running",
+      "Running": true,
+      "Paused": false,
+      "Restarting": false,
+      "OOMKilled": false,
+      "Dead": false,
+      "Pid": 20007,
+      "ExitCode": 0,
+      "Error": "",
+      "StartedAt": "2026-10-04T18:11:54Z",
+      "FinishedAt": "0001-01-01T00:00:00Z",
+      "Health": {
+        "Status": "healthy",
+        "FailingStreak": 0,
+        "Log": [
+          {
+            "Start": "2026-10-06T10:00:00Z",
+            "End": "2026-10-06T10:00:01Z",
+            "ExitCode": 0,
+            "Output": "OK"
+          }
+        ]
+      }
+    },
+    "RestartCount": 1,
+    "Driver": "overlay2",
+    "Platform": "linux",
+    "Image": "sha256:0707070707070707070707070707070707070707070707070707070707070707",
+    "ResolvConfPath": "/var/lib/docker/containers/0707070707070707070707070707070707070707070707070707070707070707/0707070707070707070707070707070707070707070707070707070707070707-resolv.conf",
+    "HostnamePath": "/var/lib/docker/containers/0707070707070707070707070707070707070707070707070707070707070707/0707070707070707070707070707070707070707070707070707070707070707-hostname",
+    "HostsPath": "/var/lib/docker/containers/0707070707070707070707070707070707070707070707070707070707070707/0707070707070707070707070707070707070707070707070707070707070707-hosts",
+    "LogPath": "/var/lib/docker/containers/0707070707070707070707070707070707070707070707070707070707070707/0707070707070707070707070707070707070707070707070707070707070707-json.log",
+    "Name": "/support-redis",
+    "NetworkSettings": {
+      "Bridge": "",
+      "SandboxID": "07070707070707070707070707",
+      "Ports": {},
+      "Networks": {
+        "platform_network": {
+          "IPAMConfig": null,
+          "Links": null,
+          "Aliases": null,
+          "MacAddress": "02:42:ac:12:00:02",
+          "DriverOpts": null,
+          "GwPriority": 0,
+          "NetworkID": "net07070707070707070707070707",
+          "EndpointID": "ep07070707070707070707070707",
+          "IPAddress": "172.18.0.8",
+          "IPPrefixLen": 16,
+          "IPv6Gateway": "",
+          "GlobalIPv6Address": "",
+          "GlobalIPv6PrefixLen": 0,
+          "DNSNames": [
+            "support-redis",
+            "redis",
+            "support"
+          ]
+        }
+      }
+    },
+    "Mounts": [],
+    "Config": {
+      "Hostname": "070707070707",
+      "Domainname": "",
+      "User": "",
+      "AttachStdin": false,
+      "Image": "redis:7",
+      "Labels": {
+        "com.docker.compose.project": "support",
+        "com.docker.compose.service": "redis",
+        "com.docker.compose.version": "5.0.0",
+        "com.docker.compose.config-hash": "0c9f2b7c4d5e6a81b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f6071829",
+        "com.docker.compose.project.config_files": "/apps/services/support/docker-compose.yml",
+        "com.docker.compose.project.working_dir": "/apps/services/support"
+      }
+    }
+  },
+  {
+    "Id": "0808080808080808080808080808080808080808080808080808080808080808",
+    "Created": "2026-10-04T18:11:53.123456789Z",
+    "Path": "/docker-entrypoint.sh",
+    "Args": [
+      "run"
+    ],
+    "State": {
+      "Status": "running",
+      "Running": true,
+      "Paused": false,
+      "Restarting": false,
+      "OOMKilled": false,
+      "Dead": false,
+      "Pid": 20008,
+      "ExitCode": 0,
+      "Error": "",
+      "StartedAt": "2026-10-04T18:11:54Z",
+      "FinishedAt": "0001-01-01T00:00:00Z",
+      "Health": {
+        "Status": "healthy",
+        "FailingStreak": 0,
+        "Log": [
+          {
+            "Start": "2026-10-06T10:00:00Z",
+            "End": "2026-10-06T10:00:01Z",
+            "ExitCode": 0,
+            "Output": "OK"
+          }
+        ]
+      }
+    },
+    "RestartCount": 2,
+    "Driver": "overlay2",
+    "Platform": "linux",
+    "Image": "sha256:0808080808080808080808080808080808080808080808080808080808080808",
+    "ResolvConfPath": "/var/lib/docker/containers/0808080808080808080808080808080808080808080808080808080808080808/0808080808080808080808080808080808080808080808080808080808080808-resolv.conf",
+    "HostnamePath": "/var/lib/docker/containers/0808080808080808080808080808080808080808080808080808080808080808/0808080808080808080808080808080808080808080808080808080808080808-hostname",
+    "HostsPath": "/var/lib/docker/containers/0808080808080808080808080808080808080808080808080808080808080808/0808080808080808080808080808080808080808080808080808080808080808-hosts",
+    "LogPath": "/var/lib/docker/containers/0808080808080808080808080808080808080808080808080808080808080808/0808080808080808080808080808080808080808080808080808080808080808-json.log",
+    "Name": "/support-elasticsearch",
+    "NetworkSettings": {
+      "Bridge": "",
+      "SandboxID": "08080808080808080808080808",
+      "Ports": {},
+      "Networks": {
+        "platform_network": {
+          "IPAMConfig": null,
+          "Links": null,
+          "Aliases": null,
+          "MacAddress": "02:42:ac:12:00:02",
+          "DriverOpts": null,
+          "GwPriority": 0,
+          "NetworkID": "net08080808080808080808080808",
+          "EndpointID": "ep08080808080808080808080808",
+          "IPAddress": "172.18.0.9",
+          "IPPrefixLen": 16,
+          "IPv6Gateway": "",
+          "GlobalIPv6Address": "",
+          "GlobalIPv6PrefixLen": 0,
+          "DNSNames": [
+            "support-elasticsearch",
+            "elasticsearch",
+            "support"
+          ]
+        }
+      }
+    },
+    "Mounts": [],
+    "Config": {
+      "Hostname": "080808080808",
+      "Domainname": "",
+      "User": "",
+      "AttachStdin": false,
+      "Image": "elasticsearch:8.15",
+      "Labels": {
+        "com.docker.compose.project": "support",
+        "com.docker.compose.service": "elasticsearch",
+        "com.docker.compose.version": "5.0.0",
+        "com.docker.compose.config-hash": "0c9f2b7c4d5e6a81b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f6071829",
+        "com.docker.compose.project.config_files": "/apps/services/support/docker-compose.yml",
+        "com.docker.compose.project.working_dir": "/apps/services/support"
+      }
+    }
+  },
+  {
+    "Id": "0909090909090909090909090909090909090909090909090909090909090909",
+    "Created": "2026-10-04T18:11:53.123456789Z",
+    "Path": "/docker-entrypoint.sh",
+    "Args": [
+      "run"
+    ],
+    "State": {
+      "Status": "running",
+      "Running": true,
+      "Paused": false,
+      "Restarting": false,
+      "OOMKilled": false,
+      "Dead": false,
+      "Pid": 20009,
+      "ExitCode": 0,
+      "Error": "",
+      "StartedAt": "2026-10-04T18:11:54Z",
+      "FinishedAt": "0001-01-01T00:00:00Z"
+    },
+    "RestartCount": 0,
+    "Driver": "overlay2",
+    "Platform": "linux",
+    "Image": "sha256:0909090909090909090909090909090909090909090909090909090909090909",
+    "ResolvConfPath": "/var/lib/docker/containers/0909090909090909090909090909090909090909090909090909090909090909/0909090909090909090909090909090909090909090909090909090909090909-resolv.conf",
+    "HostnamePath": "/var/lib/docker/containers/0909090909090909090909090909090909090909090909090909090909090909/0909090909090909090909090909090909090909090909090909090909090909-hostname",
+    "HostsPath": "/var/lib/docker/containers/0909090909090909090909090909090909090909090909090909090909090909/0909090909090909090909090909090909090909090909090909090909090909-hosts",
+    "LogPath": "/var/lib/docker/containers/0909090909090909090909090909090909090909090909090909090909090909/0909090909090909090909090909090909090909090909090909090909090909-json.log",
+    "Name": "/urfu_forms_backend",
+    "NetworkSettings": {
+      "Bridge": "",
+      "SandboxID": "09090909090909090909090909",
+      "Ports": {},
+      "Networks": {
+        "urfu-forms_internal": {
+          "IPAMConfig": null,
+          "Links": null,
+          "Aliases": null,
+          "MacAddress": "02:42:ac:12:00:02",
+          "DriverOpts": null,
+          "GwPriority": 0,
+          "NetworkID": "net09090909090909090909090909",
+          "EndpointID": "ep09090909090909090909090909",
+          "IPAddress": "172.20.0.2",
+          "IPPrefixLen": 16,
+          "IPv6Gateway": "",
+          "GlobalIPv6Address": "",
+          "GlobalIPv6PrefixLen": 0,
+          "DNSNames": [
+            "urfu_forms_backend",
+            "backend",
+            "urfu-forms"
+          ]
+        }
+      }
+    },
+    "Mounts": [],
+    "Config": {
+      "Hostname": "090909090909",
+      "Domainname": "",
+      "User": "",
+      "AttachStdin": false,
+      "Image": "urfu-forms-backend:1.2",
+      "Labels": {
+        "com.docker.compose.project": "urfu-forms",
+        "com.docker.compose.service": "backend",
+        "com.docker.compose.version": "5.0.0",
+        "com.docker.compose.config-hash": "0c9f2b7c4d5e6a81b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f6071829",
+        "com.docker.compose.project.config_files": "services/urfu-forms/docker-compose.yml",
+        "com.docker.compose.project.working_dir": "/apps/services/urfu-forms",
+        "platform.service": "urfu-forms",
+        "platform.visibility": "public",
+        "platform.version": "1.4.2",
+        "platform.managed": "true"
+      }
+    }
+  },
+  {
+    "Id": "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+    "Created": "2026-10-04T18:11:53.123456789Z",
+    "Path": "/docker-entrypoint.sh",
+    "Args": [
+      "run"
+    ],
+    "State": {
+      "Status": "running",
+      "Running": true,
+      "Paused": false,
+      "Restarting": false,
+      "OOMKilled": false,
+      "Dead": false,
+      "Pid": 20010,
+      "ExitCode": 0,
+      "Error": "",
+      "StartedAt": "2026-10-04T18:11:54Z",
+      "FinishedAt": "0001-01-01T00:00:00Z"
+    },
+    "RestartCount": 0,
+    "Driver": "overlay2",
+    "Platform": "linux",
+    "Image": "sha256:0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+    "ResolvConfPath": "/var/lib/docker/containers/0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a/0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a-resolv.conf",
+    "HostnamePath": "/var/lib/docker/containers/0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a/0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a-hostname",
+    "HostsPath": "/var/lib/docker/containers/0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a/0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a-hosts",
+    "LogPath": "/var/lib/docker/containers/0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a/0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a-json.log",
+    "Name": "/urfu-forms-frontend-1",
+    "NetworkSettings": {
+      "Bridge": "",
+      "SandboxID": "0a0a0a0a0a0a0a0a0a0a0a0a0a",
+      "Ports": {},
+      "Networks": {
+        "platform_network": {
+          "IPAMConfig": null,
+          "Links": null,
+          "Aliases": null,
+          "MacAddress": "02:42:ac:12:00:02",
+          "DriverOpts": null,
+          "GwPriority": 0,
+          "NetworkID": "net0a0a0a0a0a0a0a0a0a0a0a0a0a",
+          "EndpointID": "ep0a0a0a0a0a0a0a0a0a0a0a0a0a",
+          "IPAddress": "172.18.0.10",
+          "IPPrefixLen": 16,
+          "IPv6Gateway": "",
+          "GlobalIPv6Address": "",
+          "GlobalIPv6PrefixLen": 0,
+          "DNSNames": [
+            "urfu-forms-frontend-1",
+            "frontend",
+            "urfu-forms"
+          ]
+        },
+        "urfu-forms_internal": {
+          "IPAMConfig": null,
+          "Links": null,
+          "Aliases": null,
+          "MacAddress": "02:42:ac:12:00:02",
+          "DriverOpts": null,
+          "GwPriority": 0,
+          "NetworkID": "net0a0a0a0a0a0a0a0a0a0a0a0a0a",
+          "EndpointID": "ep0a0a0a0a0a0a0a0a0a0a0a0a0a",
+          "IPAddress": "172.20.0.3",
+          "IPPrefixLen": 16,
+          "IPv6Gateway": "",
+          "GlobalIPv6Address": "",
+          "GlobalIPv6PrefixLen": 0,
+          "DNSNames": [
+            "urfu-forms-frontend-1",
+            "frontend",
+            "urfu-forms"
+          ]
+        }
+      }
+    },
+    "Mounts": [],
+    "Config": {
+      "Hostname": "0a0a0a0a0a0a",
+      "Domainname": "",
+      "User": "",
+      "AttachStdin": false,
+      "Image": "urfu-forms-frontend:1.2",
+      "Labels": {
+        "com.docker.compose.project": "urfu-forms",
+        "com.docker.compose.service": "frontend",
+        "com.docker.compose.version": "5.0.0",
+        "com.docker.compose.config-hash": "0c9f2b7c4d5e6a81b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f6071829",
+        "com.docker.compose.project.config_files": "/apps/services/urfu-forms/docker-compose.yml",
+        "com.docker.compose.project.working_dir": "/apps/services/urfu-forms",
+        "platform.service": "urfu-forms",
+        "platform.visibility": "public",
+        "platform.version": "1.4.2",
+        "platform.managed": "true"
+      }
+    }
+  },
+  {
+    "Id": "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b",
+    "Created": "2026-10-04T18:11:53.123456789Z",
+    "Path": "/docker-entrypoint.sh",
+    "Args": [
+      "run"
+    ],
+    "State": {
+      "Status": "running",
+      "Running": true,
+      "Paused": false,
+      "Restarting": false,
+      "OOMKilled": false,
+      "Dead": false,
+      "Pid": 20011,
+      "ExitCode": 0,
+      "Error": "",
+      "StartedAt": "2026-10-04T18:11:54Z",
+      "FinishedAt": "0001-01-01T00:00:00Z"
+    },
+    "RestartCount": 0,
+    "Driver": "overlay2",
+    "Platform": "linux",
+    "Image": "sha256:0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b",
+    "ResolvConfPath": "/var/lib/docker/containers/0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b/0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b-resolv.conf",
+    "HostnamePath": "/var/lib/docker/containers/0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b/0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b-hostname",
+    "HostsPath": "/var/lib/docker/containers/0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b/0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b-hosts",
+    "LogPath": "/var/lib/docker/containers/0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b/0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b-json.log",
+    "Name": "/urfu-forms-postgres-1",
+    "NetworkSettings": {
+      "Bridge": "",
+      "SandboxID": "0b0b0b0b0b0b0b0b0b0b0b0b0b",
+      "Ports": {},
+      "Networks": {
+        "urfu-forms_internal": {
+          "IPAMConfig": null,
+          "Links": null,
+          "Aliases": null,
+          "MacAddress": "02:42:ac:12:00:02",
+          "DriverOpts": null,
+          "GwPriority": 0,
+          "NetworkID": "net0b0b0b0b0b0b0b0b0b0b0b0b0b",
+          "EndpointID": "ep0b0b0b0b0b0b0b0b0b0b0b0b0b",
+          "IPAddress": "172.20.0.4",
+          "IPPrefixLen": 16,
+          "IPv6Gateway": "",
+          "GlobalIPv6Address": "",
+          "GlobalIPv6PrefixLen": 0,
+          "DNSNames": [
+            "urfu-forms-postgres-1",
+            "postgres",
+            "urfu-forms"
+          ]
+        }
+      }
+    },
+    "Mounts": [],
+    "Config": {
+      "Hostname": "0b0b0b0b0b0b",
+      "Domainname": "",
+      "User": "",
+      "AttachStdin": false,
+      "Image": "postgres:16",
+      "Labels": {
+        "com.docker.compose.project": "urfu-forms",
+        "com.docker.compose.service": "postgres",
+        "com.docker.compose.version": "5.0.0",
+        "com.docker.compose.config-hash": "0c9f2b7c4d5e6a81b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f6071829",
+        "com.docker.compose.project.config_files": "/apps/services/urfu-forms/docker-compose.yml",
+        "com.docker.compose.project.working_dir": "/apps/services/urfu-forms",
+        "platform.service": "urfu-forms",
+        "platform.visibility": "public",
+        "platform.version": "1.4.2",
+        "platform.managed": "true"
+      }
+    }
+  },
+  {
+    "Id": "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c",
+    "Created": "2026-10-04T18:11:53.123456789Z",
+    "Path": "/docker-entrypoint.sh",
+    "Args": [
+      "run"
+    ],
+    "State": {
+      "Status": "running",
+      "Running": true,
+      "Paused": false,
+      "Restarting": false,
+      "OOMKilled": false,
+      "Dead": false,
+      "Pid": 20012,
+      "ExitCode": 0,
+      "Error": "",
+      "StartedAt": "2026-10-04T18:11:54Z",
+      "FinishedAt": "0001-01-01T00:00:00Z"
+    },
+    "RestartCount": 0,
+    "Driver": "overlay2",
+    "Platform": "linux",
+    "Image": "sha256:0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c",
+    "ResolvConfPath": "/var/lib/docker/containers/0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c/0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c-resolv.conf",
+    "HostnamePath": "/var/lib/docker/containers/0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c/0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c-hostname",
+    "HostsPath": "/var/lib/docker/containers/0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c/0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c-hosts",
+    "LogPath": "/var/lib/docker/containers/0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c/0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c-json.log",
+    "Name": "/course-archive-explorer-frontend-1",
+    "NetworkSettings": {
+      "Bridge": "",
+      "SandboxID": "0c0c0c0c0c0c0c0c0c0c0c0c0c",
+      "Ports": {},
+      "Networks": {
+        "platform_network": {
+          "IPAMConfig": null,
+          "Links": null,
+          "Aliases": null,
+          "MacAddress": "02:42:ac:12:00:02",
+          "DriverOpts": null,
+          "GwPriority": 0,
+          "NetworkID": "net0c0c0c0c0c0c0c0c0c0c0c0c0c",
+          "EndpointID": "ep0c0c0c0c0c0c0c0c0c0c0c0c0c",
+          "IPAddress": "172.18.0.11",
+          "IPPrefixLen": 16,
+          "IPv6Gateway": "",
+          "GlobalIPv6Address": "",
+          "GlobalIPv6PrefixLen": 0,
+          "DNSNames": [
+            "course-archive-explorer-frontend-1",
+            "frontend",
+            "course-archive-explorer"
+          ]
+        }
+      }
+    },
+    "Mounts": [],
+    "Config": {
+      "Hostname": "0c0c0c0c0c0c",
+      "Domainname": "",
+      "User": "",
+      "AttachStdin": false,
+      "Image": "course-archive-frontend:0.9",
+      "Labels": {
+        "com.docker.compose.project": "course-archive-explorer",
+        "com.docker.compose.service": "frontend",
+        "com.docker.compose.version": "5.0.0",
+        "com.docker.compose.config-hash": "0c9f2b7c4d5e6a81b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f6071829",
+        "com.docker.compose.project.config_files": "services/course-archive-explorer/docker-compose.yml",
+        "com.docker.compose.project.working_dir": "/apps/services/course-archive-explorer"
+      }
+    }
+  },
+  {
+    "Id": "0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d",
+    "Created": "2026-10-04T18:11:53.123456789Z",
+    "Path": "/docker-entrypoint.sh",
+    "Args": [
+      "run"
+    ],
+    "State": {
+      "Status": "running",
+      "Running": true,
+      "Paused": false,
+      "Restarting": false,
+      "OOMKilled": false,
+      "Dead": false,
+      "Pid": 20013,
+      "ExitCode": 0,
+      "Error": "",
+      "StartedAt": "2026-10-04T18:11:54Z",
+      "FinishedAt": "0001-01-01T00:00:00Z"
+    },
+    "RestartCount": 0,
+    "Driver": "overlay2",
+    "Platform": "linux",
+    "Image": "sha256:0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d",
+    "ResolvConfPath": "/var/lib/docker/containers/0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d/0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d-resolv.conf",
+    "HostnamePath": "/var/lib/docker/containers/0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d/0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d-hostname",
+    "HostsPath": "/var/lib/docker/containers/0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d/0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d-hosts",
+    "LogPath": "/var/lib/docker/containers/0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d/0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d-json.log",
+    "Name": "/course-archive-explorer-backend-1",
+    "NetworkSettings": {
+      "Bridge": "",
+      "SandboxID": "0d0d0d0d0d0d0d0d0d0d0d0d0d",
+      "Ports": {
+        "8080/tcp": [
+          {
+            "HostIp": "0.0.0.0",
+            "HostPort": "32768"
+          }
+        ]
+      },
+      "Networks": {
+        "platform_network": {
+          "IPAMConfig": null,
+          "Links": null,
+          "Aliases": null,
+          "MacAddress": "02:42:ac:12:00:02",
+          "DriverOpts": null,
+          "GwPriority": 0,
+          "NetworkID": "net0d0d0d0d0d0d0d0d0d0d0d0d0d",
+          "EndpointID": "ep0d0d0d0d0d0d0d0d0d0d0d0d0d",
+          "IPAddress": "172.18.0.12",
+          "IPPrefixLen": 16,
+          "IPv6Gateway": "",
+          "GlobalIPv6Address": "",
+          "GlobalIPv6PrefixLen": 0,
+          "DNSNames": [
+            "course-archive-explorer-backend-1",
+            "backend",
+            "course-archive-explorer"
+          ]
+        }
+      }
+    },
+    "Mounts": [],
+    "Config": {
+      "Hostname": "0d0d0d0d0d0d",
+      "Domainname": "",
+      "User": "",
+      "AttachStdin": false,
+      "Image": "course-archive-backend:0.9",
+      "Labels": {
+        "com.docker.compose.project": "course-archive-explorer",
+        "com.docker.compose.service": "backend",
+        "com.docker.compose.version": "5.0.0",
+        "com.docker.compose.config-hash": "0c9f2b7c4d5e6a81b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f6071829",
+        "com.docker.compose.project.config_files": "/apps/services/course-archive-explorer/docker-compose.yml",
+        "com.docker.compose.project.working_dir": "/apps/services/course-archive-explorer"
+      }
+    }
+  },
+  {
+    "Id": "0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e",
+    "Created": "2026-10-04T18:11:53.123456789Z",
+    "Path": "/docker-entrypoint.sh",
+    "Args": [
+      "run"
+    ],
+    "State": {
+      "Status": "running",
+      "Running": true,
+      "Paused": false,
+      "Restarting": false,
+      "OOMKilled": false,
+      "Dead": false,
+      "Pid": 20014,
+      "ExitCode": 0,
+      "Error": "",
+      "StartedAt": "2026-10-04T18:11:54Z",
+      "FinishedAt": "0001-01-01T00:00:00Z"
+    },
+    "RestartCount": 0,
+    "Driver": "overlay2",
+    "Platform": "linux",
+    "Image": "sha256:0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e",
+    "ResolvConfPath": "/var/lib/docker/containers/0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e/0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e-resolv.conf",
+    "HostnamePath": "/var/lib/docker/containers/0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e/0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e-hostname",
+    "HostsPath": "/var/lib/docker/containers/0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e/0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e-hosts",
+    "LogPath": "/var/lib/docker/containers/0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e/0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e-json.log",
+    "Name": "/imap-proxy",
+    "NetworkSettings": {
+      "Bridge": "",
+      "SandboxID": "0e0e0e0e0e0e0e0e0e0e0e0e0e",
+      "Ports": {},
+      "Networks": {
+        "platform_network": {
+          "IPAMConfig": null,
+          "Links": null,
+          "Aliases": null,
+          "MacAddress": "02:42:ac:12:00:02",
+          "DriverOpts": null,
+          "GwPriority": 0,
+          "NetworkID": "net0e0e0e0e0e0e0e0e0e0e0e0e0e",
+          "EndpointID": "ep0e0e0e0e0e0e0e0e0e0e0e0e0e",
+          "IPAddress": "172.18.0.13",
+          "IPPrefixLen": 16,
+          "IPv6Gateway": "",
+          "GlobalIPv6Address": "",
+          "GlobalIPv6PrefixLen": 0,
+          "DNSNames": [
+            "imap-proxy",
+            "imap-proxy",
+            "imap-proxy"
+          ]
+        }
+      }
+    },
+    "Mounts": [],
+    "Config": {
+      "Hostname": "0e0e0e0e0e0e",
+      "Domainname": "",
+      "User": "",
+      "AttachStdin": false,
+      "Image": "imap-proxy:1.0",
+      "Labels": {
+        "com.docker.compose.project": "imap-proxy",
+        "com.docker.compose.service": "imap-proxy",
+        "com.docker.compose.version": "5.0.0",
+        "com.docker.compose.config-hash": "0c9f2b7c4d5e6a81b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f6071829",
+        "com.docker.compose.project.config_files": "services/imap-proxy/docker-compose.yml",
+        "com.docker.compose.project.working_dir": "/apps/services/imap-proxy",
+        "platform.service": "imap-proxy",
+        "platform.visibility": "internal",
+        "platform.version": "1.4.2",
+        "platform.managed": "true"
+      }
+    }
+  }
+]

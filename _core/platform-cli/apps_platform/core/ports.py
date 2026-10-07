@@ -9,7 +9,7 @@ ADR-ревью; новые методы появляются в существу
 Список (таблица §4 tech spec P1):
 
 1. ``ServiceDiscovery``  — полный контракт P2 (манифесты/каталог), адаптер ``sources/filesystem.py``;
-2. ``DockerReader``      — заготовка, адаптер ``sources/docker.py``;
+2. ``DockerReader``      — контракт P2 (T4), адаптер ``sources/docker.py``;
 3. ``CaddyReader``       — заготовка, адаптер ``sources/caddy.py``;
 4. ``MasterGateway``     — заготовка, адаптер ``sources/master.py``;
 5. ``HealthProber``      — заготовка, адаптер ``sources/probe.py``;
@@ -26,7 +26,15 @@ from __future__ import annotations
 
 from typing import Protocol, runtime_checkable
 
-from .models import ServiceCatalog, ServiceManifest, ServiceRef
+from .models import (
+    ContainerFact,
+    DependencyStatus,
+    ResourceRow,
+    ServiceCatalog,
+    ServiceManifest,
+    ServiceMatch,
+    ServiceRef,
+)
 
 
 @runtime_checkable
@@ -58,12 +66,27 @@ class ServiceDiscovery(Protocol):
 
 @runtime_checkable
 class DockerReader(Protocol):
-    """Порт чтения состояния Docker: адаптер ``sources/docker.py`` (обёртка над ``service_inspection``).
+    """Порт чтения состояния Docker: адаптер ``sources/docker.py`` (T4, P2).
 
-    Заготовка: наполняется в P2/P4 (статусы, inspect — P2; stats, logs — P4).
+    Контракт §5.1 tech spec P2: пакетный сбор фактов контейнеров, stats
+    секции ``resources``, статус движка для ``info``. Сопоставление
+    «сервис ↔ контейнеры» (§11.6.1) — домен ``core/matching`` (T2), не порт:
+    ``service_stats`` получает готовые ``ServiceMatch``, а ``ResourceRow.service``
+    адаптер не выдумывает (§14.1 «ничего не выдумывать»). Мутации
+    (up/down/logs) — P3/P4, в порт не входят.
     """
 
-    def inspect(self, service: str) -> object: ...
+    def container_facts(self) -> list[ContainerFact]:
+        """Факты всех контейнеров одним батчем (``docker ps`` + один ``inspect`` + ``stats``)."""
+        ...
+
+    def service_stats(self, matches: list[ServiceMatch]) -> list[ResourceRow]:
+        """Строка ресурсов на каждый контейнер каждого сопоставления (регрессия §11.6.3⁵)."""
+        ...
+
+    def engine_info(self) -> DependencyStatus:
+        """Статус Docker Engine для ``info``: недоступность — в отчёте, не исключением."""
+        ...
 
 
 @runtime_checkable
