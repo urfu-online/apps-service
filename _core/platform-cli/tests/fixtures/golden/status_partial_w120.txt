@@ -1,0 +1,15 @@
+Платформа: 1 из 2 сервисов работает, 1 требует внимания   [fs+docker, 0.9s]
+
+  SERVICE     VIS       STATUS      ROUTING / URL
+  api         public    ● running   https://api.example.test
+  imap-proxy  internal  ◐ degraded  (порт-сервис, HTTP-роутинга нет)
+
+Health (прямая проба, кэш Master; проверено 10s назад)
+  api  ? unknown
+
+Problems (1)
+  ⚠ web: поле routing отсутствует; задайте routing: none, если сервис без HTTP-роутинга
+
+Несобрано: resources (docker stats недоступен)
+Несобрано: backups (connection refused)
+Сводка: 1 проблема у 1 сервиса → platform2 diag validate

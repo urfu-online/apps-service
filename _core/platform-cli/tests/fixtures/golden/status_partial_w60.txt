@@ -1,0 +1,12 @@
+Платформа: 1 из 2 сервисов работает, 1 требует внимания   [fs+docker, 0.9s]
+
+  NAME        VIS       STATUS      HEALTH            AGE
+  api         public    ● running   health ? unknown  10s назад
+  imap-proxy  internal  ◐ degraded
+
+Problems (1)
+  ⚠ web: поле routing отсутствует; задайте routing: none, если сервис без HTTP-роутинга
+
+Несобрано: resources (docker stats недоступен)
+Несобрано: backups (connection refused)
+Сводка: 1 проблема у 1 сервиса → platform2 diag validate

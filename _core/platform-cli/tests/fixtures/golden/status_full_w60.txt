@@ -1,0 +1,14 @@
+Платформа: 2 из 4 сервисов работают, 2 требуют внимания   [fs+docker+caddy+probe, 1.4s]
+
+  NAME        VIS       STATUS     HEALTH                           AGE
+  api         public    ● running  health ✘ failing, падает 12 мин  10s назад
+  web         public    ● running  health ✔ ok                      10s назад
+  imap-proxy  internal  ● running  health не настроен
+  legacy      public    ○ exited
+
+Problems (2)
+  ✘ legacy: visibility=public, но сервис лежит в services/internal/
+  ✘ api: контейнер 'api-web' не в platform_network (сети: default)
+
+Несобрано: backups (Master API недоступен)
+Сводка: 2 проблемы у 2 сервисов → platform2 diag validate
