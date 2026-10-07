@@ -300,6 +300,11 @@ class TestBuildContext:
         assert ctx.deadline_policy == DeadlinePolicy(budget_s=5.0)
 
 
+#: Заглушки §7.5, реализованные как настоящие команды в P2 (``status``, T9):
+#: перезаписывают одноимённую скрытую заглушку и видны в ``platform2 --help``.
+IMPLEMENTED_STUBS: frozenset[str] = frozenset({"status"})
+
+
 class TestBoundary:
     """Exception boundary: каналы, exit-коды из реестра §12.4, скрытые заглушки."""
 
@@ -330,16 +335,20 @@ class TestBoundary:
             for line in output.splitlines()
             if any(ch.isalnum() for ch in line)
         }
-        assert set(LEGACY_MOVES) & first_tokens == set()
+        assert (set(LEGACY_MOVES) - IMPLEMENTED_STUBS) & first_tokens == set()
+        assert IMPLEMENTED_STUBS.issubset(first_tokens)
 
-    def test_all_nine_stubs_registered_hidden(self) -> None:
+    def test_hidden_stubs_registered_hidden(self) -> None:
         group = typer.main.get_command(create_app())
         assert isinstance(group, TyperGroup)
-        # Заглушки §7.5 регистрируются всегда; настоящие команды P2 (service/
-        # info, T10) добавляются аддитивно — множества команд только растут.
+        # Заглушки §7.5 регистрируются всегда; настоящие команды P2 добавляются
+        # аддитивно. Реализованные (``status`` T9) перезаписывают свою заглушку
+        # и видимы; оставшиеся восемь заглушек скрыты.
         assert set(LEGACY_MOVES) <= set(group.commands)
-        for name in LEGACY_MOVES:
+        for name in set(LEGACY_MOVES) - IMPLEMENTED_STUBS:
             assert group.commands[name].hidden is True
+        for name in IMPLEMENTED_STUBS:
+            assert group.commands[name].hidden is not True
 
     def test_stub_error_propagates_as_platform_error_not_frozen(self) -> None:
         """CliRunner: заглушка бросает PlatformError (не FrozenInstanceError, exit 2)."""

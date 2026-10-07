@@ -63,8 +63,9 @@ from tests.fixtures.support import (
     run_platform2,
 )
 
-#: Заглушки §7.5 — не должны появляться в ``platform2 --help``.
-STUB_NAMES: tuple[str, ...] = ("deploy", "stop", "restart", "logs", "backup", "new", "list", "reload", "status")
+#: Заглушки §7.5 — не должны появляться в ``platform2 --help``. ``status``
+#: исключён: в P2 (T9) он стал настоящей видимой командой, а не заглушкой.
+STUB_NAMES: tuple[str, ...] = ("deploy", "stop", "restart", "logs", "backup", "new", "list", "reload")
 
 #: Корень пакета этой рабочей копии: ``PYTHONPATH`` для subprocess-прогонов,
 #: чтобы установленный entry ``platform2`` брал код именно worktree (T10).

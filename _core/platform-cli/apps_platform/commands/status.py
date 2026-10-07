@@ -949,11 +949,11 @@ def register(app: typer.Typer, opts: GlobalOpts | None = None) -> None:
     """Регистрирует команду ``platform2 status``.
 
     Вызывается после заглушек §7.5: поздняя регистрация в Typer перезаписывает
-    дубль ``status``. Видимость остаётся скрытой (``hidden``) до обновления
-    P1-контракта help (§7.5: заглушки скрыты весь v2.x).
+    дубль ``status``. Так как ``status`` в P2 — настоящая команда (§7.2), она
+    **видима** в ``platform2 --help``; скрытыми остаются только заглушки §7.5.
     """
 
-    @app.command(name="status", hidden=True)
+    @app.command(name="status")
     def status(
         service: str | None = typer.Argument(None, metavar="SERVICE", help="Имя сервиса; без аргумента — все сервисы"),
         sections: str | None = typer.Option(
