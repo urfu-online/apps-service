@@ -335,7 +335,9 @@ class TestBoundary:
     def test_all_nine_stubs_registered_hidden(self) -> None:
         group = typer.main.get_command(create_app())
         assert isinstance(group, TyperGroup)
-        assert set(group.commands) == set(LEGACY_MOVES)
+        # Заглушки §7.5 регистрируются всегда; настоящие команды P2 (service/
+        # info, T10) добавляются аддитивно — множества команд только растут.
+        assert set(LEGACY_MOVES) <= set(group.commands)
         for name in LEGACY_MOVES:
             assert group.commands[name].hidden is True
 
