@@ -44,10 +44,12 @@ import threading
 import time
 from collections.abc import Callable, Mapping
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import pytest
+import requests
 import typer
 
 from apps_platform import legacy_cli
@@ -126,10 +128,10 @@ EXPECTED_MODULES = frozenset(
 FORBIDDEN_IMPORT_ROOTS = frozenset({"typer", "rich", "click"})
 
 #: Заготовки портов: тело метода → ``NotImplementedError``, docstring — фаза наполнения.
-#: ``DockerAdapter`` (T4) и ``ProbeAdapter`` (T6) исключены: порты наполнены в P2.
+#: ``DockerAdapter`` (T4), ``ProbeAdapter`` (T6) и ``MasterAdapter`` (T7) исключены:
+#: их порты наполнены в P2.
 STUB_CALLS = [
     (CaddyAdapter(), "routes", ()),
-    (MasterAdapter(), "info", ()),
     (CacheAdapter(), "get", ("key",)),
     (JournalAdapter(), "record", ("deployed svc",)),
     (LocksManager(), "acquire", ("global",)),
@@ -348,7 +350,6 @@ def test_skeleton_methods_raise_not_implemented(adapter: object, method: str, ar
     "adapter",
     [
         CaddyAdapter(),
-        MasterAdapter(),
         CacheAdapter(),
         JournalAdapter(),
         LocksManager(),
@@ -356,7 +357,7 @@ def test_skeleton_methods_raise_not_implemented(adapter: object, method: str, ar
     ids=lambda value: type(value).__name__,
 )
 def test_skeleton_docstrings_declare_phase(adapter: object) -> None:
-    """Docstring каждого скелета указывает фазу наполнения «наполняется(ются) в Pn» (DockerAdapter — T4, не скелет)."""
+    """Скелет указывает фазу наполнения «наполняется в Pn» (DockerAdapter — T4, MasterAdapter — T7)."""
     doc = inspect.getdoc(adapter) or ""
     assert re.search(r"наполн\w* в P\d", doc), f"{type(adapter).__name__}: в docstring нет фазы наполнения"
 
@@ -1526,3 +1527,344 @@ def test_t6_probe_is_read_only_and_carries_no_master_history() -> None:
 
     assert isinstance(result, HealthResult)
     assert result.history is None
+
+
+# --- T7: MasterGateway (requests, деградация §11.2, заглушка §11.6.4) -------------------------
+
+_T7_TOKEN = "t7-secret-token"
+
+
+class T7FakeResponse:
+    """Минимальный ответ ``requests`` для fake HTTP: status/headers/json."""
+
+    def __init__(self, status_code: int = 200, payload: object = None, headers: dict[str, str] | None = None) -> None:
+        self.status_code = status_code
+        self._payload = payload
+        self.headers = headers or {}
+
+    def json(self) -> object:
+        if self._payload is None:
+            raise ValueError("no json body")
+        return self._payload
+
+
+class T7FakeHTTP:
+    """Подмена ``requests.get``: суффикс пути → ответ; вызовы записываются, ретраи видны."""
+
+    def __init__(self, routes: dict[str, T7FakeResponse] | None = None, *, error: BaseException | None = None) -> None:
+        self.routes = routes or {}
+        self.error = error
+        self.calls: list[tuple[str, dict[str, object]]] = []
+
+    def __call__(self, url: str, **kwargs: object) -> T7FakeResponse:
+        self.calls.append((url, kwargs))
+        if self.error is not None:
+            raise self.error
+        for suffix, response in self.routes.items():
+            if url.endswith(suffix):
+                return response
+        return T7FakeResponse(404, {"detail": "not found"})
+
+
+def _t7_config(*, token: str | None = _T7_TOKEN, url: str = "http://master.test:8001", ssl_verify: bool = True):
+    """``AppConfig`` Master для тестов адаптера (токен — только поле, repr=False)."""
+    from apps_platform.config import AppConfig
+
+    return AppConfig(root=Path("/apps"), ops_config={}, master_url=url, ssl_verify=ssl_verify, api_token=token)
+
+
+def _t7_adapter(
+    routes: dict[str, T7FakeResponse] | None = None, *, error: BaseException | None = None, token=_T7_TOKEN
+):
+    """``MasterAdapter`` с fake HTTP-границей (без реальной сети)."""
+    return MasterAdapter(_t7_config(token=token), http_get=T7FakeHTTP(routes, error=error))
+
+
+def test_t7_info_reports_version_and_api_compatibility() -> None:
+    """``info()``: доступный Master → версия/API-версия; major API 1 → ``compatible=True``."""
+    from apps_platform.core.models import MasterInfo
+
+    http = T7FakeHTTP({"/healthz": T7FakeResponse(200, {"status": "ok", "version": "1.4.2", "api_version": "1.3.0"})})
+    info = MasterAdapter(_t7_config(), http_get=http).info()
+
+    assert isinstance(info, MasterInfo)
+    assert info.available is True
+    assert info.version == "1.4.2"
+    assert info.api_version == "1.3.0"
+    assert info.compatible is True
+    assert info.note is None
+    assert len(http.calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("api_version", "compatible"),
+    [("1.0.0", True), ("1", True), ("1.9.7", True), ("2.0.0", False), ("0.9.0", False)],
+)
+def test_t7_info_compatible_compares_api_major(api_version: str, compatible: bool) -> None:
+    """``compatible`` — сравнение major ``api_version`` с поддерживаемой (§15 tech spec P2)."""
+    http = T7FakeHTTP({"/healthz": T7FakeResponse(200, {"version": "9.9.9", "api_version": api_version})})
+    info = MasterAdapter(_t7_config(), http_get=http).info()
+
+    assert info.available is True
+    assert info.compatible is compatible
+
+
+def test_t7_info_without_api_version_is_unknown_not_invented() -> None:
+    """Master не сообщает версии → честные ``None``, ``compatible=None``, без fake-данных."""
+    http = T7FakeHTTP({"/healthz": T7FakeResponse(200, {"status": "ok"})})
+    info = MasterAdapter(_t7_config(), http_get=http).info()
+
+    assert info.available is True
+    assert info.version is None
+    assert info.api_version is None
+    assert info.compatible is None
+    assert info.note
+
+
+def test_t7_info_malformed_json_body_degrades_without_raising() -> None:
+    """Не-JSON тело ``/healthz`` → ``available=True`` без версий (ничего не выдумываем)."""
+    http = T7FakeHTTP({"/healthz": T7FakeResponse(200, None)})
+    info = MasterAdapter(_t7_config(), http_get=http).info()
+
+    assert info.available is True
+    assert info.version is None
+    assert info.api_version is None
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        requests.ConnectionError("connection refused"),
+        requests.Timeout("timed out"),
+        requests.exceptions.ConnectTimeout("connect timed out"),
+    ],
+    ids=["refused", "timeout", "connect-timeout"],
+)
+def test_t7_info_network_failure_typed_degradation(error: BaseException) -> None:
+    """Сеть/DNS/таймаут → ``MasterInfo(available=False, note=…)``, без traceback и без токена."""
+    info = _t7_adapter(error=error).info()
+
+    assert info.available is False
+    assert info.note
+    assert _T7_TOKEN not in info.note
+
+
+def test_t7_info_http_error_is_degraded() -> None:
+    """HTTP 5xx от Master → ``available=False`` с кодом в причине."""
+    http = T7FakeHTTP({"/healthz": T7FakeResponse(503, {"status": "fail"})})
+    info = MasterAdapter(_t7_config(), http_get=http).info()
+
+    assert info.available is False
+    assert "503" in (info.note or "")
+
+
+def test_t7_info_makes_single_attempt_without_retries() -> None:
+    """Ретраев нет: сетевой отказ на ``/healthz`` — ровно один вызов (спека T7)."""
+    http = T7FakeHTTP(error=requests.ConnectionError("refused"))
+    MasterAdapter(_t7_config(), http_get=http).info()
+
+    assert len(http.calls) == 1
+
+
+def test_t7_health_snapshot_404_returns_none() -> None:
+    """Роут обогащения отсутствует (404) → ``None``, не ошибка команды (§11.6.4)."""
+    http = T7FakeHTTP({"/api/health/snapshot": T7FakeResponse(404, {"detail": "not found"})})
+
+    assert MasterAdapter(_t7_config(), http_get=http).health_snapshot() is None
+
+
+@pytest.mark.parametrize("status", [500, 401, 403])
+def test_t7_health_snapshot_error_status_returns_none(status: int) -> None:
+    """Прочие HTTP-ошибки обогащения → ``None`` (без исключения)."""
+    http = T7FakeHTTP({"/api/health/snapshot": T7FakeResponse(status, {"detail": "err"})})
+
+    assert MasterAdapter(_t7_config(), http_get=http).health_snapshot() is None
+
+
+def test_t7_health_snapshot_parses_enrichment() -> None:
+    """Успешный снапшот: state/history/observed_at/probe_match → ``HealthSnapshot``."""
+    from apps_platform.core.models import HealthSnapshot, HealthState
+
+    payload = {
+        "state": "failing",
+        "history": "падает 12 мин",
+        "observed_at": "2026-10-07T12:00:00Z",
+        "probe_match": False,
+    }
+    http = T7FakeHTTP({"/api/health/snapshot": T7FakeResponse(200, payload)})
+    snapshot = MasterAdapter(_t7_config(), http_get=http).health_snapshot()
+
+    assert isinstance(snapshot, HealthSnapshot)
+    assert snapshot.state is HealthState.FAILING
+    assert snapshot.history == "падает 12 мин"
+    assert snapshot.observed_at == datetime(2026, 10, 7, 12, 0, tzinfo=UTC)
+    assert snapshot.probe_match is False
+
+
+def test_t7_health_snapshot_empty_payload_returns_none() -> None:
+    """Пустой объект без известных полей → ``None`` (истории без источника нет, §5.8)."""
+    http = T7FakeHTTP({"/api/health/snapshot": T7FakeResponse(200, {})})
+
+    assert MasterAdapter(_t7_config(), http_get=http).health_snapshot() is None
+
+
+def test_t7_health_snapshot_network_failure_returns_none() -> None:
+    """Сетевая ошибка обогащения → ``None`` (деградация, не исключение)."""
+    adapter = _t7_adapter(error=requests.ConnectionError("refused"))
+
+    assert adapter.health_snapshot() is None
+
+
+def test_t7_last_backups_picks_latest_snapshot_per_service() -> None:
+    """``last_backups()``: последний снапшот на сервис, где он есть; возраст/размер разобраны."""
+    from apps_platform.core.models import BackupRow
+
+    routes = {
+        "/api/services": T7FakeResponse(
+            200,
+            [
+                {"name": "support", "visibility": "public", "version": "1.0", "status": "running"},
+                {"name": "imap-proxy", "visibility": "internal", "version": "1.0", "status": "running"},
+            ],
+        ),
+        "/api/backups/support": T7FakeResponse(
+            200,
+            [
+                {
+                    "snapshot_id": "k-old",
+                    "service_name": "support",
+                    "created_at": "2026-10-01T00:00:00Z",
+                    "size_bytes": 10,
+                },
+                {
+                    "snapshot_id": "k-new",
+                    "service_name": "support",
+                    "created_at": "2026-10-06T00:00:00Z",
+                    "size_bytes": 20,
+                },
+            ],
+        ),
+        "/api/backups/imap-proxy": T7FakeResponse(200, []),
+    }
+    rows = MasterAdapter(_t7_config(), http_get=T7FakeHTTP(routes)).last_backups()
+
+    assert [row.service.name for row in rows] == ["support"]
+    row = rows[0]
+    assert isinstance(row, BackupRow)
+    assert row.snapshot_id == "k-new"
+    assert row.size == 20
+    assert row.created_at == datetime(2026, 10, 6, tzinfo=UTC)
+    assert row.age_s is not None and row.age_s >= 0
+    assert row.service.visibility is Visibility.PUBLIC
+
+
+def test_t7_last_backups_unavailable_returns_empty() -> None:
+    """Недоступный Master → ``[]`` (секция backups станет unavailable у use case)."""
+    adapter = _t7_adapter(error=requests.ConnectionError("refused"))
+
+    assert adapter.last_backups() == []
+
+
+def test_t7_last_backups_skips_service_whose_call_fails() -> None:
+    """Отказ по одному сервису (404) не роняет остальные строки — частичная деградация."""
+    routes = {
+        "/api/services": T7FakeResponse(
+            200,
+            [
+                {"name": "good", "visibility": "public", "version": "1.0", "status": "running"},
+                {"name": "gone", "visibility": "public", "version": "1.0", "status": "running"},
+            ],
+        ),
+        "/api/backups/good": T7FakeResponse(
+            200,
+            [{"snapshot_id": "k1", "service_name": "good", "created_at": "2026-10-06T00:00:00Z", "size_bytes": 5}],
+        ),
+    }
+    rows = MasterAdapter(_t7_config(), http_get=T7FakeHTTP(routes)).last_backups()
+
+    assert [row.service.name for row in rows] == ["good"]
+
+
+def test_t7_last_backups_unparseable_services_returns_empty() -> None:
+    """Ответ ``/api/services`` не список → ``[]`` (испорченный ответ не маскируется)."""
+    http = T7FakeHTTP({"/api/services": T7FakeResponse(200, {"detail": "nope"})})
+
+    assert MasterAdapter(_t7_config(), http_get=http).last_backups() == []
+
+
+def test_t7_token_is_sent_but_never_leaks() -> None:
+    """Токен уходит только в ``Authorization``; в repr/note/выводах его нет (§16)."""
+    http = T7FakeHTTP({"/healthz": T7FakeResponse(200, {"status": "ok"})})
+    adapter = MasterAdapter(_t7_config(token="t7-secret-token"), http_get=http)
+    info = adapter.info()
+
+    _url, kwargs = http.calls[0]
+    headers = kwargs["headers"]
+    assert isinstance(headers, dict)
+    assert headers["Authorization"] == "Bearer t7-secret-token"
+    assert "t7-secret-token" not in repr(info)
+
+
+def test_t7_token_absent_from_config_repr() -> None:
+    """``AppConfig.api_token`` не попадает в repr (§16)."""
+    assert "t7-secret-token" not in repr(_t7_config(token="t7-secret-token"))
+
+
+def test_t7_request_uses_timeout_and_tls_policy() -> None:
+    """Бюджет времени и TLS-политика из ``AppConfig`` передаются в каждый запрос."""
+    from apps_platform.sources import master as master_source
+
+    http = T7FakeHTTP({"/healthz": T7FakeResponse(200, {"status": "ok"})})
+    MasterAdapter(_t7_config(ssl_verify=False), http_get=http).info()
+
+    _url, kwargs = http.calls[0]
+    assert kwargs["timeout"] == master_source.MASTER_TIMEOUT
+    assert kwargs["verify"] is False
+
+
+def test_t7_default_http_getter_is_requests_get(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Без инъекции адаптер ходит через ``requests.get`` (fake-monkeypatch, без сети)."""
+    from apps_platform.sources import master as master_source
+
+    captured: list[str] = []
+
+    def _fake_get(url: str, **_kwargs: object) -> T7FakeResponse:
+        captured.append(url)
+        return T7FakeResponse(200, {"status": "ok"})
+
+    monkeypatch.setattr(master_source.requests, "get", _fake_get)
+    info = MasterAdapter(_t7_config()).info()
+
+    assert info.available is True
+    assert captured == ["http://master.test:8001/healthz"]
+
+
+def test_t7_master_module_avoids_v1_and_aiohttp() -> None:
+    """``sources/master.py`` не импортирует ``api_client``/``aiohttp``/``legacy_cli`` (T7)."""
+    path = Path(__file__).resolve().parents[1] / "apps_platform" / "sources" / "master.py"
+    roots, modules, from_apps_platform, print_calls = _import_facts(path)
+
+    assert "requests" in roots
+    assert "aiohttp" not in roots
+    assert "api_client" not in modules
+    assert "apps_platform.api_client" not in modules
+    assert "apps_platform.legacy_cli" not in modules
+    assert "legacy_cli" not in from_apps_platform
+    assert not print_calls
+
+
+def test_t7_config_resolution_failure_degrades_without_raising(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Отказ резолвинга ``AppConfig`` (нет ops-конфига) → типизированная деградация, не traceback."""
+    from apps_platform.sources import master as master_source
+
+    def _boom() -> object:
+        raise PlatformError(code="config_not_found", message="нет конфига")
+
+    monkeypatch.setattr(master_source, "make_app_config", _boom)
+    adapter = master_source.MasterAdapter()
+
+    info = adapter.info()
+    assert info.available is False
+    assert info.note
+    assert adapter.health_snapshot() is None
+    assert adapter.last_backups() == []

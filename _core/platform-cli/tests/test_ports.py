@@ -12,10 +12,13 @@ import pytest
 
 from apps_platform.core import ports
 from apps_platform.core.models import (
+    BackupRow,
     ContainerFact,
     DependencyStatus,
     HealthResult,
+    HealthSnapshot,
     HealthState,
+    MasterInfo,
     ObservationSource,
     ProbeTarget,
     ResourceRow,
@@ -82,8 +85,14 @@ class FakeCaddyReader:
 
 
 class FakeMasterGateway:
-    def info(self) -> object:
-        return {}
+    def info(self) -> MasterInfo:
+        return MasterInfo(available=True, version="1.0.0", api_version="1.0", compatible=True)
+
+    def health_snapshot(self) -> HealthSnapshot | None:
+        return None
+
+    def last_backups(self) -> list[BackupRow]:
+        return []
 
 
 class FakeHealthProber:
@@ -237,10 +246,10 @@ def test_health_prober_contract_signature() -> None:
 def test_stub_ports_docstrings_declare_phase() -> None:
     """Каждая заготовка порта в docstring указывает фазу наполнения «наполняется в Pn».
 
-    ``DockerReader`` (T4) и ``HealthProber`` (T6) исключены: контракты §5.1
-    наполнены в P2.
+    ``DockerReader`` (T4), ``HealthProber`` (T6) и ``MasterGateway`` (T7) исключены:
+    контракты §5.1 наполнены в P2.
     """
-    stubs = EXPECTED_PORTS - {"ServiceDiscovery", "DockerReader", "HealthProber"}
+    stubs = EXPECTED_PORTS - {"ServiceDiscovery", "DockerReader", "HealthProber", "MasterGateway"}
     for name in stubs:
         doc = inspect.getdoc(getattr(ports, name)) or ""
         assert "наполняется в P" in doc, f"{name}: в docstring нет фазы наполнения"
