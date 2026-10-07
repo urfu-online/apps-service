@@ -52,6 +52,7 @@ except ImportError:  # pragma: no cover — старый typer использу�
     from click.exceptions import ClickException, MissingParameter, UsageError
 
 from apps_platform.commands import legacy as legacy_commands
+from apps_platform.commands import status as status_commands
 from apps_platform.config import AppConfig, make_app_config
 from apps_platform.core.errors import PlatformError, cancelled, wrap_unexpected
 from apps_platform.core.models import DeadlinePolicy
@@ -66,13 +67,14 @@ from apps_platform.core.ports import (
     ServiceDiscovery,
 )
 from apps_platform.ui.console import ColorPolicy
-from apps_platform.ui.renderers import RENDERERS, Renderer, register_defaults
+from apps_platform.ui.renderers import RENDERERS, RenderedOut, Renderer, register_defaults
 
 __all__ = [
     "Ctx",
     "GlobalOpts",
     "build_ctx",
     "create_app",
+    "emit",
     "extract_global_opts",
     "main",
     "run_app",
@@ -318,12 +320,19 @@ def build_ctx(
     )
 
 
-def create_app() -> typer.Typer:
+def create_app(opts: GlobalOpts | None = None) -> typer.Typer:
     """Фабрика Typer-приложения v2: help §7.2 + заглушки §7.5, без v1-команд.
 
     ``Ctx`` здесь не собирается (см. :func:`build_ctx`): приложение создаётся
     до извлечения контекста, поэтому ``--help`` и заглушки не читают
-    конфигурацию.
+    конфигурацию. ``opts`` передаётся настоящим командам (``platform2 status``
+    в T9): глобальные опции извлекаются до Typer, замыкание обработчика —
+    единственное место, где они доступны команде. ``opts=None`` — команда
+    берёт дефолтные ``GlobalOpts`` (help/заглушки не затрагиваются).
+
+    Порядок регистрации: сначала заглушки §7.5, затем настоящие команды —
+    поздняя регистрация в Typer перезаписывает одноимённую команду
+    (дубль ``status`` заменяется настоящей командой).
     """
     app = typer.Typer(
         name="platform",
@@ -335,6 +344,7 @@ def create_app() -> typer.Typer:
     )
     # Скрытые заглушки старых плоских команд (§7.5) — 9 штук, в help не видны.
     legacy_commands.register(app)
+    status_commands.register(app, opts)
     return app
 
 
@@ -352,6 +362,22 @@ def _print_traceback(error: PlatformError) -> None:
     traceback.print_exception(type(root), root, root.__traceback__, file=sys.stderr)
 
 
+def emit(rendered: RenderedOut) -> None:
+    """Записать ``RenderedOut`` в каналы (§12.1): печатает только этот модуль.
+
+    ``stdout`` рендерера → ``sys.stdout`` (данные/JSON-успех/JSON-ошибка),
+    ``stderr`` → ``sys.stderr`` (человеко-текст ошибок); пустая строка —
+    канал не пишется. Используется boundary и обработчиками команд (ADR-003:
+    use case и рендереры не делают print).
+    """
+    if rendered.stdout:
+        sys.stdout.write(rendered.stdout)
+        sys.stdout.flush()
+    if rendered.stderr:
+        sys.stderr.write(rendered.stderr)
+        sys.stderr.flush()
+
+
 def _emit_error(error: PlatformError, registry: Mapping[type, Renderer], opts: GlobalOpts) -> int:
     """Рендерит ошибку в каналах и возвращает exit-код из реестра §12.4.
 
@@ -360,13 +386,7 @@ def _emit_error(error: PlatformError, registry: Mapping[type, Renderer], opts: G
     для ``cancelled`` (Ctrl-C, exit 130) traceback не печатается никогда —
     прерывание не является инцидентом для отладки (§12.5).
     """
-    rendered = registry[PlatformError].render(error)
-    if rendered.stdout:
-        sys.stdout.write(rendered.stdout)
-        sys.stdout.flush()
-    if rendered.stderr:
-        sys.stderr.write(rendered.stderr)
-        sys.stderr.flush()
+    emit(registry[PlatformError].render(error))
     if opts.verbose and error.code != "cancelled":
         _print_traceback(error)
     return error.exit_code
@@ -489,7 +509,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         opts, remainder = extract_global_opts(raw)
         _configure_logging(verbose=opts.verbose)
-        return run_app(create_app(), remainder, opts)
+        return run_app(create_app(opts), remainder, opts)
     except PlatformError as exc:
         return _fallback_emit(exc, opts)
     except (typer.Abort, KeyboardInterrupt):

@@ -394,3 +394,129 @@ class TestSignals:
         assert stdout == ""
         assert "прервана по Ctrl-C" in stderr
         assert "Traceback" not in stderr
+
+
+class TestT9StatusCli:
+    """(T9) ``platform2 status``: in-process boundary + реальные адаптеры.
+
+    In-process (``main(argv)``) вместо subprocess ``platform2``: установленный
+    entry указывает на основной checkout, а не на worktree прогона. Окружение
+    детерминировано: PATH без docker (``docker_unavailable``), прокси сняты
+    (Master — мгновенный отказ), ``NO_COLOR=1``.
+    """
+
+    def t9_env(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+        from apps_platform import legacy_cli
+
+        for var in (
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+            "PLATFORM_API_TOKEN",
+        ):
+            monkeypatch.delenv(var, raising=False)
+        monkeypatch.setenv("NO_PROXY", "*")
+        monkeypatch.setenv("NO_COLOR", "1")
+        monkeypatch.setenv("PATH", str(tmp_path / "no-bin"))
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+        root = make_ops_project(tmp_path)
+        monkeypatch.chdir(root)
+        legacy_cli.get_config.cache_clear()
+        legacy_cli.get_project_root.cache_clear()
+        return root
+
+    def t9_run(self, args: list[str]) -> int:
+        from apps_platform.cli import main
+
+        return main(args)
+
+    def t9_with_health_manifest(self, root: Path) -> None:
+        manifest = (
+            "name: demo\n"
+            "visibility: public\n"
+            "routing:\n"
+            "  - type: domain\n"
+            "    domain: demo.example.test\n"
+            "    internal_port: 8000\n"
+            "    container_name: demo-web\n"
+            "health:\n"
+            "  endpoint: /healthz\n"
+        )
+        (root / "services" / "public" / "demo" / "service.yml").write_text(manifest, encoding="utf-8")
+
+    def test_t9_status_lists_services_without_args(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Регрессия §11.6.3¹: status без аргументов — непустой обзор всех сервисов."""
+        root = self.t9_env(tmp_path, monkeypatch)
+        code = self.t9_run(["--project-dir", str(root), "status"])
+        out = capsys.readouterr().out
+        assert code == 0
+        assert "demo" in out
+        assert "Платформа:" in out
+
+    def test_t9_status_unknown_section_exit_2_with_hint(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        root = self.t9_env(tmp_path, monkeypatch)
+        code = self.t9_run(["--project-dir", str(root), "status", "--sections", "servises"])
+        captured = capsys.readouterr()
+        assert code == 2
+        assert "допустимые секции" in captured.err
+        assert "services" in captured.err
+        assert captured.out == ""
+
+    def test_t9_status_service_not_found_exit_2_with_hint(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        root = self.t9_env(tmp_path, monkeypatch)
+        code = self.t9_run(["--project-dir", str(root), "status", "nope"])
+        captured = capsys.readouterr()
+        assert code == 2
+        assert "platform2 service list --json" in captured.err
+
+    def test_t9_status_sections_json_contains_only_requested(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        root = self.t9_env(tmp_path, monkeypatch)
+        code = self.t9_run(["--project-dir", str(root), "--json", "status", "--sections", "services,health"])
+        captured = capsys.readouterr()
+        assert code == 0
+        payload = json.loads(captured.out)
+        assert payload["schema_version"] == 1
+        assert set(payload["sections"]) == {"services", "health"}
+
+    def test_t9_status_no_prompt_without_yes(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Статус никогда не prompt'ит: non-TTY без ``--yes`` завершается сам."""
+        root = self.t9_env(tmp_path, monkeypatch)
+        code = self.t9_run(["--project-dir", str(root), "--no-input", "status"])
+        capsys.readouterr()
+        assert code in (0, 3)
+
+    def test_t9_status_strict_docker_unavailable_exit_3(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """``--strict`` при недоступном Docker → exit 3 (health unavailable)."""
+        root = self.t9_env(tmp_path, monkeypatch)
+        self.t9_with_health_manifest(root)
+        code = self.t9_run(["--project-dir", str(root), "status", "--strict"])
+        capsys.readouterr()
+        assert code == 3
+
+    def test_t9_status_without_strict_is_partial_exit_0_with_reason(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        root = self.t9_env(tmp_path, monkeypatch)
+        self.t9_with_health_manifest(root)
+        code = self.t9_run(["--project-dir", str(root), "--json", "status"])
+        captured = capsys.readouterr()
+        assert code == 0
+        payload = json.loads(captured.out)
+        assert payload["complete"] is False
+        notes = [obs.get("note") for section in payload["sections"].values() for obs in section["observations"]]
+        assert any(note and "Docker недоступен" in note for note in notes)
