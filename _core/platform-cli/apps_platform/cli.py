@@ -52,9 +52,11 @@ except ImportError:  # pragma: no cover — старый typer использу�
     from click.exceptions import ClickException, MissingParameter, UsageError
 
 from apps_platform.commands import legacy as legacy_commands
-from apps_platform.config import AppConfig, make_app_config
+from apps_platform.commands import platform_ops as platform_ops_commands
+from apps_platform.commands import service as service_commands
+from apps_platform.config import AppConfig, make_app_config, resolve_project_root_source
 from apps_platform.core.errors import PlatformError, cancelled, wrap_unexpected
-from apps_platform.core.models import DeadlinePolicy
+from apps_platform.core.models import DeadlinePolicy, ProjectRootSource
 from apps_platform.core.ports import (
     CacheStore,
     CaddyReader,
@@ -66,7 +68,7 @@ from apps_platform.core.ports import (
     ServiceDiscovery,
 )
 from apps_platform.ui.console import ColorPolicy
-from apps_platform.ui.renderers import RENDERERS, Renderer, register_defaults
+from apps_platform.ui.renderers import RENDERERS, RenderedOut, Renderer, register_defaults
 
 __all__ = [
     "Ctx",
@@ -196,6 +198,7 @@ class Ctx:
 
     config: AppConfig
     root: Path
+    project_root_source: ProjectRootSource
     deadline_policy: DeadlinePolicy
     discovery: ServiceDiscovery
     docker: DockerReader
@@ -241,12 +244,17 @@ def _ensure_error_registry(opts: GlobalOpts) -> dict[type, Renderer]:
 
     Формат ошибки известен уже на этапе boundary: общие опции извлекаются
     **до** Typer, поэтому ``--json`` выбирает JSON-рендер даже для ошибок,
-    случившихся до сборки ``Ctx`` (например, ``config_not_found``).
+    случившихся до сборки ``Ctx`` (например, ``config_not_found``). Туда же
+    регистрируются рендеры результатов команд (``ServiceCatalog``/``InfoReport``,
+    T10) — композиция «результат → рендер» по типу (ADR-003).
     """
+    fmt = "json" if opts.json else "text"
     register_defaults(
-        fmt="json" if opts.json else "text",
+        fmt=fmt,
         color_policy=ColorPolicy(no_color=opts.no_color),
     )
+    service_commands.register_renderers(fmt=fmt)
+    platform_ops_commands.register_renderers(fmt=fmt)
     return dict(RENDERERS)
 
 
@@ -256,6 +264,7 @@ def build_ctx(
     renderers: Mapping[type, Renderer] | None = None,
     adapters: Mapping[str, object] | None = None,
     system_config_paths: Sequence[Path] | None = None,
+    lenient: bool = False,
 ) -> Ctx:
     """Сборка ``Ctx`` — единственный place, знающий concrete adapters (ADR-002).
 
@@ -273,17 +282,30 @@ def build_ctx(
 
     - ``adapters`` — переопределение адаптеров по именам полей ``Ctx``
       (остальные берутся из ``sources/``); каждое значение обязано
-      реализовывать свой порт;
+      реализовать свой порт;
     - ``renderers`` — свой реестр вместо дефолтного.
+
+    Args:
+        lenient: деградация ``config_not_found`` (exit 3) в пустой ops-конфиг —
+            для ``info`` (матрица §9: ФС для отчёта опциональна, команда
+            **всегда** exit 0). Остальные ошибки конфигурации не гасятся.
 
     Raises:
         AssertionError: неизвестное имя адаптера, адаптер не проходит
             isinstance по порту или в реестре нет рендерера
             ``PlatformError`` (ошибка сборки, а не рантайма, §5).
         PlatformError: ``config_not_found`` (exit 3) и прочие ошибки
-            конфигурации из ``config.py``.
+            конфигурации из ``config.py`` (без ``lenient``).
     """
-    config = make_app_config(opts.project_dir, system_config_paths=system_config_paths)
+    if lenient:
+        try:
+            config = make_app_config(opts.project_dir, system_config_paths=system_config_paths)
+        except PlatformError as exc:
+            if exc.code != "config_not_found":
+                raise
+            config = make_app_config(opts.project_dir, ops_config={}, system_config_paths=system_config_paths)
+    else:
+        config = make_app_config(opts.project_dir, system_config_paths=system_config_paths)
 
     active_adapters = _default_adapters()
     if adapters:
@@ -304,6 +326,7 @@ def build_ctx(
     return Ctx(
         config=config,
         root=config.root,
+        project_root_source=resolve_project_root_source(opts.project_dir, system_config_paths=system_config_paths),
         deadline_policy=DeadlinePolicy(budget_s=config.user_prefs.deadline_s),
         discovery=cast(ServiceDiscovery, active_adapters["discovery"]),
         docker=cast(DockerReader, active_adapters["docker"]),
@@ -318,13 +341,20 @@ def build_ctx(
     )
 
 
-def create_app() -> typer.Typer:
-    """Фабрика Typer-приложения v2: help §7.2 + заглушки §7.5, без v1-команд.
+def create_app(opts: GlobalOpts | None = None) -> typer.Typer:
+    """Фабрика Typer-приложения v2: help §7.2 + заглушки §7.5 + команды P2.
 
     ``Ctx`` здесь не собирается (см. :func:`build_ctx`): приложение создаётся
     до извлечения контекста, поэтому ``--help`` и заглушки не читают
-    конфигурацию.
+    конфигурацию. Обработчики команд получают ``Ctx`` ленивой фабрикой
+    ``make_ctx``, замыкающейся на общие опции ``opts`` (паттерн
+    ``tests/fixtures/boundary_cli.py``); без ``opts`` — дефолт (``--help``).
+
+    Регистрация команд аддитивна поверх заглушек §7.5: настоящие команды
+    регистрируются **после** заглушек (поздняя регистрация Typer перезаписывает
+    одноимённую раннюю).
     """
+    active_opts = opts if opts is not None else GlobalOpts()
     app = typer.Typer(
         name="platform",
         help="Управление платформой: status, info, service, diag, backup, proxy (§7.2).",
@@ -335,6 +365,9 @@ def create_app() -> typer.Typer:
     )
     # Скрытые заглушки старых плоских команд (§7.5) — 9 штук, в help не видны.
     legacy_commands.register(app)
+    # Команды P2 (T10): service list — офлайн-каталог; info — сводка (lenient).
+    service_commands.register(app, make_ctx=lambda: build_ctx(active_opts))
+    platform_ops_commands.register(app, make_ctx=lambda: build_ctx(active_opts, lenient=True))
     return app
 
 
@@ -352,6 +385,16 @@ def _print_traceback(error: PlatformError) -> None:
     traceback.print_exception(type(root), root, root.__traceback__, file=sys.stderr)
 
 
+def _write_rendered(rendered: RenderedOut) -> None:
+    """Запись рендера в каналы (§12.1/§12.2): stdout → stdout, stderr → stderr."""
+    if rendered.stdout:
+        sys.stdout.write(rendered.stdout)
+        sys.stdout.flush()
+    if rendered.stderr:
+        sys.stderr.write(rendered.stderr)
+        sys.stderr.flush()
+
+
 def _emit_error(error: PlatformError, registry: Mapping[type, Renderer], opts: GlobalOpts) -> int:
     """Рендерит ошибку в каналах и возвращает exit-код из реестра §12.4.
 
@@ -361,12 +404,7 @@ def _emit_error(error: PlatformError, registry: Mapping[type, Renderer], opts: G
     прерывание не является инцидентом для отладки (§12.5).
     """
     rendered = registry[PlatformError].render(error)
-    if rendered.stdout:
-        sys.stdout.write(rendered.stdout)
-        sys.stdout.flush()
-    if rendered.stderr:
-        sys.stderr.write(rendered.stderr)
-        sys.stderr.flush()
+    _write_rendered(rendered)
     if opts.verbose and error.code != "cancelled":
         _print_traceback(error)
     return error.exit_code
@@ -424,6 +462,8 @@ def run_app(app: typer.Typer, argv: Sequence[str], opts: GlobalOpts) -> int:
     Возвращает exit-код, сам не завершает процесс: ``sys.exit`` вызывает
     только entry-обёртка (``[project.scripts]``/``SystemExit(main())``).
     Никаких ``try/except`` в командах — классификация только здесь.
+    Успешный результат use case (не ``int``) рендерится по типу из реестра
+    (ADR-003) и записывается в каналы, выход — 0 (``list``/``info``, T10).
 
     Exceptions, случившиеся **до** сборки реестра (в ``_ensure_error_registry``)
     или внутри обработчиков, уходят в fallback-boundary :func:`main`.
@@ -454,6 +494,13 @@ def run_app(app: typer.Typer, argv: Sequence[str], opts: GlobalOpts) -> int:
             # cancelled попал в канал, а не завершился молча (§12.5).
             return _emit_error(cancelled(), registry, opts)
         return result
+    if result is None or isinstance(result, bool):
+        return 0
+    # Успешный результат use case: рендер по типу из реестра (ADR-003) → каналы.
+    renderer = registry.get(type(result))
+    if renderer is None:
+        raise AssertionError(f"нет рендерера для типа {type(result).__name__}: результат команды не может быть выведен")
+    _write_rendered(renderer.render(result))
     return 0
 
 
@@ -489,7 +536,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         opts, remainder = extract_global_opts(raw)
         _configure_logging(verbose=opts.verbose)
-        return run_app(create_app(), remainder, opts)
+        return run_app(create_app(opts), remainder, opts)
     except PlatformError as exc:
         return _fallback_emit(exc, opts)
     except (typer.Abort, KeyboardInterrupt):

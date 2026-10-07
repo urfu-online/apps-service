@@ -43,7 +43,9 @@
 from __future__ import annotations
 
 import json
+import os
 import signal
+import site
 import subprocess
 import sys
 import time
@@ -64,6 +66,10 @@ from tests.fixtures.support import (
 #: Заглушки §7.5 — не должны появляться в ``platform2 --help``.
 STUB_NAMES: tuple[str, ...] = ("deploy", "stop", "restart", "logs", "backup", "new", "list", "reload", "status")
 
+#: Корень пакета этой рабочей копии: ``PYTHONPATH`` для subprocess-прогонов,
+#: чтобы установленный entry ``platform2`` брал код именно worktree (T10).
+PKG_ROOT: Path = Path(__file__).resolve().parent.parent
+
 #: Golden-снапшоты (сгенерированы этим же контуром, см. ``tests/README.md``).
 GOLDEN_DIR: Path = FIXTURES_DIR / "golden"
 
@@ -79,7 +85,9 @@ def cli(
     binary: bool = False,
 ) -> subprocess.CompletedProcess:
     """``platform2 <args>`` отдельным процессом с изолированным окружением."""
-    return run_platform2(args, cwd=cwd or tmp_path, env=make_env(tmp_path, overrides), binary=binary)
+    merged: dict[str, str | None] = {"PYTHONPATH": str(PKG_ROOT)}
+    merged.update(overrides or {})
+    return run_platform2(args, cwd=cwd or tmp_path, env=make_env(tmp_path, merged), binary=binary)
 
 
 def harness(
@@ -90,7 +98,9 @@ def harness(
     overrides: Mapping[str, str | None] | None = None,
 ) -> subprocess.CompletedProcess:
     """Харнесс ``tests/fixtures/<script> <args>`` отдельным процессом."""
-    return run_fixture(script, args, cwd=cwd or tmp_path, env=make_env(tmp_path, overrides))
+    merged: dict[str, str | None] = {"PYTHONPATH": str(PKG_ROOT)}
+    merged.update(overrides or {})
+    return run_fixture(script, args, cwd=cwd or tmp_path, env=make_env(tmp_path, merged))
 
 
 class TestHelp:
@@ -106,10 +116,12 @@ class TestHelp:
         assert "\x1b" not in result.stdout  # NO_COLOR=1 в окружении прогона
 
     def test_help_does_not_list_legacy_stubs(self, tmp_path: Path) -> None:
-        """Ни одна из 9 заглушек не попадает в help (секции Commands нет вовсе)."""
+        """Заглушки §7.5 не попадают в help; видимы только настоящие команды P2."""
         result = cli(tmp_path, "--help")
         assert result.returncode == 0
-        assert "Commands" not in result.stdout  # все 9 команд hidden (§7.5)
+        assert "Commands" in result.stdout  # настоящие команды (service, info) видимы
+        assert "info" in result.stdout
+        assert "service" in result.stdout
 
         # «Первое читаемое слово» строки (рамки rich пропускаются) — как в
         # test_legacy/test_ctx: имена заглушек не должны быть командами.
@@ -349,6 +361,177 @@ class TestGolden:
         """
         normalized = {normalize_help(cli(tmp_path, "--help", overrides={"COLUMNS": width}).stdout) for width in WIDTHS}
         assert len(normalized) == 1
+
+
+class TestServiceList:
+    """(з) ``platform2 service list`` (T10): офлайн-каталог, фильтр VIS, JSON §7.
+
+    Регрессии §11.6.3 (²/⁴): мусорные строки caddy в ``conf.d`` не становятся
+    URL; imap-proxy показывает «(порт-сервис, HTTP-роутинга нет)», а не
+    ``http://localhost:8000``. Docker/Caddy/Master не нужны (§4.7).
+    """
+
+    @staticmethod
+    def _project(root: Path) -> Path:
+        """tmp-проект: маркер, ops-конфиг, web (domain), imap-proxy (none), мусор caddy."""
+        root.mkdir(parents=True, exist_ok=True)
+        (root / ".ops-root").write_text("", encoding="utf-8")
+        (root / ".ops-config.yml").write_text("master_url: http://master.test\n", encoding="utf-8")
+        for rel, manifest in (
+            (
+                "services/public/web",
+                "name: web\n"
+                "visibility: public\n"
+                "routing:\n"
+                "  - type: domain\n"
+                "    domain: web.example.test\n"
+                "    internal_port: 8080\n"
+                "    container_name: web-1\n",
+            ),
+            ("services/internal/imap-proxy", "name: imap-proxy\nvisibility: internal\nrouting: none\n"),
+        ):
+            svc = root / rel
+            svc.mkdir(parents=True)
+            (svc / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
+            (svc / "service.yml").write_text(manifest, encoding="utf-8")
+        conf_d = root / "_core" / "caddy" / "conf.d"
+        conf_d.mkdir(parents=True)
+        (conf_d / "garbage.caddy").write_text(
+            "https://tls\nhttps://@sentry\nexample.test {\n    reverse_proxy http://localhost:8000\n}\n",
+            encoding="utf-8",
+        )
+        return root
+
+    def test_list_text_no_docker_and_regressions(self, tmp_path: Path) -> None:
+        project = self._project(tmp_path / "proj")
+        started = time.monotonic()
+        result = cli(tmp_path, "service", "list", cwd=project)
+        elapsed = time.monotonic() - started
+
+        assert result.returncode == 0
+        assert result.stderr == ""
+        assert elapsed < 10.0  # каталог офлайн (§4.7): без Docker-таймаутов
+        assert "web" in result.stdout
+        assert "https://web.example.test" in result.stdout
+        assert "(порт-сервис, HTTP-роутинга нет)" in result.stdout
+        assert "http://" not in result.stdout  # только https из манифеста
+        assert "localhost" not in result.stdout
+        assert "https://tls" not in result.stdout
+        assert "@sentry" not in result.stdout
+
+    def test_visibility_filter(self, tmp_path: Path) -> None:
+        project = self._project(tmp_path / "proj")
+
+        internal = cli(tmp_path, "service", "list", "--visibility", "internal", cwd=project)
+        public = cli(tmp_path, "service", "list", "--visibility", "public", cwd=project)
+
+        assert internal.returncode == 0
+        assert "imap-proxy" in internal.stdout
+        assert "web" not in internal.stdout
+        assert public.returncode == 0
+        assert "web" in public.stdout
+        assert "imap-proxy" not in public.stdout
+
+    def test_list_json_schema(self, tmp_path: Path) -> None:
+        project = self._project(tmp_path / "proj")
+        result = cli(tmp_path, "service", "list", "--json", cwd=project)
+
+        assert result.returncode == 0
+        assert result.stderr == ""
+        payload = json.loads(result.stdout)
+        assert payload["schema_version"] == 1
+        assert payload["source"] == "filesystem"
+        assert isinstance(payload["observed_at"], str)
+        services = {item["name"]: item for item in payload["services"]}
+        assert services["web"]["routing"] == "domain"
+        assert services["web"]["url"] == "https://web.example.test"
+        assert services["web"]["path"] == "services/public/web"
+        imap = services["imap-proxy"]
+        assert imap["routing"] == "none"
+        assert imap["url"] is None
+        assert imap["routes"] == []
+        assert "cli_version" not in payload  # сводка версий — только info (F14)
+
+    def test_list_requires_config_exit_3(self, tmp_path: Path) -> None:
+        """ФС обязательна для list (матрица §9): пустой корень → exit 3.
+
+        ``HOME`` изолируется от системных кандидатов конфига (user-site
+        пакеты возвращаются в ``PYTHONPATH``); discovery сканирует через
+        делегаты v1 (заморожены), ``--project-dir`` до сканирования не доходит
+        (известный разрыв P2, см. отчёт T10).
+        """
+        empty = tmp_path / "empty"
+        empty.mkdir()
+        user_site = Path(site.getusersitepackages())
+        result = cli(
+            tmp_path,
+            "service",
+            "list",
+            cwd=empty,
+            overrides={
+                "HOME": str(tmp_path / "home"),
+                "PYTHONPATH": os.pathsep.join([str(PKG_ROOT), str(user_site)]),
+            },
+        )
+        assert result.returncode == 3
+
+
+class TestInfo:
+    """(з) ``platform2 info`` (T10, F14): всегда exit 0, JSON §7, сводка версий."""
+
+    def test_info_exit_0_in_dead_environment(self, tmp_path: Path) -> None:
+        """Полностью мёртвое окружение (без конфига/маркера) → exit 0 + секции."""
+        empty = tmp_path / "empty"
+        empty.mkdir()
+        result = cli(tmp_path, "info", "--project-dir", str(empty), cwd=empty)
+
+        assert result.returncode == 0  # всегда 0 (§11.2): деградации — в отчёте
+        assert result.stderr == ""
+        for section in ("CLI", "Пути", "Зависимости", "Окружение"):
+            assert section in result.stdout
+        for name in ("docker", "caddy", "master"):
+            assert name in result.stdout
+
+    def test_info_json_schema(self, tmp_path: Path) -> None:
+        empty = tmp_path / "empty"
+        empty.mkdir()
+        result = cli(tmp_path, "info", "--json", "--project-dir", str(empty), cwd=empty)
+
+        assert result.returncode == 0
+        assert result.stderr == ""
+        payload = json.loads(result.stdout)
+        assert payload["schema_version"] == 1
+        assert set(payload) == {
+            "schema_version",
+            "cli_version",
+            "project_root",
+            "project_root_source",
+            "paths",
+            "dependencies",
+            "environment",
+        }
+        assert isinstance(payload["cli_version"], str) and payload["cli_version"]
+        assert payload["project_root"] == empty.resolve().as_posix()
+        assert payload["project_root_source"] == "flag"
+        assert set(payload["paths"]) == {"ops_config", "user_config", "cache_dir", "locks_dir"}
+        assert payload["paths"]["locks_dir"].endswith(".platform-locks")
+        assert set(payload["environment"]) == {"no_color", "term", "platform_env", "ssl_verify", "containerized"}
+
+        deps = {item["name"]: item for item in payload["dependencies"]}
+        assert set(deps) == {"docker", "caddy", "master"}
+        for dep in deps.values():
+            assert set(dep) <= {"name", "version", "available", "note"}
+            assert isinstance(dep["available"], bool)
+            assert dep["available"] or dep.get("note")  # причина деградации всегда есть
+
+    def test_info_is_the_only_version_summary(self, tmp_path: Path) -> None:
+        """F14: сводка версий — единственная команда ``info``."""
+        project = TestServiceList._project(tmp_path / "proj")
+        listed = json.loads(cli(tmp_path, "service", "list", "--json", cwd=project).stdout)
+        info = json.loads(cli(tmp_path, "info", "--json", cwd=project).stdout)
+
+        assert "cli_version" not in listed
+        assert "cli_version" in info
 
 
 class TestSignals:

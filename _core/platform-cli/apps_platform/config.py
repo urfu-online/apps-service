@@ -48,6 +48,7 @@ from typing import Any
 import yaml
 
 from apps_platform.core.errors import PlatformError
+from apps_platform.core.models import ProjectRootSource
 
 logger = logging.getLogger(__name__)
 
@@ -185,6 +186,37 @@ def resolve_project_root(
     # 5. Fallback на текущую директорию.
     logger.debug("PROJECT_ROOT fallback to cwd: %s", Path.cwd())
     return Path.cwd()
+
+
+def resolve_project_root_source(
+    project_dir: Path | None = None,
+    *,
+    system_config_paths: Sequence[Path] | None = None,
+) -> ProjectRootSource:
+    """Метка уровня §11.1, выигравшего резолвинг корня — для `platform2 info` (F14).
+
+    Зеркало :func:`resolve_project_root` без ошибок: тот же порядок уровней
+    (флаг → env → маркер → системный конфиг → CWD), но возвращается только
+    источник (``flag|env|marker|config|cwd``, §3.3 tech spec P2). Вызывать
+    только после успешного резолвинга корня — при ``project_dir`` с невалидным
+    путём :func:`resolve_project_root` уже бросила ``invalid_value``.
+    """
+    if project_dir is not None:
+        return ProjectRootSource.FLAG
+    if os.getenv("OPS_PROJECT_ROOT"):
+        return ProjectRootSource.ENV
+    if _find_marker_root(Path.cwd()) is not None:
+        return ProjectRootSource.MARKER
+    for cfg_path in _system_paths(system_config_paths):
+        if not cfg_path.exists():
+            continue
+        try:
+            cfg = _read_config_file(cfg_path)
+        except OSError:
+            continue
+        if (pr := cfg.get("project_root")) and Path(pr).is_dir():
+            return ProjectRootSource.CONFIG
+    return ProjectRootSource.CWD
 
 
 def load_ops_config(
