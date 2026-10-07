@@ -1309,6 +1309,7 @@ tests/dev (таблица §11.1).
 | A15 | Q4: packaging diag server | Решение (a): bash как wheel-asset + тонкая обёртка (§15.3) |
 | A16 | Master API | Дополнения/переписывание отдельных endpoints разрешены оператором; заглушки §11.6.4 |
 | A17 | Утверждение | Спека утверждена оператором 2026-10-06; PRD исправлен и влит (Прил. G/H); настоящий документ — итоговое ТЗ |
+| A18 | C1 ↔ §8.1: health при мёртвом Master (фаза P2) | Владелец правила — §8.1 (primary — прямая проба, Master — только обогащение). Приёмка C1 читается как «health без обогащения Master», `backups` — unavailable. Текст C1 исправлен; источник — tech spec P2 `docs/plans/02_tech_spec_p2_observation.md` §2 п.1 |
 
 ### Приложение B. Контракт манифеста (`service.yml`)
 
@@ -1350,9 +1351,14 @@ backup:                         # опц.
 C1. **Status при недоступном Master**
 Given Master API недоступен, Docker и ФС доступны
 When `platform status`
-Then exit 0; секции services/problems полные; health: unavailable с причиной
-`Master API недоступен`; вывод содержит «Несобрано: …»; human-вывод не содержит
-traceback.
+Then exit 0; секции services/problems полные; health собирается **прямыми
+пробами** (§8.1) без обогащения Master (observation с причиной «health-snapshot
+недоступен, обогащения нет»); `backups` — unavailable с причиной; вывод содержит
+«Несобрано: …»; human-вывод не содержит traceback.
+
+> Толкование P2 (tech spec P2 §2 п.1): владелец правила health — §8.1, primary —
+> прямая проба, Master только обогащает; `health: unavailable` — лишь когда
+> данных нет ни от одного источника секции. Правка текста согласована с фазой P2.
 
 C2. **Атрибуция упавшего шага деплоя**
 Given у сервиса сломан Dockerfile
