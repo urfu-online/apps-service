@@ -1,0 +1,17 @@
+name: platform-master
+display_name: Platform Master
+type: docker-compose
+visibility: internal
+routing:
+  - type: subfolder
+    base_domain: apps.example.test
+    path: /admin
+    internal_port: 8001
+    container_name: platform-master
+    strip_prefix: true
+health:
+  enabled: true
+  endpoint: /healthz
+backup:
+  enabled: true
+  schedule: "0 2 * * *"

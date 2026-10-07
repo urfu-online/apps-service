@@ -1,0 +1,7 @@
+name: caddy
+visibility: core
+routing:
+  - type: port
+    port: 443
+    internal_port: 80
+    container_name: caddy

@@ -200,6 +200,52 @@ def make_ops_project(root: Path) -> Path:
     return root
 
 
+#: Прод-срез 2026-10-06 (Прил. F): manifests, docker-срезы, фейковый docker.
+PROD_SLICE_DIR: Path = FIXTURES_DIR / "prod-2026-10-06"
+
+#: Каталог фейкового ``docker`` (T12) — кладётся первым в ``PATH`` прогона.
+FAKE_DOCKER_BIN: Path = PROD_SLICE_DIR / "bin"
+
+
+def build_prod_project(root: Path) -> Path:
+    """Материализовать tmp-проект прод-среза (Прил. F) в ``root``.
+
+    Собирает ``.ops-root`` + ``.ops-config.yml``, раскладывает ``manifests/*.yml``
+    в ``_core/<name>/`` (core) и ``services/<vis>/<name>/`` (public/internal)
+    вместе с ``docker-compose.yml``, копирует ``caddy-conf.d/*.caddy`` в
+    ``_core/caddy/conf.d/``. Возвращает ``root``.
+    """
+    root.mkdir(parents=True, exist_ok=True)
+    (root / ".ops-root").write_text("", encoding="utf-8")
+    (root / ".ops-config.yml").write_text("master_url: http://master.test\n", encoding="utf-8")
+    for manifest in sorted((PROD_SLICE_DIR / "manifests").glob("*/*.yml")):
+        visibility = manifest.parent.name
+        base = root / "_core" if visibility == "core" else root / "services" / visibility
+        service_dir = base / manifest.stem
+        service_dir.mkdir(parents=True, exist_ok=True)
+        (service_dir / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
+        shutil.copy(manifest, service_dir / "service.yml")
+    conf_d = root / "_core" / "caddy" / "conf.d"
+    conf_d.mkdir(parents=True, exist_ok=True)
+    for caddy_file in sorted((FIXTURES_DIR / "caddy-conf.d").glob("*.caddy")):
+        shutil.copy(caddy_file, conf_d / caddy_file.name)
+    return root
+
+
+def prod_env(base: Path, overrides: Mapping[str, str | None] | None = None) -> dict[str, str]:
+    """Окружение subprocess-прогона на прод-срезе: фейковый ``docker`` в ``PATH``.
+
+    Наследует :func:`make_env` (изоляция конфиг-env, ``NO_COLOR``, ширина),
+    добавляя ``bin/`` прод-среза первым в ``PATH`` — продуктовый ``DockerReader``
+    вызывает ``docker`` из ``PATH`` и попадает на фейк (без изменения продукта).
+    """
+    merged: dict[str, str | None] = {
+        "PATH": f"{FAKE_DOCKER_BIN}{os.pathsep}{os.environ.get('PATH', '')}",
+    }
+    merged.update(overrides or {})
+    return make_env(base, merged)
+
+
 def normalize_help(text: str) -> str:
     """Help без рамок rich и без лишних пробелов — сравнение содержимого по ширинам."""
     return " ".join(text.translate(str.maketrans("", "", _BOX_DRAWING)).split())

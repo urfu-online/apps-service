@@ -1,0 +1,7 @@
+name: urfu-forms
+visibility: public
+routing:
+  - type: domain
+    domain: forms.example.test
+    internal_port: 8000
+    container_name: urfu_forms_backend

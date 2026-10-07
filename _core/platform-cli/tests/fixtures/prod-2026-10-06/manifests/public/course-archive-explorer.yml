@@ -1,0 +1,7 @@
+name: course-archive-explorer
+visibility: public
+routing:
+  - type: subfolder
+    base_domain: apps.example.test
+    internal_port: 8080
+    container_name: course-archive-explorer-frontend-1
