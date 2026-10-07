@@ -373,6 +373,27 @@ class ServiceMatch:
 
 
 @dataclass(frozen=True)
+class ComposeFacts:
+    """Факты docker-compose сервиса для network-проверок (T8, §3.2, §5.3 tech spec P2).
+
+    Собираются адаптером заранее: I/O в ``core/validators`` запрещён.
+    ``present`` различает отсутствие compose-файла и отсутствие объявления
+    сети — иначе ``network/external`` ложно срабатывал бы у сервисов без
+    compose (v1 в этом случае давал note, не error).
+
+    Поля:
+        project — имя compose-проекта сервиса (обычно равно имени сервиса).
+        platform_network_external — в ``networks`` объявлена
+            ``platform_network: external: true``.
+        present — файл ``docker-compose.yml`` существует и разобран.
+    """
+
+    project: str
+    platform_network_external: bool
+    present: bool = True
+
+
+@dataclass(frozen=True)
 class ContainerRef:
     """Краткая ссылка на контейнер внутри строки status (§3.3 tech spec P2).
 
