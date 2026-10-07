@@ -1,0 +1,61 @@
+# Base domain: apps.example.test
+# Services: course-archive-explorer, platform-master
+# Generated: 2026-10-06 04:12:03
+
+apps.example.test {
+    import common_headers
+
+
+    # Service: course-archive-explorer (1.0.0)
+    import logging course-archive-explorer subfolder
+    @course-archive-explorer {
+        path /course-archive-explorer/*
+        path /course-archive-explorer-assets/*
+    }
+
+    handle @course-archive-explorer {
+        @assets {
+            path /course-archive-explorer-assets/*
+        }
+
+        # Rewrite /course-archive-explorer-assets/* -> /course-archive-explorer/course-archive-explorer-assets/*
+        rewrite @assets /course-archive-explorer{uri}
+
+        reverse_proxy http://course-archive-explorer-frontend-1:8080 {
+            health_uri /healthz
+            health_interval 30s
+
+            header_up X-Real-IP {remote_host}
+            header_up X-Service-Name course-archive-explorer
+        }
+    }
+
+    # Service: platform-master (2.0.0)
+    import logging platform-master subfolder
+    @platform-master {
+        path /admin/*
+        path /platform-master-assets/*
+    }
+
+    handle @platform-master {
+        @assets {
+            path /platform-master-assets/*
+        }
+
+        # Rewrite /platform-master-assets/* -> /admin/platform-master-assets/*
+        rewrite @assets /admin{uri}
+
+        import internal_only
+
+        reverse_proxy http://platform-master:8001 {
+            header_up X-Real-IP {remote_host}
+            header_up X-Service-Name platform-master
+            header_up X-Forwarded-Prefix /admin
+        }
+    }
+
+    # Fallback
+    handle {
+        respond "Service not found" 404
+    }
+}

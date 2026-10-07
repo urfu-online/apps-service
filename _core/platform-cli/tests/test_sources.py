@@ -128,10 +128,9 @@ EXPECTED_MODULES = frozenset(
 FORBIDDEN_IMPORT_ROOTS = frozenset({"typer", "rich", "click"})
 
 #: Заготовки портов: тело метода → ``NotImplementedError``, docstring — фаза наполнения.
-#: ``DockerAdapter`` (T4), ``ProbeAdapter`` (T6) и ``MasterAdapter`` (T7) исключены:
-#: их порты наполнены в P2.
+#: ``DockerAdapter`` (T4), ``CaddyAdapter`` (T5), ``ProbeAdapter`` (T6) и
+#: ``MasterAdapter`` (T7) исключены: их порты наполнены в P2.
 STUB_CALLS = [
-    (CaddyAdapter(), "routes", ()),
     (CacheAdapter(), "get", ("key",)),
     (JournalAdapter(), "record", ("deployed svc",)),
     (LocksManager(), "acquire", ("global",)),
@@ -349,7 +348,6 @@ def test_skeleton_methods_raise_not_implemented(adapter: object, method: str, ar
 @pytest.mark.parametrize(
     "adapter",
     [
-        CaddyAdapter(),
         CacheAdapter(),
         JournalAdapter(),
         LocksManager(),
@@ -357,7 +355,7 @@ def test_skeleton_methods_raise_not_implemented(adapter: object, method: str, ar
     ids=lambda value: type(value).__name__,
 )
 def test_skeleton_docstrings_declare_phase(adapter: object) -> None:
-    """Скелет указывает фазу наполнения «наполняется в Pn» (DockerAdapter — T4, MasterAdapter — T7)."""
+    """Скелет указывает фазу наполнения «наполняется в Pn» (адаптеры T4/T5/T7 исключены)."""
     doc = inspect.getdoc(adapter) or ""
     assert re.search(r"наполн\w* в P\d", doc), f"{type(adapter).__name__}: в docstring нет фазы наполнения"
 
@@ -1868,3 +1866,271 @@ def test_t7_config_resolution_failure_degrades_without_raising(monkeypatch: pyte
     assert info.note
     assert adapter.health_snapshot() is None
     assert adapter.last_backups() == []
+
+
+# --- T5: CaddyReader — маршруты conf.d (core/caddy_parse + sources/caddy) --------------------
+
+#: Фикстуры прод-среза conf.d (шаблоны master + мусор регрессии §11.6.3²).
+_T5_CADDY_CONF_D = Path(__file__).resolve().parent / "fixtures" / "caddy-conf.d"
+
+#: Мини-конфиг сайта для адаптерных тестов.
+_T5_API_SITE = "api.example.test {\n    reverse_proxy http://api-web:8000\n}\n"
+
+
+def _t5_fixture(name: str) -> str:
+    return (_T5_CADDY_CONF_D / name).read_text(encoding="utf-8")
+
+
+def _t5_parse(text: str) -> list:
+    """Чистый парсер T5 (импорт в функции — общий import-блок не меняем: параллельные T10/T11)."""
+    from apps_platform.core import caddy_parse
+
+    return caddy_parse.parse_caddy_text(text)
+
+
+def _t5_keys(routes: list) -> set[tuple[str, str, str]]:
+    return {(route.domain, route.path, route.upstream) for route in routes}
+
+
+def test_t5_parse_domain_site_extracts_domain_and_upstream() -> None:
+    """Site-блок прод-шаблона domain: домен + upstream, path у корня пустой (§5.1)."""
+    routes = _t5_parse(_t5_fixture("support.caddy"))
+
+    assert _t5_keys(routes) == {("support.example.test", "", "support-zammad-web:80")}
+
+
+def test_t5_parse_named_matchers_resolve_handle_paths() -> None:
+    """``handle @matcher`` берёт путь из ``path``-директивы матчера (subfolder-шаблон master)."""
+    routes = _t5_parse(_t5_fixture("_subfolder_apps.example.test.caddy"))
+
+    assert _t5_keys(routes) == {
+        ("apps.example.test", "", ""),
+        ("apps.example.test", "/course-archive-explorer/*", "course-archive-explorer-frontend-1:8080"),
+        ("apps.example.test", "/admin/*", "platform-master:8001"),
+    }
+
+
+def test_t5_parse_literal_handle_path_v1_parity() -> None:
+    """``handle /api/*`` — путь как есть (паритет с v1 ``parse_caddy_config``)."""
+    routes = _t5_parse("example.com {\n    handle /api/* {\n        reverse_proxy http://localhost:8000\n    }\n}\n")
+
+    assert ("example.com", "/api/*", "localhost:8000") in _t5_keys(routes)
+
+
+def test_t5_parse_upstream_strips_http_prefix_only() -> None:
+    """Upstream перенесён из v1: ``http://``-префикс отбрасывается, ``host:port`` без схемы — как есть."""
+    routes = _t5_parse(
+        "api.example.com {\n    reverse_proxy http://backend-service:8080\n}\n"
+        "tcp.example.com {\n    reverse_proxy host.docker.internal:9000\n}\n"
+    )
+
+    keys = _t5_keys(routes)
+    assert ("api.example.com", "", "backend-service:8080") in keys
+    assert ("tcp.example.com", "", "host.docker.internal:9000") in keys
+
+
+def test_t5_parse_junk_lines_and_blocks_never_become_routes() -> None:
+    """Мусор §11.6.3² (``https://tls``, ``https://@sentry`` и блоки ``tls {``/``@sentry {``) — не маршруты."""
+    text = (
+        "https://tls\n"
+        "https://@sentry\n"
+        "https://apps.openedu.urfu.ru@sentry\n"
+        "tls {\n    protocols tls1.2 tls1.3\n}\n"
+        "@sentry {\n    path /sentry/*\n}\n"
+        "route {\n    uri /api/*\n}\n"
+        "example.test {\n    reverse_proxy http://localhost:8000\n}\n"
+    )
+    routes = _t5_parse(text)
+
+    assert _t5_keys(routes) == {("example.test", "", "localhost:8000")}
+    for domain, path, _upstream in _t5_keys(routes):
+        assert "://" not in domain and "@" not in domain, domain
+        assert "@" not in path, path
+
+
+def test_t5_parse_sentry_fixture_has_no_url_junk() -> None:
+    """Прод-мусор sentry: ``handle @sentry`` получает путь ``/sentry/*``, а не ``@sentry`` (URL-мусор ²)."""
+    routes = _t5_parse(_t5_fixture("sentry.caddy"))
+
+    assert _t5_keys(routes) == {
+        ("apps.example.test", "", ""),
+        ("apps.example.test", "/sentry/*", "sentry-web:9000"),
+    }
+    assert all(not route.path.startswith("@") for route in routes)
+    assert all("://" not in route.domain for route in routes)
+
+
+def test_t5_parse_unresolvable_handle_matcher_does_not_invent_path() -> None:
+    """``handle @ghost`` без matcher-блока: путь не выдумывается (не ``@ghost``), upstream — корню сайта."""
+    routes = _t5_parse("example.test {\n    handle @ghost {\n        reverse_proxy http://ghost:9000\n    }\n}\n")
+
+    assert _t5_keys(routes) == {("example.test", "", "ghost:9000")}
+
+
+def test_t5_parse_anonymous_handle_binds_upstream_to_site() -> None:
+    """Анонимный ``handle {`` маршрут не создаёт (как в v1) — ``reverse_proxy`` достаётся корню сайта."""
+    routes = _t5_parse("example.test {\n    handle {\n        reverse_proxy http://fallback:80\n    }\n}\n")
+
+    assert _t5_keys(routes) == {("example.test", "", "fallback:80")}
+
+
+def test_t5_parse_duplicate_domains_preserved_for_t8() -> None:
+    """Дубли домена не схлопываются: их видит ``caddy/duplicate-domain`` (T8), парсер только честен."""
+    routes = _t5_parse(
+        "example.test {\n    reverse_proxy http://one:80\n}\n" "example.test {\n    reverse_proxy http://two:80\n}\n"
+    )
+
+    assert [route.upstream for route in routes] == ["one:80", "two:80"]
+    assert len(routes) == 2
+
+
+def test_t5_parse_port_site_address() -> None:
+    """Порт-сайт ``:443 {`` (шаблон port) — маршрут с меткой ``:443``, не мусор и не домен."""
+    routes = _t5_parse(_t5_fixture("caddy_port.caddy"))
+
+    assert _t5_keys(routes) == {(":443", "", "caddy:80")}
+
+
+def test_t5_parse_orphan_route_keeps_empty_upstream() -> None:
+    """Site без ``reverse_proxy`` — маршрут с пустым upstream (вход ``caddy/orphan-route``, T8)."""
+    routes = _t5_parse('example.test {\n    respond "hello" 200\n}\n')
+
+    assert _t5_keys(routes) == {("example.test", "", "")}
+
+
+def test_t5_parse_returns_frozen_routes_without_source_file() -> None:
+    """Чистый парсер отдаёт frozen ``CaddyRoute`` c ``source_file=None`` (заполняет адаптер)."""
+    from apps_platform.core.models import CaddyRoute
+
+    routes = _t5_parse("example.test {\n    reverse_proxy http://web:80\n}\n")
+
+    assert routes and all(isinstance(route, CaddyRoute) for route in routes)
+    assert all(route.source_file is None for route in routes)
+
+
+def test_t5_caddy_parse_module_is_pure() -> None:
+    """``core/caddy_parse.py`` — чистый домен: без I/O/процессов/внешних библиотек (§14.7)."""
+    path = Path(__file__).resolve().parents[1] / "apps_platform" / "core" / "caddy_parse.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    roots: set[str] = set()
+    calls: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            roots.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            roots.add(node.module.split(".")[0])
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            calls.add(node.func.id)
+    forbidden = {"os", "subprocess", "socket", "pathlib", "typer", "rich", "click", "docker", "requests", "aiohttp"}
+    assert roots.isdisjoint(forbidden), f"запрещённые импорты в caddy_parse.py: {sorted(roots & forbidden)}"
+    io_calls = {"print", "open"} & calls
+    assert not io_calls, f"запрещённые вызовы (I/O/вывод) в caddy_parse.py: {sorted(io_calls)}"
+
+
+def test_t5_routes_reads_prod_slice_conf_d() -> None:
+    """Адаптер читает прод-срез conf.d: все маршруты файлов с domain/path/upstream (§5.1)."""
+    routes = CaddyAdapter(conf_d=_T5_CADDY_CONF_D).routes()
+
+    assert _t5_keys(routes) == {
+        ("apps.example.test", "", ""),
+        ("apps.example.test", "/course-archive-explorer/*", "course-archive-explorer-frontend-1:8080"),
+        ("apps.example.test", "/admin/*", "platform-master:8001"),
+        (":443", "", "caddy:80"),
+        ("apps.example.test", "/sentry/*", "sentry-web:9000"),
+        ("support.example.test", "", "support-zammad-web:80"),
+        ("urfu-forms.apps.example.test", "", "urfu_forms_backend:8000"),
+    }
+    assert len(routes) == 8
+
+
+def test_t5_routes_set_source_file_and_keep_cross_file_duplicates() -> None:
+    """У каждого маршрута ``source_file`` — его ``.caddy``-файл; дубли между файлами сохраняются (T8)."""
+    routes = CaddyAdapter(conf_d=_T5_CADDY_CONF_D).routes()
+
+    assert [route.source_file.name for route in routes] == [
+        "_subfolder_apps.example.test.caddy",
+        "_subfolder_apps.example.test.caddy",
+        "_subfolder_apps.example.test.caddy",
+        "caddy_port.caddy",
+        "sentry.caddy",
+        "sentry.caddy",
+        "support.caddy",
+        "urfu-forms.caddy",
+    ]
+    roots = [route for route in routes if (route.domain, route.path) == ("apps.example.test", "")]
+    assert len(roots) == 2
+    assert {route.source_file.name for route in roots} == {"_subfolder_apps.example.test.caddy", "sentry.caddy"}
+
+
+def test_t5_routes_missing_conf_d_returns_empty() -> None:
+    """Отсутствие каталога conf.d → пустой список (причина Observation — на уровне use case)."""
+    assert CaddyAdapter(conf_d=Path("нет-такого-каталога")).routes() == []
+
+
+def test_t5_routes_resolves_conf_d_from_ops_config(tmp_path: Path) -> None:
+    """Каталог резолвится по ops-конфигу: ``<root>/<core_path>/caddy/conf.d`` (дефолт ``_core``)."""
+    from apps_platform.config import make_app_config
+
+    conf_d = tmp_path / "_core" / "caddy" / "conf.d"
+    conf_d.mkdir(parents=True)
+    (conf_d / "api.caddy").write_text(_T5_API_SITE, encoding="utf-8")
+
+    adapter = CaddyAdapter(config=make_app_config(root=tmp_path, ops_config={"core_path": "_core"}))
+
+    assert _t5_keys(adapter.routes()) == {("api.example.test", "", "api-web:8000")}
+
+
+def test_t5_routes_respects_core_path_override(tmp_path: Path) -> None:
+    """``core_path`` из ops-конфига переносит каталог caddy (не только дефолтный ``_core``)."""
+    from apps_platform.config import make_app_config
+
+    conf_d = tmp_path / "corex" / "caddy" / "conf.d"
+    conf_d.mkdir(parents=True)
+    (conf_d / "api.caddy").write_text(_T5_API_SITE, encoding="utf-8")
+
+    adapter = CaddyAdapter(config=make_app_config(root=tmp_path, ops_config={"core_path": "corex"}))
+
+    assert _t5_keys(adapter.routes()) == {("api.example.test", "", "api-web:8000")}
+
+
+def test_t5_routes_config_failure_degrades_to_empty(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Отказ резолвинга ``AppConfig`` (нет ops-конфига) → пустой список, не traceback (матрица §11.2)."""
+    from apps_platform.sources import caddy as caddy_source
+
+    def _boom() -> object:
+        raise PlatformError(code="config_not_found", message="нет конфига")
+
+    monkeypatch.setattr(caddy_source, "make_app_config", _boom)
+
+    assert CaddyAdapter().routes() == []
+
+
+def test_t5_routes_skips_unreadable_file(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Нечитаемый файл пропускается (как в v1) — маршруты остальных файлов не теряются."""
+    real_read_text = Path.read_text
+
+    def _fake_read_text(self: Path, *args: object, **kwargs: object) -> str:
+        if self.name == "sentry.caddy":
+            raise OSError("битый файл")
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", _fake_read_text)
+
+    routes = CaddyAdapter(conf_d=_T5_CADDY_CONF_D).routes()
+    names = {route.source_file.name for route in routes}
+
+    assert "sentry.caddy" not in names
+    assert "support.caddy" in names
+
+
+def test_t5_routes_ignores_non_caddy_and_inc_files(tmp_path: Path) -> None:
+    """Читаются только ``*.caddy``: ``.caddy.inc`` (ручные include) и посторонние файлы — нет."""
+    conf_d = tmp_path / "conf.d"
+    conf_d.mkdir()
+    (conf_d / "site.caddy").write_text("site.example.test {\n    reverse_proxy http://web:80\n}\n", encoding="utf-8")
+    (conf_d / "manual.caddy.inc").write_text("inc.example.test {\n}\n", encoding="utf-8")
+    (conf_d / "notes.txt").write_text("мусор\n", encoding="utf-8")
+
+    routes = CaddyAdapter(conf_d=conf_d).routes()
+
+    assert _t5_keys(routes) == {("site.example.test", "", "web:80")}

@@ -1,0 +1,22 @@
+# Auto-subdomain: urfu-forms.apps.example.test
+# Service: urfu-forms | Version: 1.4.2
+# Generated: 2026-10-06 04:12:03
+
+urfu-forms.apps.example.test {
+    import common_headers
+    import logging urfu-forms auto_subdomain
+
+    tls {
+        on_demand
+    }
+
+    reverse_proxy http://urfu_forms_backend:8000 {
+        health_uri /healthz
+        health_interval 30s
+
+        header_up X-Real-IP {remote_host}
+        header_up X-Forwarded-For {remote_host}
+        header_up X-Forwarded-Proto {scheme}
+        header_up X-Service-Name urfu-forms
+    }
+}

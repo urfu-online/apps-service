@@ -10,7 +10,7 @@ ADR-ревью; новые методы появляются в существу
 
 1. ``ServiceDiscovery``  — полный контракт P2 (манифесты/каталог), адаптер ``sources/filesystem.py``;
 2. ``DockerReader``      — контракт P2 (T4), адаптер ``sources/docker.py``;
-3. ``CaddyReader``       — заготовка, адаптер ``sources/caddy.py``;
+3. ``CaddyReader``       — контракт P2 (T5), адаптер ``sources/caddy.py``;
 4. ``MasterGateway``     — заготовка, адаптер ``sources/master.py``;
 5. ``HealthProber``      — контракт P2 (T6), адаптер ``sources/probe.py``;
 6. ``LockManager``       — заготовка, адаптер ``sources/locks.py``;
@@ -28,6 +28,7 @@ from typing import Protocol, runtime_checkable
 
 from .models import (
     BackupRow,
+    CaddyRoute,
     ContainerFact,
     DependencyStatus,
     HealthResult,
@@ -96,12 +97,18 @@ class DockerReader(Protocol):
 
 @runtime_checkable
 class CaddyReader(Protocol):
-    """Порт чтения конфигурации Caddy: адаптер ``sources/caddy.py`` (обёртка над ``caddy_parser``).
+    """Порт чтения конфигурации Caddy: адаптер ``sources/caddy.py`` (T5, P2; §5.1).
 
-    Заготовка: наполняется в P2.
+    Контракт P2: ``routes()`` — маршруты ``conf.d/*.caddy`` как
+    ``CaddyRoute(domain, path, upstream, source_file)``; чистый разбор —
+    ``core/caddy_parse`` (перенос логики ``caddy_parser``, §10.5). URL из
+    маршрутов не вычисляются никогда (правило §4.4). Недоступность источника
+    (нет каталога ``conf.d``, конфиг не резолвится) — пустой список, не
+    исключение; причина оформляется ``Observation`` на уровне use case.
+    Admin API Caddy — P6, в порт не входит.
     """
 
-    def routes(self) -> object: ...
+    def routes(self) -> list[CaddyRoute]: ...
 
 
 @runtime_checkable

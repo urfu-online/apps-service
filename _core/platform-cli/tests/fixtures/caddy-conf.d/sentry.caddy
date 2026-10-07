@@ -1,0 +1,31 @@
+# Service: sentry | Version: 24.8.0
+# Generated: 2026-10-06 04:12:03
+
+https://tls
+https://@sentry
+https://apps.openedu.urfu.ru@sentry
+
+apps.example.test {
+    import common_headers
+    import logging sentry domain
+
+    tls {
+        protocols tls1.2 tls1.3
+    }
+
+    @sentry {
+        path /sentry/*
+    }
+
+    handle @sentry {
+        reverse_proxy http://sentry-web:9000 {
+            header_up X-Real-IP {remote_host}
+            header_up X-Service-Name sentry
+        }
+    }
+
+    # Fallback
+    handle {
+        respond "Service not found" 404
+    }
+}

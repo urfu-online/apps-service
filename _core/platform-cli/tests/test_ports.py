@@ -13,6 +13,7 @@ import pytest
 from apps_platform.core import ports
 from apps_platform.core.models import (
     BackupRow,
+    CaddyRoute,
     ContainerFact,
     DependencyStatus,
     HealthResult,
@@ -80,8 +81,8 @@ class FakeDockerReader:
 
 
 class FakeCaddyReader:
-    def routes(self) -> object:
-        return {}
+    def routes(self) -> list[CaddyRoute]:
+        return []
 
 
 class FakeMasterGateway:
@@ -243,13 +244,22 @@ def test_health_prober_contract_signature() -> None:
     assert hints["return"] is HealthResult
 
 
+def test_caddy_reader_contract_signature() -> None:
+    """CaddyReader — контракт §5.1 (T5): ``routes() -> list[CaddyRoute]`` (URL из маршрутов не вычисляются, §4.4)."""
+    hints = typing.get_type_hints(ports.CaddyReader.routes)
+    assert hints["return"] == list[CaddyRoute]
+    routes = FakeCaddyReader().routes()
+    assert isinstance(routes, list)
+    assert routes == []
+
+
 def test_stub_ports_docstrings_declare_phase() -> None:
     """Каждая заготовка порта в docstring указывает фазу наполнения «наполняется в Pn».
 
-    ``DockerReader`` (T4), ``HealthProber`` (T6) и ``MasterGateway`` (T7) исключены:
-    контракты §5.1 наполнены в P2.
+    ``DockerReader`` (T4), ``CaddyReader`` (T5), ``HealthProber`` (T6) и
+    ``MasterGateway`` (T7) исключены: контракты §5.1 наполнены в P2.
     """
-    stubs = EXPECTED_PORTS - {"ServiceDiscovery", "DockerReader", "HealthProber", "MasterGateway"}
+    stubs = EXPECTED_PORTS - {"ServiceDiscovery", "DockerReader", "CaddyReader", "HealthProber", "MasterGateway"}
     for name in stubs:
         doc = inspect.getdoc(getattr(ports, name)) or ""
         assert "наполняется в P" in doc, f"{name}: в docstring нет фазы наполнения"
