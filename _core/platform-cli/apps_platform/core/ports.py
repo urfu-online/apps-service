@@ -27,8 +27,11 @@ from __future__ import annotations
 from typing import Protocol, runtime_checkable
 
 from .models import (
+    BackupRow,
     ContainerFact,
     DependencyStatus,
+    HealthSnapshot,
+    MasterInfo,
     ResourceRow,
     ServiceCatalog,
     ServiceManifest,
@@ -101,12 +104,28 @@ class CaddyReader(Protocol):
 
 @runtime_checkable
 class MasterGateway(Protocol):
-    """Порт Master API: адаптер ``sources/master.py`` (обёртка над ``api_client``).
+    """Порт Master API: адаптер ``sources/master.py`` на ``requests`` (T7, P2; §5.1).
 
-    Заготовка: наполняется в P2 (деградация, rewrite на requests, §18.1 P2).
+    Наполнен в P2: синхронный клиент (ADR-001, без aiohttp), токен только из
+    env. Master — **опциональный** источник для ``status``/``info`` (матрица
+    §11.2): отказ не бросает наружу и не маскируется под успех.
+
+    Контракт:
+
+    - ``info()`` — ``MasterInfo`` для ``platform2 info`` (§5.2); при недоступном
+      Master — ``MasterInfo(available=False, note=причина)`` (exit 0, это отчёт).
+    - ``health_snapshot()`` — обогащение health/history от Master (§11.6.4,
+      заглушка роута): ``None``, когда роута нет (404) или Master недоступен;
+      история никогда не показывается без источника (§5.8).
+    - ``last_backups()`` — последний снапшот на сервис для секции ``backups``;
+      пустой список при недоступном Master (секция ``unavailable`` у use case).
     """
 
-    def info(self) -> object: ...
+    def info(self) -> MasterInfo: ...
+
+    def health_snapshot(self) -> HealthSnapshot | None: ...
+
+    def last_backups(self) -> list[BackupRow]: ...
 
 
 @runtime_checkable
