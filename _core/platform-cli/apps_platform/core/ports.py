@@ -8,7 +8,7 @@ ADR-ревью; новые методы появляются в существу
 
 Список (таблица §4 tech spec P1):
 
-1. ``ServiceDiscovery``  — полный контракт P1, адаптер ``sources/filesystem.py``;
+1. ``ServiceDiscovery``  — полный контракт P2 (манифесты/каталог), адаптер ``sources/filesystem.py``;
 2. ``DockerReader``      — заготовка, адаптер ``sources/docker.py``;
 3. ``CaddyReader``       — заготовка, адаптер ``sources/caddy.py``;
 4. ``MasterGateway``     — заготовка, адаптер ``sources/master.py``;
@@ -26,19 +26,33 @@ from __future__ import annotations
 
 from typing import Protocol, runtime_checkable
 
-from .models import ServiceRef
+from .models import ServiceCatalog, ServiceManifest, ServiceRef
 
 
 @runtime_checkable
 class ServiceDiscovery(Protocol):
-    """Порт discovery сервисов: адаптер ``sources/filesystem.py`` (обёртка над v1 ``get_services()``).
+    """Порт discovery сервисов: адаптер ``sources/filesystem.py`` (манифесты + каталог, T3).
 
-    Полный контракт P1 (§4 tech spec): структурированный возврат ``ServiceRef``
-    наполняется в P2 (§10.5).
+    Контракт P2 (§5.1 tech spec, наполнение T3): ``list_services()`` — по §5.1;
+    ``list_manifests()``/``manifest_issues()``/``catalog()`` — разбор манифестов
+    (Приложение B) и офлайн-каталог с URL-правилом §4.4; маркеры ``manifest_issues``
+    — вход проверок ``manifest/*`` (T8). Никакого вывода наружу порт не делает.
     """
 
     def list_services(self) -> list[ServiceRef]:
         """Все сервисы проекта (``services/{public,internal}`` + ядро) как ``ServiceRef``."""
+        ...
+
+    def list_manifests(self) -> list[tuple[ServiceRef, ServiceManifest]]:
+        """Разобранные манифесты сервисов: пара ``ServiceRef`` + ``ServiceManifest``."""
+        ...
+
+    def manifest_issues(self) -> list[tuple[ServiceRef, str]]:
+        """Маркеры битых/отсутствующих манифестов ``(ref, code)`` — факты для T8."""
+        ...
+
+    def catalog(self) -> ServiceCatalog:
+        """Офлайн-каталог сервисов с URL/меткой роутинга (правило §4.4, только манифест)."""
         ...
 
 
