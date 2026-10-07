@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Mapping
 from dataclasses import InitVar, dataclass, field
 from datetime import datetime
 from enum import StrEnum
@@ -181,3 +182,559 @@ class DeadlinePolicy:
     def new_deadline(self) -> Deadline:
         """Новый Deadline на весь бюджет от текущего момента."""
         return Deadline(self.budget_s)
+
+
+class ServiceState(StrEnum):
+    """Агрегатное состояние сервиса (§3.1, Приложение D).
+
+    Машинные значения используются дословно в `--json`; приходят из агрегации
+    контейнеров (T2, §4.2 tech spec P2). Человеческий текст (`crash-loop`,
+    `not deployed`), маркер и цвет — презентация `ui/` (T11). `unknown`
+    всегда несёт причину.
+    """
+
+    RUNNING = "running"
+    DEGRADED = "degraded"
+    STARTING = "starting"
+    RESTARTING = "restarting"
+    NOT_DEPLOYED = "not_deployed"
+    EXITED = "exited"
+    UNHEALTHY = "unhealthy"
+    CRASH_LOOP = "crash_loop"
+    UNKNOWN = "unknown"
+
+
+class HealthState(StrEnum):
+    """Состояние health-проверки (§3.1, Приложение D).
+
+    `unknown` несёт `reason` (§5.2); `not_configured` — факт конфигурации
+    (нет `health.endpoint`); `not_applicable` — порт-сервис, TCP-проверка
+    пройдена (§4.3 tech spec P2).
+    """
+
+    OK = "ok"
+    FAILING = "failing"
+    UNKNOWN = "unknown"
+    NOT_CONFIGURED = "not_configured"
+    NOT_APPLICABLE = "not_applicable"
+
+
+class ProbeKind(StrEnum):
+    """Вид прямой health-пробы (§3.2 tech spec P2): HTTP GET или TCP-connect."""
+
+    HTTP = "http"
+    TCP = "tcp"
+
+
+class ProjectRootSource(StrEnum):
+    """Источник определения project root для `platform2 info` (§3.3, §7 tech spec P2)."""
+
+    FLAG = "flag"
+    ENV = "env"
+    MARKER = "marker"
+    CONFIG = "config"
+    CWD = "cwd"
+
+
+@dataclass(frozen=True)
+class RoutingEntry:
+    """Запись routing из манифеста сервиса (Приложение B, §3.2 tech spec P2).
+
+    Поля:
+        type — тип маршрута: domain / subfolder / port.
+        domain — домен для типа domain/subfolder.
+        base_domain — базовый домен для subfolder.
+        path — путь для subfolder.
+        port — внешний порт для типа port.
+        internal_port — порт контейнера, на который проксирует Caddy.
+        container_name — имя контейнера-бэкенда (обязательное в манифесте).
+        auto_subdomain — автоматический поддомен `<name>.<base>`.
+    """
+
+    type: Routing
+    domain: str | None = None
+    base_domain: str | None = None
+    path: str | None = None
+    port: int | None = None
+    internal_port: int | None = None
+    container_name: str | None = None
+    auto_subdomain: bool = False
+
+
+@dataclass(frozen=True)
+class ServiceManifest:
+    """Полный манифест сервиса (Приложение B, §3.2 tech spec P2).
+
+    Различает два разных состояния routing:
+        routing is None — поле в манифесте забыто (warning `manifest/routing`);
+        routing_none is True — осознанное `routing: none` (note, порт-сервис).
+
+    Поля:
+        name — имя сервиса (равно имени каталога).
+        visibility — видимость из манифеста.
+        routing — список записей routing; None — поле отсутствует.
+        routing_none — манифест явно задаёт `routing: none`.
+        health_endpoint — путь `health.endpoint`; None — health не настроен.
+        backup_enabled — `backup.enabled`; None — секция backup отсутствует.
+    """
+
+    name: str
+    visibility: Visibility
+    routing: list[RoutingEntry] | None = None
+    routing_none: bool = False
+    health_endpoint: str | None = None
+    backup_enabled: bool | None = None
+
+
+@dataclass(frozen=True)
+class ContainerFact:
+    """Факт одного контейнера Docker из пакетного сбора (§3.2 tech spec P2).
+
+    Поля:
+        id — идентификатор контейнера.
+        name — имя контейнера.
+        compose_project — значение метки `com.docker.compose.project`; None — метки нет.
+        labels — все метки контейнера.
+        state — сырое состояние Docker (`running`, `exited`, `created`, …).
+        health — сырое health-состояние (`healthy`, `unhealthy`, `starting`); None — не задано.
+        exit_code — код выхода; None для работающего контейнера.
+        restart_count — число рестартов контейнера.
+        networks — карта «имя сети → IP контейнера».
+        published_ports — пары `(host_port, container_port)`.
+        mem_usage — потребление памяти в байтах; None при недоступности stats.
+        mem_limit — лимит памяти в байтах; None при недоступности stats.
+        log_size — размер логов в байтах; None при недоступности.
+    """
+
+    id: str
+    name: str
+    compose_project: str | None
+    labels: Mapping[str, str]
+    state: str
+    health: str | None
+    exit_code: int | None
+    restart_count: int
+    networks: Mapping[str, str]
+    published_ports: list[tuple[int, int]]
+    mem_usage: int | None = None
+    mem_limit: int | None = None
+    log_size: int | None = None
+
+
+@dataclass(frozen=True)
+class ProbeTarget:
+    """Цель прямой health-пробы (§3.2 tech spec P2, стратегия Q6 §4.3).
+
+    Поля:
+        host — хост пробы (IP контейнера или 127.0.0.1).
+        port — порт пробы.
+        kind — вид пробы: http / tcp.
+        path — путь HTTP GET; None для TCP.
+    """
+
+    host: str
+    port: int
+    kind: ProbeKind
+    path: str | None = None
+
+
+@dataclass(frozen=True)
+class HealthResult:
+    """Результат health-проверки с provenance (§3.2 tech spec P2).
+
+    Поля:
+        state — состояние health.
+        reason — причина для `unknown`/`failing`; иначе None.
+        source — источник наблюдения (direct_probe или master).
+        observed_at — момент наблюдения (timezone-aware datetime).
+        stale — результат устарел относительно порога свежести (§11.3).
+        history — человекочитаемая история из Master («падает 12 мин»); None — нет.
+    """
+
+    state: HealthState
+    source: ObservationSource
+    observed_at: datetime
+    reason: str | None = None
+    stale: bool = False
+    history: str | None = None
+
+
+@dataclass(frozen=True)
+class ServiceMatch:
+    """Сопоставление сервиса с его контейнерами (§3.2 tech spec P2, §11.6.1).
+
+    Поля:
+        service — сервис.
+        containers — сопоставленные ему контейнеры.
+    """
+
+    service: ServiceRef
+    containers: list[ContainerFact]
+
+
+@dataclass(frozen=True)
+class ContainerRef:
+    """Краткая ссылка на контейнер внутри строки status (§3.3 tech spec P2).
+
+    Поля:
+        name — имя контейнера.
+        state — сырое состояние Docker.
+        health — сырое health-состояние; None — не задано.
+        restart_count — число рестартов.
+    """
+
+    name: str
+    state: str
+    health: str | None = None
+    restart_count: int = 0
+
+
+@dataclass(frozen=True)
+class SectionResult:
+    """Результат одной секции отчёта (§3.3, §10.4 спеки).
+
+    Отдельного поля `warnings` нет: предупреждения — это `Finding` с
+    `level=warning`.
+
+    Поля:
+        state — состояние сборки секции: complete / partial / unavailable.
+        data — типизированные данные секции; None — данных нет.
+        observations — наблюдения по каждому источнику секции.
+        findings — проблемы и предупреждения секции.
+    """
+
+    state: SectionState
+    data: object | None = None
+    observations: list[Observation] = field(default_factory=list)
+    findings: list[Finding] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class ValidationSummary:
+    """Сводка ValidationReport (§3.3, §10.4 спеки).
+
+    Поля:
+        errors — число findings уровня error.
+        warnings — число findings уровня warning.
+        notes — число findings уровня note.
+        services_ok — число сервисов без findings.
+        services_with_findings — число сервисов хотя бы с одним finding.
+    """
+
+    errors: int = 0
+    warnings: int = 0
+    notes: int = 0
+    services_ok: int = 0
+    services_with_findings: int = 0
+
+
+@dataclass(frozen=True)
+class ValidationReport:
+    """Полный отчёт проверок (§3.3, §10.4 спеки); JSON-вид — §7 tech spec P2.
+
+    Поля:
+        started_at — начало проверки.
+        finished_at — завершение проверки.
+        scope — выбранные сервисы; None — вся платформа (all).
+        observations — опрошенные источники и их свежесть.
+        findings — найденные проблемы и предупреждения.
+        summary — агрегаты по findings.
+        schema_version — версия JSON-схемы (в P2 — 1).
+    """
+
+    started_at: datetime
+    finished_at: datetime
+    scope: list[ServiceRef] | None = None
+    observations: list[Observation] = field(default_factory=list)
+    findings: list[Finding] = field(default_factory=list)
+    summary: ValidationSummary = field(default_factory=ValidationSummary)
+    schema_version: int = 1
+
+
+@dataclass(frozen=True)
+class StatusSummary:
+    """Сводка StatusReport (§3.3 tech spec P2, формула §4.2).
+
+    Поля:
+        services_total — всего сервисов в scope.
+        services_running — сервисов в состоянии running.
+        attention — сервисов, требующих внимания (§8.3).
+        problems — число проблем секции problems.
+    """
+
+    services_total: int = 0
+    services_running: int = 0
+    attention: int = 0
+    problems: int = 0
+
+
+@dataclass(frozen=True)
+class StatusReport:
+    """Отчёт команды `platform2 status` (§3.3, §10.4 спеки); JSON-вид — §7 tech spec P2.
+
+    Поля:
+        scope — выбранные сервисы; None — вся платформа (all).
+        complete — все секции собраны как complete.
+        sections — карта «имя секции → результат» (канонический порядок — ui/).
+        summary — агрегаты сводки.
+        sources — источники, задействованные в сборе.
+        elapsed_s — длительность сбора в секундах.
+    """
+
+    scope: list[ServiceRef] | None = None
+    complete: bool = True
+    sections: Mapping[str, SectionResult] = field(default_factory=dict)
+    summary: StatusSummary = field(default_factory=StatusSummary)
+    sources: list[ObservationSource] = field(default_factory=list)
+    elapsed_s: float = 0.0
+
+
+@dataclass(frozen=True)
+class ServiceStatusRow:
+    """Строка секции `services` (§3.3 tech spec P2).
+
+    Поля:
+        service — сервис.
+        visibility — видимость сервиса.
+        state — агрегатное состояние.
+        routing_label — человекочитаемая метка роутинга.
+        url — URL из манифеста; None — URL нет (порт-сервис/забытое поле).
+        containers — контейнеры сервиса.
+    """
+
+    service: ServiceRef
+    visibility: Visibility
+    state: ServiceState
+    routing_label: str
+    url: str | None = None
+    containers: list[ContainerRef] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class HealthRow:
+    """Строка секции `health` (§3.3 tech spec P2).
+
+    Поля:
+        service — сервис.
+        result — результат health с provenance (source/observed_at/stale/history).
+    """
+
+    service: ServiceRef
+    result: HealthResult
+
+
+@dataclass(frozen=True)
+class ResourceRow:
+    """Строка секции `resources` (§3.3 tech spec P2).
+
+    Поля без источника отсутствуют (None) — соответствующая колонка не рисуется
+    (§5.8, регрессии ⁵⁻⁶).
+
+    Поля:
+        service — сервис.
+        container — имя контейнера.
+        mem_usage — потребление памяти в байтах.
+        mem_limit — лимит памяти в байтах.
+        log_size — размер логов в байтах.
+        cpu_pct — загрузка CPU в процентах.
+        disk — занимаемое место в байтах.
+    """
+
+    service: ServiceRef
+    container: str
+    mem_usage: int | None = None
+    mem_limit: int | None = None
+    log_size: int | None = None
+    cpu_pct: float | None = None
+    disk: int | None = None
+
+
+@dataclass(frozen=True)
+class BackupRow:
+    """Строка секции `backups` (§3.3 tech spec P2), данные из Master.
+
+    Без Master секция `unavailable`, строк нет.
+
+    Поля:
+        service — сервис.
+        snapshot_id — идентификатор последнего снапшота.
+        created_at — время создания снапшота.
+        age_s — возраст снапшота в секундах.
+        size — размер снапшота в байтах.
+    """
+
+    service: ServiceRef
+    snapshot_id: str | None = None
+    created_at: datetime | None = None
+    age_s: float | None = None
+    size: int | None = None
+
+
+@dataclass(frozen=True)
+class CatalogEntry:
+    """Запись офлайн-каталога сервисов (§3.3 tech spec P2, JSON §7).
+
+    Поля:
+        name — имя сервиса.
+        visibility — видимость сервиса.
+        routing_label — человекочитаемая метка роутинга.
+        path — каталог сервиса.
+        manifest_path — путь к `service.yml`.
+        url — URL из манифеста; None — URL нет.
+        routes — записи routing из манифеста.
+    """
+
+    name: str
+    visibility: Visibility
+    routing_label: str
+    path: Path
+    manifest_path: Path
+    url: str | None = None
+    routes: list[RoutingEntry] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class ServiceCatalog:
+    """Отчёт команды `platform2 service list` (§3.3 tech spec P2).
+
+    Поля:
+        observed_at — момент чтения каталога.
+        entries — записи каталога.
+        source — источник каталога (filesystem).
+    """
+
+    observed_at: datetime
+    entries: list[CatalogEntry] = field(default_factory=list)
+    source: ObservationSource = ObservationSource.FILESYSTEM
+
+
+@dataclass(frozen=True)
+class DependencyStatus:
+    """Статус внешней зависимости для `platform2 info` (§3.3, §5.1 tech spec P2).
+
+    Поля:
+        name — имя зависимости (docker, caddy, master, …).
+        available — зависимость доступна.
+        version — версия; None — неизвестна/недоступна.
+        note — причина недоступности/деградации; иначе None.
+    """
+
+    name: str
+    available: bool
+    version: str | None = None
+    note: str | None = None
+
+
+@dataclass(frozen=True)
+class InfoPaths:
+    """Пути окружения в InfoReport (§3.3, JSON §7 tech spec P2).
+
+    Поля:
+        ops_config — путь к ops-конфигу.
+        user_config — путь к пользовательскому конфигу.
+        cache_dir — каталог кэша.
+        locks_dir — каталог lock-файлов.
+    """
+
+    ops_config: Path | None = None
+    user_config: Path | None = None
+    cache_dir: Path | None = None
+    locks_dir: Path | None = None
+
+
+@dataclass(frozen=True)
+class EnvironmentFacts:
+    """Факты окружения в InfoReport (§3.3, JSON §7 tech spec P2).
+
+    Поля:
+        no_color — вывод без цвета.
+        term — значение TERM.
+        platform_env — значение PLATFORM_ENV.
+        ssl_verify — проверка TLS при обращении к Master.
+        containerized — запуск из контейнера.
+    """
+
+    no_color: bool = False
+    term: str | None = None
+    platform_env: str | None = None
+    ssl_verify: bool = True
+    containerized: bool = False
+
+
+@dataclass(frozen=True)
+class InfoReport:
+    """Отчёт команды `platform2 info` (§3.3, §5.2 tech spec P2; F14).
+
+    Поля:
+        cli_version — версия CLI.
+        project_root — корень проекта.
+        project_root_source — откуда определён корень.
+        paths — пути конфигов/кэша/lock'ов.
+        dependencies — статусы внешних зависимостей.
+        environment — факты окружения.
+    """
+
+    cli_version: str
+    project_root: Path
+    project_root_source: ProjectRootSource
+    paths: InfoPaths = field(default_factory=InfoPaths)
+    dependencies: list[DependencyStatus] = field(default_factory=list)
+    environment: EnvironmentFacts = field(default_factory=EnvironmentFacts)
+
+
+@dataclass(frozen=True)
+class CaddyRoute:
+    """Маршрут из конфигов Caddy (§5.1 tech spec P2).
+
+    Поля:
+        domain — домен маршрута.
+        path — путь маршрута.
+        upstream — адрес бэкенда.
+        source_file — файл `conf.d`, откуда прочитан маршрут; None у чистого парсера.
+    """
+
+    domain: str
+    path: str
+    upstream: str
+    source_file: Path | None = None
+
+
+@dataclass(frozen=True)
+class MasterInfo:
+    """Ответ Master API о себе для `platform2 info` (§5.1 tech spec P2).
+
+    Поля:
+        available — Master доступен.
+        version — версия Master.
+        api_version — версия API Master.
+        compatible — совместимость major-версии API; None — не определена.
+        note — причина недоступности/несовместимости; иначе None.
+    """
+
+    available: bool
+    version: str | None = None
+    api_version: str | None = None
+    compatible: bool | None = None
+    note: str | None = None
+
+
+@dataclass(frozen=True)
+class HealthSnapshot:
+    """Обёртка данных обогащения health от Master (§5.1, §11.6.4, §15.1 tech spec P2).
+
+    Роут Master для снапшота — заглушка: до появления контракта сюда попадают
+    только доступные поля; при 404/недоступности Master возвращается None.
+
+    Поля:
+        state — состояние health из Master; None — неизвестно.
+        history — человекочитаемая история; None — нет данных.
+        observed_at — время снапшота; None — неизвестно.
+        probe_match — совпадает ли снапшот с результатом прямой пробы; None — неизвестно.
+        note — причина отсутствия/частичности данных; иначе None.
+    """
+
+    state: HealthState | None = None
+    history: str | None = None
+    observed_at: datetime | None = None
+    probe_match: bool | None = None
+    note: str | None = None
