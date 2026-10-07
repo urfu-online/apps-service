@@ -12,7 +12,7 @@ ADR-ревью; новые методы появляются в существу
 2. ``DockerReader``      — контракт P2 (T4), адаптер ``sources/docker.py``;
 3. ``CaddyReader``       — заготовка, адаптер ``sources/caddy.py``;
 4. ``MasterGateway``     — заготовка, адаптер ``sources/master.py``;
-5. ``HealthProber``      — заготовка, адаптер ``sources/probe.py``;
+5. ``HealthProber``      — контракт P2 (T6), адаптер ``sources/probe.py``;
 6. ``LockManager``       — заготовка, адаптер ``sources/locks.py``;
 7. ``CacheStore``        — заготовка, адаптер ``sources/cache.py``;
 8. ``Journal``           — заготовка, адаптер ``sources/journal.py``.
@@ -29,6 +29,8 @@ from typing import Protocol, runtime_checkable
 from .models import (
     ContainerFact,
     DependencyStatus,
+    HealthResult,
+    ProbeTarget,
     ResourceRow,
     ServiceCatalog,
     ServiceManifest,
@@ -111,12 +113,20 @@ class MasterGateway(Protocol):
 
 @runtime_checkable
 class HealthProber(Protocol):
-    """Порт HTTP health-probe: адаптер ``sources/probe.py``.
+    """Порт прямой health-пробы: адаптер ``sources/probe.py`` (T6, P2).
 
-    Заготовка: наполняется в P2 (стратегия Q6).
+    Контракт §5.1 (стратегия Q6, §4.3 tech spec): ``probe`` пробует одну
+    ``ProbeTarget`` и возвращает ``HealthResult`` с ``source=direct_probe`` и
+    ``observed_at``. HTTP 2xx → ``ok``, иначе (код/отказ/timeout) → ``failing``;
+    TCP-connect порт-сервиса: успех → ``not_applicable``, отказ → ``failing``;
+    HTTP-цель без ``path`` → ``not_configured``. Выбор primary/fallback-цели
+    (IP контейнера → published port) — ответственность use case (§4.6, T9):
+    адаптер пробует переданную цель. Обогащение Master (история, §11.6.4) —
+    не в этом порту; результат прямой пробы никогда не выдаётся за кэш Master
+    и ``stale`` всегда ``false`` (§11.3).
     """
 
-    def probe(self, service: str) -> object: ...
+    def probe(self, target: ProbeTarget) -> HealthResult: ...
 
 
 @runtime_checkable

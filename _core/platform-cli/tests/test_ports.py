@@ -14,6 +14,10 @@ from apps_platform.core import ports
 from apps_platform.core.models import (
     ContainerFact,
     DependencyStatus,
+    HealthResult,
+    HealthState,
+    ObservationSource,
+    ProbeTarget,
     ResourceRow,
     ServiceCatalog,
     ServiceManifest,
@@ -83,8 +87,12 @@ class FakeMasterGateway:
 
 
 class FakeHealthProber:
-    def probe(self, service: str) -> object:
-        return {"service": service}
+    def probe(self, target: ProbeTarget) -> HealthResult:
+        return HealthResult(
+            state=HealthState.OK,
+            source=ObservationSource.DIRECT_PROBE,
+            observed_at=datetime.now(UTC),
+        )
 
 
 class FakeLockManager:
@@ -219,12 +227,20 @@ def test_docker_reader_contract_signatures() -> None:
     assert hints_info["return"] == DependencyStatus
 
 
+def test_health_prober_contract_signature() -> None:
+    """HealthProber — контракт §5.1 (T6): ``probe(target: ProbeTarget) -> HealthResult``."""
+    hints = typing.get_type_hints(ports.HealthProber.probe)
+    assert hints["target"] is ProbeTarget
+    assert hints["return"] is HealthResult
+
+
 def test_stub_ports_docstrings_declare_phase() -> None:
     """Каждая заготовка порта в docstring указывает фазу наполнения «наполняется в Pn».
 
-    ``DockerReader`` исключён: контракт §5.1 наполнен в P2 (T4).
+    ``DockerReader`` (T4) и ``HealthProber`` (T6) исключены: контракты §5.1
+    наполнены в P2.
     """
-    stubs = EXPECTED_PORTS - {"ServiceDiscovery", "DockerReader"}
+    stubs = EXPECTED_PORTS - {"ServiceDiscovery", "DockerReader", "HealthProber"}
     for name in stubs:
         doc = inspect.getdoc(getattr(ports, name)) or ""
         assert "наполняется в P" in doc, f"{name}: в docstring нет фазы наполнения"

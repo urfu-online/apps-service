@@ -38,9 +38,13 @@ import ast
 import inspect
 import json
 import re
+import socket
 import subprocess
-from collections.abc import Mapping
+import threading
+import time
+from collections.abc import Callable, Mapping
 from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import pytest
@@ -51,7 +55,11 @@ from apps_platform.core import docker_parse, ports
 from apps_platform.core.errors import PlatformError
 from apps_platform.core.models import (
     DependencyStatus,
+    HealthResult,
+    HealthState,
     ObservationSource,
+    ProbeKind,
+    ProbeTarget,
     ResourceRow,
     Routing,
     RoutingEntry,
@@ -118,11 +126,10 @@ EXPECTED_MODULES = frozenset(
 FORBIDDEN_IMPORT_ROOTS = frozenset({"typer", "rich", "click"})
 
 #: Заготовки портов: тело метода → ``NotImplementedError``, docstring — фаза наполнения.
-#: ``DockerAdapter`` исключён: порт ``DockerReader`` наполнен в P2 (T4).
+#: ``DockerAdapter`` (T4) и ``ProbeAdapter`` (T6) исключены: порты наполнены в P2.
 STUB_CALLS = [
     (CaddyAdapter(), "routes", ()),
     (MasterAdapter(), "info", ()),
-    (ProbeAdapter(), "probe", ("svc",)),
     (CacheAdapter(), "get", ("key",)),
     (JournalAdapter(), "record", ("deployed svc",)),
     (LocksManager(), "acquire", ("global",)),
@@ -342,7 +349,6 @@ def test_skeleton_methods_raise_not_implemented(adapter: object, method: str, ar
     [
         CaddyAdapter(),
         MasterAdapter(),
-        ProbeAdapter(),
         CacheAdapter(),
         JournalAdapter(),
         LocksManager(),
@@ -1286,3 +1292,237 @@ def test_docker_parse_module_is_pure() -> None:
             roots.add(node.module.split(".")[0])
     forbidden = {"os", "subprocess", "socket", "pathlib", "typer", "rich", "click", "docker", "requests", "aiohttp"}
     assert roots.isdisjoint(forbidden), f"запрещённые импорты в docker_parse.py: {sorted(roots & forbidden)}"
+
+
+# --- T6: HealthProber — прямая проба (Q6, §4.3) ---------------------------------------------
+#
+# Тесты используют только loopback-сокеты и подменяемые сетевые границы
+# (конструктор ``ProbeAdapter``) — без реальной сети. Primary/fallback-цели
+# строит use case (§4.6, T9); здесь проверяются правила §4.3 для одной цели.
+
+
+def _t6_raiser(exc: BaseException) -> Callable[..., None]:
+    """Подменяемая сетевая граница, всегда бросающая заданное исключение."""
+
+    def _raise(*_args: object, **_kwargs: object) -> None:
+        raise exc
+
+    return _raise
+
+
+@contextmanager
+def _t6_http_server(status: int):
+    """Локальный HTTP-сервер на loopback, отвечающий заданным кодом."""
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(status)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *_args: object) -> None:
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), _Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield "127.0.0.1", server.server_port
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+@contextmanager
+def _t6_tcp_listener():
+    """Локальный TCP-листенер на loopback (успешный TCP-connect)."""
+    listener = socket.socket()
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    try:
+        yield "127.0.0.1", listener.getsockname()[1]
+    finally:
+        listener.close()
+
+
+@contextmanager
+def _t6_hanging_http_server():
+    """Принимает соединение, но не отвечает — проверка уважения таймаута."""
+    listener = socket.socket()
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    stop = threading.Event()
+    held: list[socket.socket] = []
+
+    def _serve() -> None:
+        conn, _addr = listener.accept()
+        held.append(conn)
+        stop.wait(5.0)
+        conn.close()
+
+    thread = threading.Thread(target=_serve, daemon=True)
+    thread.start()
+    try:
+        yield "127.0.0.1", listener.getsockname()[1]
+    finally:
+        stop.set()
+        listener.close()
+        thread.join(timeout=5)
+
+
+def _t6_closed_port() -> int:
+    """Свободный loopback-порт: занять и сразу освободить (отказ соединения)."""
+    probe_socket = socket.socket()
+    probe_socket.bind(("127.0.0.1", 0))
+    port = probe_socket.getsockname()[1]
+    probe_socket.close()
+    return port
+
+
+def _t6_http_target(host: str, port: int, path: str | None = "/healthz") -> ProbeTarget:
+    return ProbeTarget(host=host, port=port, kind=ProbeKind.HTTP, path=path)
+
+
+def _t6_tcp_target(host: str, port: int) -> ProbeTarget:
+    return ProbeTarget(host=host, port=port, kind=ProbeKind.TCP)
+
+
+def test_t6_probe_http_2xx_is_ok() -> None:
+    """HTTP 2xx → ``ok`` без причины; ``path`` без ведущего слэша нормализуется."""
+    with _t6_http_server(200) as (host, port):
+        assert ProbeAdapter().probe(_t6_http_target(host, port)).state is HealthState.OK
+        assert ProbeAdapter().probe(_t6_http_target(host, port, path="healthz")).state is HealthState.OK
+
+
+def test_t6_probe_http_5xx_is_failing() -> None:
+    """HTTP не-2xx → ``failing`` с причиной-кодом (правило §4.3 п.4)."""
+    with _t6_http_server(503) as (host, port):
+        result = ProbeAdapter().probe(_t6_http_target(host, port))
+
+    assert result.state is HealthState.FAILING
+    assert result.reason == "HTTP 503"
+
+
+def test_t6_probe_http_refused_is_failing() -> None:
+    """Отказ соединения (closed loopback-порт) → ``failing`` с причиной ``connection refused``."""
+    result = ProbeAdapter().probe(_t6_http_target("127.0.0.1", _t6_closed_port()))
+
+    assert result.state is HealthState.FAILING
+    assert result.reason == "connection refused"
+
+
+def test_t6_probe_http_timeout_is_failing_and_respects_budget() -> None:
+    """Молчащий сервер: проба не зависает — ``failing``/``timeout`` в пределах бюджета."""
+    adapter = ProbeAdapter(timeout_s=0.2)
+    with _t6_hanging_http_server() as (host, port):
+        started = time.monotonic()
+        result = adapter.probe(_t6_http_target(host, port))
+        elapsed = time.monotonic() - started
+
+    assert result.state is HealthState.FAILING
+    assert result.reason == "timeout"
+    assert elapsed < 1.0
+
+
+@pytest.mark.parametrize(
+    ("exc", "expected_reason"),
+    [
+        (ConnectionRefusedError(111, "Connection refused"), "connection refused"),
+        (TimeoutError("timed out"), "timeout"),
+        (OSError(113, "No route to host"), "connection error: No route to host"),
+    ],
+    ids=["refused", "timeout", "unreachable"],
+)
+def test_t6_probe_http_transport_failures_map_to_failing(exc: BaseException, expected_reason: str) -> None:
+    """Отказ HTTP-транспорта → ``failing`` с причиной (код/отказ/timeout, §4.3 п.4)."""
+    result = ProbeAdapter(http_get=_t6_raiser(exc)).probe(_t6_http_target("172.20.0.2", 8080))
+
+    assert result.state is HealthState.FAILING
+    assert result.reason == expected_reason
+
+
+def test_t6_probe_http_without_endpoint_is_not_configured() -> None:
+    """HTTP-цель без ``path`` (``health.endpoint`` не задан) → ``not_configured``, пробы нет."""
+    adapter = ProbeAdapter(http_get=_t6_raiser(AssertionError("транспорт не должен вызываться")))
+    result = adapter.probe(_t6_http_target("127.0.0.1", 8080, path=None))
+
+    assert result.state is HealthState.NOT_CONFIGURED
+    assert result.reason == "health endpoint not configured"
+
+
+def test_t6_probe_tcp_success_is_not_applicable() -> None:
+    """TCP-connect порт-сервиса прошёл → ``not_applicable`` (HTTP-роутинга нет, но порт жив)."""
+    with _t6_tcp_listener() as (host, port):
+        result = ProbeAdapter().probe(_t6_tcp_target(host, port))
+
+    assert result.state is HealthState.NOT_APPLICABLE
+    assert result.reason is None
+
+
+def test_t6_probe_tcp_refused_is_failing() -> None:
+    """TCP-connect к закрытому порту → ``failing`` (правило §4.3 п.5)."""
+    result = ProbeAdapter().probe(_t6_tcp_target("127.0.0.1", _t6_closed_port()))
+
+    assert result.state is HealthState.FAILING
+    assert result.reason == "connection refused"
+
+
+@pytest.mark.parametrize(
+    ("exc", "expected_reason"),
+    [
+        (TimeoutError("timed out"), "timeout"),
+        (OSError(101, "Network is unreachable"), "connection error: Network is unreachable"),
+    ],
+    ids=["timeout", "unreachable"],
+)
+def test_t6_probe_tcp_transport_failures_map_to_failing(exc: BaseException, expected_reason: str) -> None:
+    """Отказ TCP-транспорта → ``failing`` с причиной (§4.3 п.5)."""
+    result = ProbeAdapter(tcp_connect=_t6_raiser(exc)).probe(_t6_tcp_target("172.20.0.2", 5432))
+
+    assert result.state is HealthState.FAILING
+    assert result.reason == expected_reason
+
+
+def test_t6_probe_unexpected_transport_error_is_unknown_with_reason() -> None:
+    """Неожиданный сбой транспорта → ``unknown`` с причиной (unknown всегда с причиной, §5.2)."""
+    result = ProbeAdapter(http_get=_t6_raiser(ValueError("boom"))).probe(_t6_http_target("127.0.0.1", 1))
+
+    assert result.state is HealthState.UNKNOWN
+    assert result.reason == "probe error: ValueError"
+
+
+def test_t6_probe_result_always_carries_provenance() -> None:
+    """Любой результат несёт ``source=direct_probe``, timezone-aware ``observed_at`` и ``stale=false``."""
+    with _t6_http_server(200) as (host, port):
+        result = ProbeAdapter().probe(_t6_http_target(host, port))
+
+    assert result.source is ObservationSource.DIRECT_PROBE
+    assert result.stale is False
+    assert result.observed_at.tzinfo is not None
+
+
+def test_t6_fallback_to_loopback_published_port_when_primary_ip_unreachable() -> None:
+    """Fallback-логика §4.6: недостижимый IP (primary) → ``failing``, затем published-цель → ``ok``.
+
+    Выбор целей делает use case (T9); адаптер достоверно пробует каждую из них.
+    """
+    with _t6_http_server(200) as (host, port):
+        primary = _t6_http_target("172.20.0.2", 8080)
+        primary_result = ProbeAdapter(http_get=_t6_raiser(OSError(113, "No route to host"))).probe(primary)
+        fallback_result = ProbeAdapter().probe(_t6_http_target(host, port))
+
+    assert host == "127.0.0.1"
+    assert primary_result.state is HealthState.FAILING
+    assert fallback_result.state is HealthState.OK
+
+
+def test_t6_probe_is_read_only_and_carries_no_master_history() -> None:
+    """Прямая проба не несёт историю Master (обогащение — T7): ``history`` всегда ``None``."""
+    with _t6_http_server(200) as (host, port):
+        result = ProbeAdapter().probe(_t6_http_target(host, port))
+
+    assert isinstance(result, HealthResult)
+    assert result.history is None
