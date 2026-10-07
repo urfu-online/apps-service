@@ -1,0 +1,21 @@
+CLI
+  версия: 2.0.0.dev
+  корень проекта: /apps (marker)
+
+Пути
+  ops-конфиг: /apps/.ops-config.yml
+  user-конфиг: ~/.config/platform/config.yml
+  кэш: ~/.cache/platform
+  locks: /apps/.platform-locks
+
+Зависимости
+  NAME    VERSION  STATUS
+  docker  5.0.0    доступен
+  caddy   2.11.2   доступен
+  master  —        недоступен (connection refused)
+
+Окружение
+  NO_COLOR: нет
+  TERM: xterm
+  SSL_VERIFY: да
+  контейнер: нет

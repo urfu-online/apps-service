@@ -102,22 +102,48 @@ def get(result_type: type) -> Renderer:
     return renderer
 
 
-def register_defaults(*, fmt: RenderFormat = "text", color_policy: ColorPolicy | None = None) -> None:
-    """Зарегистрировать стандартные рендереры ошибок P1 для режима вывода.
+def register_defaults(
+    *,
+    fmt: RenderFormat = "text",
+    color_policy: ColorPolicy | None = None,
+    width: int | None = None,
+    compact: bool = False,
+) -> None:
+    """Зарегистрировать стандартные рендереры для режима вывода (аддитивно, P1+P2).
 
-    P1 регистрирует только ошибки (``PlatformError``): ``fmt="text"`` → текст в
-    stderr (§12.3), ``fmt="json"`` → объект в stdout (§12.2, цвет не
-    применяется). Формат выбирается по глобальной опции ``--json``: реестр один
-    на запуск, composition root (T8) вызывает функцию один раз; ``color_policy``
-    — политика канала stderr, вплетается в текстовый рендерер.
+    P1: ошибки (``PlatformError``) — ``fmt="text"`` → текст в stderr (§12.3),
+    ``fmt="json"`` → объект в stdout (§12.2, цвет не применяется).
+    P2 (T11): ``StatusReport``, ``ServiceCatalog``, ``InfoReport`` — экраны §9.1
+    и схемы §7; текст — в stdout, JSON — в stdout. ``color_policy`` вплетается в
+    текстовые рендереры (политика канала stdout, §12.1), ``width``/``compact`` —
+    ширина терминала и компактный режим (§5.6; ``None`` → авто-ширина).
+
+    Формат выбирается по глобальной опции ``--json``: реестр один на запуск,
+    composition root вызывает функцию один раз.
     """
     # Локальные импорты: renderers.text/json зависят от RenderedOut этого модуля.
+    from apps_platform.core.models import InfoReport, ServiceCatalog, StatusReport
     from apps_platform.ui.renderers import json as json_renderer
     from apps_platform.ui.renderers import text as text_renderer
 
     if fmt == "text":
         register(PlatformError, partial(text_renderer.render_error, color_policy=color_policy))
+        register(
+            StatusReport,
+            partial(text_renderer.render_status, color_policy=color_policy, width=width, compact=compact),
+        )
+        register(
+            ServiceCatalog,
+            partial(text_renderer.render_catalog, color_policy=color_policy, width=width, compact=compact),
+        )
+        register(
+            InfoReport,
+            partial(text_renderer.render_info, color_policy=color_policy, width=width, compact=compact),
+        )
     elif fmt == "json":
         register(PlatformError, json_renderer.render_error)
+        register(StatusReport, json_renderer.render_status)
+        register(ServiceCatalog, json_renderer.render_catalog)
+        register(InfoReport, json_renderer.render_info)
     else:
         raise ValueError(f"неизвестный формат рендера: {fmt!r} (допустимо: 'text', 'json')")

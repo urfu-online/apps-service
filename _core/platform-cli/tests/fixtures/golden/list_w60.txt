@@ -1,0 +1,4 @@
+  api (public) https://api.example.test
+  web (public) https://example.test/web
+  imap-proxy (internal) (порт-сервис, HTTP-роутинга нет)
+  legacy (public) URL отсутствует
