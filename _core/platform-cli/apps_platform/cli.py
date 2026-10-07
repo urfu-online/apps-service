@@ -54,6 +54,7 @@ except ImportError:  # pragma: no cover — старый typer использу�
 from apps_platform.commands import legacy as legacy_commands
 from apps_platform.commands import platform_ops as platform_ops_commands
 from apps_platform.commands import service as service_commands
+from apps_platform.commands import status as status_commands
 from apps_platform.config import AppConfig, make_app_config, resolve_project_root_source
 from apps_platform.core.errors import PlatformError, cancelled, wrap_unexpected
 from apps_platform.core.models import DeadlinePolicy, ProjectRootSource
@@ -75,6 +76,7 @@ __all__ = [
     "GlobalOpts",
     "build_ctx",
     "create_app",
+    "emit",
     "extract_global_opts",
     "main",
     "run_app",
@@ -349,10 +351,12 @@ def create_app(opts: GlobalOpts | None = None) -> typer.Typer:
     конфигурацию. Обработчики команд получают ``Ctx`` ленивой фабрикой
     ``make_ctx``, замыкающейся на общие опции ``opts`` (паттерн
     ``tests/fixtures/boundary_cli.py``); без ``opts`` — дефолт (``--help``).
+    ``platform2 status`` (T9) получает ``opts`` напрямую и берёт дефолтные
+    ``GlobalOpts`` при ``opts=None``.
 
     Регистрация команд аддитивна поверх заглушек §7.5: настоящие команды
-    регистрируются **после** заглушек (поздняя регистрация Typer перезаписывает
-    одноимённую раннюю).
+    (``status`` T9, ``service``/``info`` T10) регистрируются **после** заглушек
+    (поздняя регистрация Typer перезаписывает одноимённую раннюю).
     """
     active_opts = opts if opts is not None else GlobalOpts()
     app = typer.Typer(
@@ -365,7 +369,8 @@ def create_app(opts: GlobalOpts | None = None) -> typer.Typer:
     )
     # Скрытые заглушки старых плоских команд (§7.5) — 9 штук, в help не видны.
     legacy_commands.register(app)
-    # Команды P2 (T10): service list — офлайн-каталог; info — сводка (lenient).
+    # Команды P2: status (T9), service list — офлайн-каталог (T10), info — сводка (T10).
+    status_commands.register(app, opts)
     service_commands.register(app, make_ctx=lambda: build_ctx(active_opts))
     platform_ops_commands.register(app, make_ctx=lambda: build_ctx(active_opts, lenient=True))
     return app
@@ -385,8 +390,14 @@ def _print_traceback(error: PlatformError) -> None:
     traceback.print_exception(type(root), root, root.__traceback__, file=sys.stderr)
 
 
-def _write_rendered(rendered: RenderedOut) -> None:
-    """Запись рендера в каналы (§12.1/§12.2): stdout → stdout, stderr → stderr."""
+def emit(rendered: RenderedOut) -> None:
+    """Записать ``RenderedOut`` в каналы (§12.1): печатает только этот модуль.
+
+    ``stdout`` рендерера → ``sys.stdout`` (данные/JSON-успех/JSON-ошибка),
+    ``stderr`` → ``sys.stderr`` (человеко-текст ошибок); пустая строка —
+    канал не пишется. Используется boundary и обработчиками команд (ADR-003:
+    use case и рендереры не делают print).
+    """
     if rendered.stdout:
         sys.stdout.write(rendered.stdout)
         sys.stdout.flush()
@@ -403,8 +414,7 @@ def _emit_error(error: PlatformError, registry: Mapping[type, Renderer], opts: G
     для ``cancelled`` (Ctrl-C, exit 130) traceback не печатается никогда —
     прерывание не является инцидентом для отладки (§12.5).
     """
-    rendered = registry[PlatformError].render(error)
-    _write_rendered(rendered)
+    emit(registry[PlatformError].render(error))
     if opts.verbose and error.code != "cancelled":
         _print_traceback(error)
     return error.exit_code
@@ -500,7 +510,7 @@ def run_app(app: typer.Typer, argv: Sequence[str], opts: GlobalOpts) -> int:
     renderer = registry.get(type(result))
     if renderer is None:
         raise AssertionError(f"нет рендерера для типа {type(result).__name__}: результат команды не может быть выведен")
-    _write_rendered(renderer.render(result))
+    emit(renderer.render(result))
     return 0
 
 
