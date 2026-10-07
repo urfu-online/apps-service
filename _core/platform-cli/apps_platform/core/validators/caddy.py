@@ -102,7 +102,8 @@ def _attributed_service(routes: Sequence[CaddyRoute], services: Sequence[Service
     names = {name for route in routes if (name := _service_name_for_route(route, services)) is not None}
     if len(names) != 1:
         return None
-    return next(service for service in services if service.name == names.pop())
+    target = names.pop()
+    return next((service for service in services if service.name == target), None)
 
 
 def _service_name_for_route(route: CaddyRoute, services: Sequence[ServiceRef]) -> str | None:
