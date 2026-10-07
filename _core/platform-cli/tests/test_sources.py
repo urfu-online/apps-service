@@ -1,4 +1,4 @@
-"""Тесты адаптеров ``apps_platform/sources`` (T6).
+"""Тесты адаптеров ``apps_platform/sources`` (T6 + T3).
 
 Критерии приёмки T6:
 
@@ -10,6 +10,15 @@
 - скелеты и заготовки бросают ``NotImplementedError``;
 - AST-гигиена ``sources/*.py``: без импортов Typer/Rich/click, без ``print(``,
   без ``apps_platform.cli``/``commands``, ``legacy_cli`` — только в модулях-обёртках.
+
+Критерии приёмки T3 (``FilesystemDiscovery`` — манифесты, каталог, §4.4):
+
+- каталог по фикстурам Прил. F: imap-proxy (``routing: none``) →
+  «(порт-сервис, HTTP-роутинга нет)», никаких ``http://localhost:8000``;
+- мусорные строки caddy не влияют на URL (caddy не читается);
+- ``SERVICES_ROOT`` переключает корень сканирования ``services/``;
+- битый манифест не роняет каталог (сервис пропускается, маркер для T8);
+- URL-таблица §4.4, ``name``-regex (валидные/невалидные).
 """
 
 from __future__ import annotations
@@ -26,13 +35,32 @@ import typer
 from apps_platform import legacy_cli
 from apps_platform.core import ports
 from apps_platform.core.errors import PlatformError
-from apps_platform.core.models import ServiceRef, Visibility
+from apps_platform.core.models import (
+    ObservationSource,
+    Routing,
+    RoutingEntry,
+    ServiceManifest,
+    ServiceRef,
+    Visibility,
+)
 from apps_platform.sources import compose as compose_source
 from apps_platform.sources import docker as docker_source
 from apps_platform.sources.cache import CacheAdapter
 from apps_platform.sources.caddy import CaddyAdapter
 from apps_platform.sources.docker import DockerAdapter
-from apps_platform.sources.filesystem import FilesystemDiscovery
+from apps_platform.sources.filesystem import (
+    ISSUE_INVALID_NAME,
+    ISSUE_INVALID_ROUTING,
+    ISSUE_INVALID_VISIBILITY,
+    ISSUE_INVALID_YAML,
+    ISSUE_MISSING,
+    NO_HTTP_LABEL,
+    NO_URL_LABEL,
+    FilesystemDiscovery,
+    ManifestError,
+    parse_manifest,
+    url_columns,
+)
 from apps_platform.sources.journal import JournalAdapter
 from apps_platform.sources.locks import LocksManager
 from apps_platform.sources.master import MasterAdapter
@@ -143,7 +171,7 @@ def project_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 def test_list_services_returns_servicerefs_with_visibility_by_path(project_root: Path) -> None:
-    """``list_services()`` — 3 ``ServiceRef``: visibility по пути, routing пока None (P2)."""
+    """``list_services()`` — 3 ``ServiceRef``: visibility по пути; без манифестов routing=None."""
     refs = FilesystemDiscovery().list_services()
 
     assert len(refs) == 3
@@ -168,7 +196,7 @@ def test_list_services_converts_typer_exit_config_not_found(monkeypatch: pytest.
     def _boom() -> dict[str, dict[str, object]]:
         raise typer.Exit(3)
 
-    monkeypatch.setattr(legacy_cli, "get_services", _boom)
+    monkeypatch.setattr(legacy_cli, "get_config", _boom)
     with pytest.raises(PlatformError) as excinfo:
         FilesystemDiscovery().list_services()
 
@@ -182,7 +210,7 @@ def test_list_services_converts_unexpected_typer_exit(monkeypatch: pytest.Monkey
     def _boom() -> dict[str, dict[str, object]]:
         raise typer.Exit(1)
 
-    monkeypatch.setattr(legacy_cli, "get_services", _boom)
+    monkeypatch.setattr(legacy_cli, "get_config", _boom)
     with pytest.raises(PlatformError) as excinfo:
         FilesystemDiscovery().list_services()
 
@@ -363,3 +391,496 @@ def test_legacy_cli_imported_only_in_wrapper_modules() -> None:
         assert has_legacy == (
             path.name in WRAPPER_MODULES
         ), f"{path.name}: legacy_cli импортирован={has_legacy}, разрешено={path.name in WRAPPER_MODULES}"
+
+
+# --- T3: манифесты, каталог, URL-правило §4.4, SERVICES_ROOT ---
+
+#: Мусорные строки caddy (регрессия ² §11.6.3): из них URL не вычисляются никогда.
+_CADDY_JUNK = """\
+https://tls
+https://@sentry
+https://apps.openedu.urfu.ru@sentry
+example.test {
+    reverse_proxy http://localhost:8000
+}
+"""
+
+#: Манифесты фикстур по инвентарю Прил. F (все routing-типы + `none`).
+PROD_MANIFESTS = {
+    "caddy": (
+        "name: caddy\n"
+        "visibility: core\n"
+        "routing:\n"
+        "  - type: port\n"
+        "    port: 443\n"
+        "    internal_port: 80\n"
+        "    container_name: caddy\n"
+    ),
+    "master": (
+        "name: platform-master\n"
+        "display_name: Platform Master\n"
+        "type: docker-compose\n"
+        "visibility: internal\n"
+        "routing:\n"
+        "  - type: subfolder\n"
+        "    base_domain: apps.example.test\n"
+        "    path: /admin\n"
+        "    internal_port: 8001\n"
+        "    container_name: platform-master\n"
+        "    strip_prefix: true\n"
+        "health:\n"
+        "  enabled: true\n"
+        "  endpoint: /healthz\n"
+        "backup:\n"
+        "  enabled: true\n"
+        '  schedule: "0 2 * * *"\n'
+    ),
+    "course-archive-explorer": (
+        "name: course-archive-explorer\n"
+        "visibility: public\n"
+        "routing:\n"
+        "  - type: subfolder\n"
+        "    base_domain: apps.example.test\n"
+        "    internal_port: 8080\n"
+        "    container_name: course-archive-explorer-frontend-1\n"
+    ),
+    "support": (
+        "name: support\n"
+        "visibility: public\n"
+        "routing:\n"
+        "  - type: domain\n"
+        "    domain: support.example.test\n"
+        "    internal_port: 80\n"
+        "    container_name: support-zammad-web\n"
+        "health:\n"
+        "  endpoint: /healthz\n"
+        "backup:\n"
+        "  enabled: false\n"
+    ),
+    "urfu-forms": (
+        "name: urfu-forms\n"
+        "visibility: public\n"
+        "routing:\n"
+        "  - type: domain\n"
+        "    domain: forms.example.test\n"
+        "    internal_port: 8000\n"
+        "    container_name: urfu_forms_backend\n"
+    ),
+    "imap-proxy": "name: imap-proxy\nvisibility: internal\nrouting: none\n",
+}
+
+#: Порядок каталога (v1): core, public, internal; внутри группы — по имени.
+PROD_ORDER = ["caddy", "master", "course-archive-explorer", "support", "urfu-forms", "imap-proxy"]
+
+
+def _write_service(root: Path, rel: str, manifest: str | None = None) -> Path:
+    """Один сервис проекта: каталог + docker-compose.yml (+ service.yml, если задан)."""
+    svc_dir = root / rel
+    svc_dir.mkdir(parents=True, exist_ok=True)
+    (svc_dir / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
+    if manifest is not None:
+        (svc_dir / "service.yml").write_text(manifest, encoding="utf-8")
+    return svc_dir
+
+
+def _make_prod_project(root: Path) -> None:
+    """tmp-проект по инвентарю Прил. F + мусорные строки caddy."""
+    _write_service(root, "_core/caddy", PROD_MANIFESTS["caddy"])
+    _write_service(root, "_core/master", PROD_MANIFESTS["master"])
+    _write_service(root, "services/public/support", PROD_MANIFESTS["support"])
+    _write_service(root, "services/public/urfu-forms", PROD_MANIFESTS["urfu-forms"])
+    _write_service(root, "services/public/course-archive-explorer", PROD_MANIFESTS["course-archive-explorer"])
+    _write_service(root, "services/internal/imap-proxy", PROD_MANIFESTS["imap-proxy"])
+    junk_dir = root / "_core" / "caddy" / "conf.d"
+    junk_dir.mkdir()
+    (junk_dir / "garbage.caddy").write_text(_CADDY_JUNK, encoding="utf-8")
+
+
+def _patch_project(monkeypatch: pytest.MonkeyPatch, root: Path) -> None:
+    """Резолвинг корня/ops-конфига v1 → tmp-проект (патчим делегаты legacy_cli)."""
+    monkeypatch.setattr(legacy_cli, "get_project_root", lambda: root)
+    monkeypatch.setattr(
+        legacy_cli,
+        "get_config",
+        lambda: {"core_path": "_core", "services_path": "services"},
+    )
+
+
+@pytest.fixture
+def prod_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Корень tmp-проекта по фикстурам Прил. F (манифесты всех routing-типов + мусор caddy)."""
+    _make_prod_project(tmp_path)
+    _patch_project(monkeypatch, tmp_path)
+    return tmp_path
+
+
+def test_catalog_prod_fixture_url_table(prod_project: Path) -> None:
+    """Каталог по фикстурам Прил. F: URL-таблица §4.4; imap-proxy без http://localhost:8000."""
+    catalog = FilesystemDiscovery().catalog()
+
+    assert catalog.source is ObservationSource.FILESYSTEM
+    assert [entry.name for entry in catalog.entries] == PROD_ORDER
+    entries = {entry.name: entry for entry in catalog.entries}
+    assert entries["support"].url == "https://support.example.test"
+    assert entries["support"].routing_label == "https://support.example.test"
+    assert entries["urfu-forms"].url == "https://forms.example.test"
+    assert entries["course-archive-explorer"].url == "https://apps.example.test/course-archive-explorer"
+    assert entries["master"].url == "https://apps.example.test/admin"
+    assert entries["caddy"].url is None
+    assert entries["caddy"].routing_label == "порт 443"
+    imap = entries["imap-proxy"]
+    assert imap.url is None
+    assert imap.routing_label == NO_HTTP_LABEL
+    for entry in catalog.entries:
+        rendered = (entry.url or "") + entry.routing_label
+        assert "localhost" not in rendered
+        assert "http://" not in rendered
+
+
+def test_caddy_garbage_never_becomes_urls(prod_project: Path) -> None:
+    """Мусорные строки caddy не влияют на URL: caddy вообще не читается (регрессия ²)."""
+    catalog = FilesystemDiscovery().catalog()
+    rendered = [(entry.url or "") + entry.routing_label for entry in catalog.entries]
+    assert not any("https://tls" in item or "@sentry" in item or "localhost:8000" in item for item in rendered)
+
+
+def test_prod_project_manifests_have_no_issues(prod_project: Path) -> None:
+    """Фикстуры Прил. F разбираются целиком — маркеров для T8 нет."""
+    discovery = FilesystemDiscovery()
+    assert discovery.manifest_issues() == []
+    assert len(discovery.list_manifests()) == len(PROD_ORDER)
+
+
+def test_list_services_order_and_routing_from_manifest(prod_project: Path) -> None:
+    """``list_services()``: порядок v1 (core, public, internal), routing из манифеста."""
+    refs = FilesystemDiscovery().list_services()
+
+    assert [ref.name for ref in refs] == PROD_ORDER
+    by_name = {ref.name: ref for ref in refs}
+    assert by_name["caddy"].routing is Routing.PORT
+    assert by_name["master"].routing is Routing.SUBFOLDER
+    assert by_name["support"].routing is Routing.DOMAIN
+    assert by_name["imap-proxy"].routing is Routing.NONE
+    # visibility — по каталогу; расхождение с манифестом не парсится (finding T8)
+    assert by_name["master"].visibility is Visibility.CORE
+    assert by_name["imap-proxy"].visibility is Visibility.INTERNAL
+
+
+def test_name_and_visibility_mismatch_are_not_rejected(prod_project: Path) -> None:
+    """name≠каталог и visibility≠каталог проходят разбор — finding'и ``manifest/*`` в T8."""
+    manifests = {ref.name: manifest for ref, manifest in FilesystemDiscovery().list_manifests()}
+
+    assert len(manifests) == 6
+    assert manifests["master"].name == "platform-master"
+    assert manifests["master"].visibility is Visibility.INTERNAL
+
+
+URL_TABLE = [
+    (
+        "domain",
+        ServiceManifest(
+            name="api",
+            visibility=Visibility.PUBLIC,
+            routing=[RoutingEntry(type=Routing.DOMAIN, domain="api.example.test")],
+        ),
+        "api",
+        "https://api.example.test",
+        "https://api.example.test",
+    ),
+    (
+        "subfolder-with-path",
+        ServiceManifest(
+            name="web",
+            visibility=Visibility.PUBLIC,
+            routing=[RoutingEntry(type=Routing.SUBFOLDER, base_domain="example.test", path="/web")],
+        ),
+        "web",
+        "https://example.test/web",
+        "https://example.test/web",
+    ),
+    (
+        "subfolder-default-path",
+        ServiceManifest(
+            name="web",
+            visibility=Visibility.PUBLIC,
+            routing=[RoutingEntry(type=Routing.SUBFOLDER, base_domain="example.test")],
+        ),
+        "web",
+        "https://example.test/web",
+        "https://example.test/web",
+    ),
+    (
+        "subfolder-path-without-slash",
+        ServiceManifest(
+            name="web",
+            visibility=Visibility.PUBLIC,
+            routing=[RoutingEntry(type=Routing.SUBFOLDER, base_domain="example.test", path="web")],
+        ),
+        "web",
+        "https://example.test/web",
+        "https://example.test/web",
+    ),
+    (
+        "port",
+        ServiceManifest(
+            name="imap-proxy",
+            visibility=Visibility.INTERNAL,
+            routing=[RoutingEntry(type=Routing.PORT, port=8080)],
+        ),
+        "imap-proxy",
+        "порт 8080",
+        None,
+    ),
+    (
+        "none",
+        ServiceManifest(name="imap-proxy", visibility=Visibility.INTERNAL, routing=[], routing_none=True),
+        "imap-proxy",
+        NO_HTTP_LABEL,
+        None,
+    ),
+    (
+        "forgotten",
+        ServiceManifest(name="legacy", visibility=Visibility.PUBLIC),
+        "legacy",
+        NO_URL_LABEL,
+        None,
+    ),
+    (
+        "empty-list",
+        ServiceManifest(name="legacy", visibility=Visibility.PUBLIC, routing=[]),
+        "legacy",
+        NO_URL_LABEL,
+        None,
+    ),
+    (
+        "first-entry-wins",
+        ServiceManifest(
+            name="web",
+            visibility=Visibility.PUBLIC,
+            routing=[
+                RoutingEntry(type=Routing.PORT, port=8080),
+                RoutingEntry(type=Routing.DOMAIN, domain="web.example.test"),
+            ],
+        ),
+        "web",
+        "порт 8080",
+        None,
+    ),
+    (
+        "domain-entry-without-domain",
+        ServiceManifest(name="web", visibility=Visibility.PUBLIC, routing=[RoutingEntry(type=Routing.DOMAIN)]),
+        "web",
+        NO_URL_LABEL,
+        None,
+    ),
+    (
+        "subfolder-entry-without-base-domain",
+        ServiceManifest(
+            name="web",
+            visibility=Visibility.PUBLIC,
+            routing=[RoutingEntry(type=Routing.SUBFOLDER, path="/web")],
+        ),
+        "web",
+        NO_URL_LABEL,
+        None,
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("manifest", "service_name", "label", "url"),
+    [case[1:] for case in URL_TABLE],
+    ids=[case[0] for case in URL_TABLE],
+)
+def test_url_rule_matches_table_44(manifest: ServiceManifest, service_name: str, label: str, url: str | None) -> None:
+    """URL-таблица §4.4: колонка URL строго из манифеста; URL — только для domain/subfolder."""
+    assert url_columns(manifest, service_name=service_name) == (label, url)
+
+
+def test_parse_manifest_full_contract() -> None:
+    """Разбор Прил. B: все поля; лишние ключи манифеста игнорируются; цифровая строка → int."""
+    manifest = parse_manifest(
+        {
+            "name": "platform-master",
+            "display_name": "Platform Master",
+            "type": "docker-compose",
+            "visibility": "internal",
+            "routing": [
+                {
+                    "type": "subfolder",
+                    "base_domain": "apps.example.test",
+                    "path": "/admin",
+                    "internal_port": "8001",
+                    "container_name": "platform-master",
+                    "strip_prefix": True,
+                }
+            ],
+            "health": {"enabled": True, "endpoint": "/healthz", "interval": "30s"},
+            "backup": {"enabled": True, "schedule": "0 2 * * *", "retention": 7},
+            "tags": ["core"],
+        }
+    )
+
+    assert manifest.name == "platform-master"
+    assert manifest.visibility is Visibility.INTERNAL
+    assert manifest.routing is not None and len(manifest.routing) == 1
+    entry = manifest.routing[0]
+    assert entry.type is Routing.SUBFOLDER
+    assert entry.base_domain == "apps.example.test"
+    assert entry.path == "/admin"
+    assert entry.internal_port == 8001
+    assert entry.container_name == "platform-master"
+    assert entry.auto_subdomain is False
+    assert manifest.routing_none is False
+    assert manifest.health_endpoint == "/healthz"
+    assert manifest.backup_enabled is True
+
+
+def test_parse_manifest_routing_three_states() -> None:
+    """Три состояния routing: забытое поле / ``none`` / список записей (§3.2, Приложение B)."""
+    explicit_none = parse_manifest({"name": "imap-proxy", "visibility": "internal", "routing": "none"})
+    assert explicit_none.routing == []
+    assert explicit_none.routing_none is True
+
+    forgotten = parse_manifest({"name": "legacy", "visibility": "public"})
+    assert forgotten.routing is None
+    assert forgotten.routing_none is False
+
+    entries = parse_manifest(
+        {"name": "api", "visibility": "public", "routing": [{"type": "domain", "domain": "api.example.test"}]}
+    )
+    assert entries.routing_none is False
+    assert entries.routing is not None and entries.routing[0].type is Routing.DOMAIN
+
+
+def test_parse_manifest_optional_sections() -> None:
+    """``health.endpoint``/``backup.enabled`` опциональны; отсутствие секций → None."""
+    bare = parse_manifest({"name": "api", "visibility": "public"})
+    assert bare.health_endpoint is None
+    assert bare.backup_enabled is None
+
+    partial = parse_manifest({"name": "api", "visibility": "public", "backup": {"schedule": "0 2 * * *"}})
+    assert partial.backup_enabled is None
+
+
+def test_parse_manifest_rejects_non_mapping() -> None:
+    """Не-объект в манифесте — маркер ``invalid-yaml``."""
+    with pytest.raises(ManifestError) as excinfo:
+        parse_manifest("just a string")
+    assert excinfo.value.code == ISSUE_INVALID_YAML
+
+
+@pytest.mark.parametrize("name", ["a", "0", "9", "svc-1", "my_svc", "a-b_c123", "x" * 63])
+def test_manifest_name_regex_accepts_valid(name: str) -> None:
+    """Валидные имена (``[a-z0-9][a-z0-9_-]{0,62}``, Приложение B) разбираются."""
+    assert parse_manifest({"name": name, "visibility": "public"}).name == name
+
+
+@pytest.mark.parametrize("name", ["", "A", "-x", "_x", "x y", "имя", ".x", "x" * 64, None, 7, True])
+def test_manifest_name_regex_rejects_invalid(name: object) -> None:
+    """Невалидное имя — битый манифест, маркер ``invalid-name``."""
+    with pytest.raises(ManifestError) as excinfo:
+        parse_manifest({"name": name, "visibility": "public"})
+    assert excinfo.value.code == ISSUE_INVALID_NAME
+
+
+def test_parse_manifest_visibility_closed_values() -> None:
+    """``visibility`` — закрытый набор; расхождение с каталогом здесь не проверяется."""
+    with pytest.raises(ManifestError) as excinfo:
+        parse_manifest({"name": "api", "visibility": "everywhere"})
+    assert excinfo.value.code == ISSUE_INVALID_VISIBILITY
+
+    with pytest.raises(ManifestError) as excinfo:
+        parse_manifest({"name": "api"})
+    assert excinfo.value.code == ISSUE_INVALID_VISIBILITY
+
+    assert parse_manifest({"name": "api", "visibility": "core"}).visibility is Visibility.CORE
+
+
+@pytest.mark.parametrize(
+    "routing",
+    [
+        "banana",
+        "None",
+        42,
+        {"type": "domain"},
+        [{"type": "none"}],
+        [{"type": "domain", "domain": 7}],
+        [{"type": "port", "port": "abc"}],
+        [{"type": "port", "port": True}],
+        [42],
+    ],
+)
+def test_parse_manifest_routing_invalid_structures(routing: object) -> None:
+    """Структурно битый ``routing`` — маркер ``invalid-routing``."""
+    with pytest.raises(ManifestError) as excinfo:
+        parse_manifest({"name": "api", "visibility": "public", "routing": routing})
+    assert excinfo.value.code == ISSUE_INVALID_ROUTING
+
+
+def test_broken_manifests_skipped_with_markers_for_t8(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Битый манифест не роняет каталог: сервис пропускается, причина — маркер для T8."""
+    _write_service(tmp_path, "services/public/good", "name: good\nvisibility: public\nrouting: none\n")
+    _write_service(tmp_path, "services/public/broken-yaml", "routing: [\n")
+    _write_service(tmp_path, "services/public/bad-name", "name: Bad_Name\nvisibility: public\n")
+    _write_service(tmp_path, "services/public/bad-visibility", "name: bad-visibility\nvisibility: everywhere\n")
+    _write_service(
+        tmp_path, "services/public/bad-routing", "name: bad-routing\nvisibility: public\nrouting: [{type: banana}]\n"
+    )
+    _patch_project(monkeypatch, tmp_path)
+    discovery = FilesystemDiscovery()
+
+    refs = discovery.list_services()
+    assert {ref.name for ref in refs} == {"good", "broken-yaml", "bad-name", "bad-visibility", "bad-routing"}
+
+    assert [entry.name for entry in discovery.catalog().entries] == ["good"]
+    assert [ref.name for ref, _manifest in discovery.list_manifests()] == ["good"]
+    assert {ref.name: code for ref, code in discovery.manifest_issues()} == {
+        "broken-yaml": ISSUE_INVALID_YAML,
+        "bad-name": ISSUE_INVALID_NAME,
+        "bad-visibility": ISSUE_INVALID_VISIBILITY,
+        "bad-routing": ISSUE_INVALID_ROUTING,
+    }
+
+
+def test_missing_manifest_keeps_service_with_marker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Нет ``service.yml`` — не «битый»: сервис в каталоге с «URL отсутствует», маркер ``missing``."""
+    _write_service(tmp_path, "services/public/lonely")
+    _patch_project(monkeypatch, tmp_path)
+    discovery = FilesystemDiscovery()
+
+    entries = discovery.catalog().entries
+    assert [entry.name for entry in entries] == ["lonely"]
+    assert entries[0].url is None
+    assert entries[0].routing_label == NO_URL_LABEL
+    assert entries[0].routes == []
+    assert entries[0].manifest_path == tmp_path / "services" / "public" / "lonely" / "service.yml"
+    assert [(ref.name, code) for ref, code in discovery.manifest_issues()] == [("lonely", ISSUE_MISSING)]
+    assert discovery.list_manifests() == []
+
+
+def test_forgotten_routing_field_has_no_url(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Забытое поле ``routing`` ≠ ``routing: none``: URL отсутствует, ``ServiceRef.routing is None``."""
+    _write_service(tmp_path, "services/public/legacy-app", "name: legacy-app\nvisibility: public\n")
+    _patch_project(monkeypatch, tmp_path)
+    discovery = FilesystemDiscovery()
+
+    entry = discovery.catalog().entries[0]
+    assert entry.url is None
+    assert entry.routing_label == NO_URL_LABEL
+    assert discovery.list_services()[0].routing is None
+
+
+def test_services_root_env_switches_scan_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """``SERVICES_ROOT`` переопределяет корень ``services/``; ядро сканируется как обычно (§18.2)."""
+    _write_service(tmp_path, "_core/master", "name: master\nvisibility: core\nrouting: none\n")
+    _write_service(tmp_path, "services/public/legacy", "name: legacy\nvisibility: public\nrouting: none\n")
+    alt = tmp_path / "alt-services"
+    _write_service(alt, "public/newsvc", "name: newsvc\nvisibility: public\nrouting: none\n")
+    _write_service(alt, "internal/hidden", "name: hidden\nvisibility: internal\nrouting: none\n")
+    _patch_project(monkeypatch, tmp_path)
+    monkeypatch.setenv("SERVICES_ROOT", str(alt))
+
+    names = [entry.name for entry in FilesystemDiscovery().catalog().entries]
+    assert names == ["master", "newsvc", "hidden"]
+    assert "legacy" not in names

@@ -78,6 +78,15 @@ class FakeDiscovery:
     def list_services(self) -> list[object]:
         return []
 
+    def list_manifests(self) -> list[object]:
+        return []
+
+    def manifest_issues(self) -> list[object]:
+        return []
+
+    def catalog(self) -> object:
+        return None
+
 
 class FakeDocker:
     def inspect(self, service: str) -> object:

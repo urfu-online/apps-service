@@ -5,12 +5,13 @@ from __future__ import annotations
 import ast
 import inspect
 import typing
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 
 from apps_platform.core import ports
-from apps_platform.core.models import ServiceRef, Visibility
+from apps_platform.core.models import ServiceCatalog, ServiceManifest, ServiceRef, Visibility
 
 #: Закрытый список портов ADR-002 — ровно 8, новых быть не может.
 EXPECTED_PORTS = frozenset(
@@ -39,6 +40,16 @@ class FakeServiceDiscovery:
             ServiceRef(name="api", path=Path("services/public/api"), visibility=Visibility.PUBLIC),
             ServiceRef(name="worker", path=Path("services/internal/worker"), visibility=Visibility.INTERNAL),
         ]
+
+    def list_manifests(self) -> list[tuple[ServiceRef, ServiceManifest]]:
+        ref = self.list_services()[0]
+        return [(ref, ServiceManifest(name=ref.name, visibility=ref.visibility))]
+
+    def manifest_issues(self) -> list[tuple[ServiceRef, str]]:
+        return []
+
+    def catalog(self) -> ServiceCatalog:
+        return ServiceCatalog(observed_at=datetime.now(UTC))
 
 
 class FakeDockerReader:
