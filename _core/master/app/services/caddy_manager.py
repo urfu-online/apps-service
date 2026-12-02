@@ -58,6 +58,7 @@ class CaddyManager:
         subfolder_services = {}  # base_domain -> list of services
         port_services = []
         auto_subdomain_services = []  # сервисы с автоматическими поддоменами
+        path_routes_by_domain = {}  # domain -> list of path-маршрутов (handle <path>/*)
 
         for service in services.values():
             for route in service.routing:
@@ -73,14 +74,31 @@ class CaddyManager:
                     subfolder_services[base].append((service, route))
                 elif route.type == "port":
                     port_services.append((service, route))
+                elif route.type == "path":
+                    # Path-маршруты группируются по домену и рендерятся как
+                    # handle <path>/* внутри site-блока domain-маршрута.
+                    d = self._replace_env_vars(route.domain) if route.domain else None
+                    if d:
+                        path_routes_by_domain.setdefault(d, []).append(route)
+
+        resolved_domain_routes = {
+            self._replace_env_vars(route.domain) for _, route in domain_services if route.domain
+        }
+        for d in path_routes_by_domain:
+            if d not in resolved_domain_routes:
+                logger.warning(
+                    f"Path-маршруты для домена {d} без domain-маршрута в манифестах — пропуск"
+                )
 
         # Генерируем конфиги для auto_subdomain
         for service, route in auto_subdomain_services:
             await self._generate_auto_subdomain_config(service, route)
 
-        # Генерируем конфиги для отдельных доменов
+        # Генерируем конфиги для отдельных доменов (с path-маршрутами того же домена)
         for service, route in domain_services:
-            await self._generate_domain_config(service, route)
+            domain = self._replace_env_vars(route.domain) if route.domain else None
+            path_routes = path_routes_by_domain.get(domain, [])
+            await self._generate_domain_config(service, route, path_routes)
 
         # Генерируем конфиги для подпапок (группируем по base_domain)
         for base_domain, svc_routes in subfolder_services.items():
@@ -125,9 +143,15 @@ class CaddyManager:
     async def _generate_domain_config(
         self,
         service: ServiceManifest,
-        route
+        route,
+        path_routes: list = ()
     ):
-        """Генерация конфига для отдельного домена"""
+        """Генерация конфига для отдельного домена.
+
+        path_routes — маршруты type == "path" того же домена; рендерятся
+        как handle <path>/* до fallback reverse_proxy (Caddy применяет
+        голый reverse_proxy только к запросам, не пойманным handle).
+        """
         try:
             template = self.jinja.get_template("domain.caddy.j2")
         except Exception as e:
@@ -141,6 +165,7 @@ class CaddyManager:
             service=service,
             route=route,
             domain=domain,
+            path_routes=path_routes,
             generated_at=datetime.now(timezone.utc).isoformat()
         )
 

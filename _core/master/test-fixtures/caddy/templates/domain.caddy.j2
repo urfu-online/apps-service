@@ -10,6 +10,16 @@
     import internal_only
     {% endif %}
 
+    {% for p_route in path_routes %}
+    # Path-маршрут (type: path): handle <path>/* -> бэкенд до fallback
+    handle {{ p_route.path }}/* {
+        {% if p_route.container_name %}
+        reverse_proxy http://{{ p_route.container_name }}:{{ p_route.internal_port }}
+        {% else %}
+        reverse_proxy host.docker.internal:{{ p_route.internal_port }}
+        {% endif %}
+    }
+    {% endfor %}
     {% if route.container_name %}
     reverse_proxy http://{{ route.container_name }}:{{ route.internal_port }} {
     {% else %}
