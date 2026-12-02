@@ -24,11 +24,17 @@ class Visibility(StrEnum):
 
 
 class Routing(StrEnum):
-    """Тип маршрутизации сервиса: domain / subfolder / port / none (§5.3)."""
+    """Тип маршрутизации сервиса: domain / subfolder / port / path / none (§5.3).
+
+    ``path`` — дополнительный маршрут ``handle <path>/*`` внутри site-блока
+    домена (мосты /bridges/*): всегда в паре с ``domain``-записью на тот же
+    домен, сам по себе primary-URL не даёт.
+    """
 
     DOMAIN = "domain"
     SUBFOLDER = "subfolder"
     PORT = "port"
+    PATH = "path"
     NONE = "none"
 
 
@@ -241,10 +247,10 @@ class RoutingEntry:
     """Запись routing из манифеста сервиса (Приложение B, §3.2 tech spec P2).
 
     Поля:
-        type — тип маршрута: domain / subfolder / port.
-        domain — домен для типа domain/subfolder.
+        type — тип маршрута: domain / subfolder / port / path.
+        domain — домен для типа domain (и path).
         base_domain — базовый домен для subfolder.
-        path — путь для subfolder.
+        path — путь для subfolder (и path).
         port — внешний порт для типа port.
         internal_port — порт контейнера, на который проксирует Caddy.
         container_name — имя контейнера-бэкенда (обязательное в манифесте).

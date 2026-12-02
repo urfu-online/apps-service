@@ -168,7 +168,7 @@ def test_deadline_policy_frozen() -> None:
     ("enum_cls", "expected"),
     [
         (Visibility, {"public", "internal", "core"}),
-        (Routing, {"domain", "subfolder", "port", "none"}),
+        (Routing, {"domain", "subfolder", "port", "path", "none"}),
         (SectionState, {"complete", "partial", "unavailable"}),
         (FindingLevel, {"error", "warning", "note"}),
         (ObservationSource, {"filesystem", "docker", "caddy", "master", "direct_probe"}),
@@ -187,6 +187,7 @@ def test_enum_members_by_name() -> None:
     assert Routing.DOMAIN.value == "domain"
     assert Routing.SUBFOLDER.value == "subfolder"
     assert Routing.PORT.value == "port"
+    assert Routing.PATH.value == "path"
     assert Routing.NONE.value == "none"
     assert SectionState.COMPLETE.value == "complete"
     assert SectionState.PARTIAL.value == "partial"

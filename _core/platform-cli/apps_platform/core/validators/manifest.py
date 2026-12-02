@@ -13,7 +13,15 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from apps_platform.core.models import Finding, FindingLevel, FixSuggestion, ServiceManifest, ServiceRef, Visibility
+from apps_platform.core.models import (
+    Finding,
+    FindingLevel,
+    FixSuggestion,
+    Routing,
+    ServiceManifest,
+    ServiceRef,
+    Visibility,
+)
 from apps_platform.core.validators import make_finding
 
 #: Имя файла манифеста сервиса (Приложение B спеки).
@@ -204,6 +212,8 @@ def _routing_findings(service: ServiceRef, manifest: ServiceManifest, path: str)
 
     for index, entry in enumerate(manifest.routing):
         missing: list[str] = []
+        if entry.type is Routing.PATH and not entry.domain:
+            missing.append("domain")
         if not entry.container_name:
             missing.append("container_name")
         if entry.internal_port is None:

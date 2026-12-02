@@ -200,6 +200,7 @@ def url_columns(manifest: ServiceManifest, *, service_name: str) -> tuple[str, s
     Возвращает ``(routing_label, url)``: запись ``domain`` →
     ``https://<domain>``; ``subfolder`` → ``https://<base_domain><path>``
     (``path`` по умолчанию ``/<name>``); ``port`` → ``порт <port>`` (URL нет);
+    ``path`` — дополнение к domain-маршруту, сам по себе URL не даёт (URL нет);
     ``routing: none`` → ``(порт-сервис, HTTP-роутинга нет)`` (URL нет);
     забытое поле ``routing`` → ``URL отсутствует``. Несколько записей — по
     первой; неполная первая запись — ``URL отсутствует`` (ничего не выдумываем).
@@ -209,6 +210,8 @@ def url_columns(manifest: ServiceManifest, *, service_name: str) -> tuple[str, s
     if not manifest.routing:
         return NO_URL_LABEL, None
     entry = manifest.routing[0]
+    if entry.type is Routing.PATH:
+        return NO_URL_LABEL, None
     if entry.type is Routing.DOMAIN and entry.domain:
         url = f"https://{entry.domain}"
         return url, url

@@ -705,6 +705,25 @@ URL_TABLE = [
         NO_URL_LABEL,
         None,
     ),
+    (
+        "path-entry-has-no-url",
+        ServiceManifest(
+            name="support",
+            visibility=Visibility.PUBLIC,
+            routing=[
+                RoutingEntry(
+                    type=Routing.PATH,
+                    domain="help.example.test",
+                    path="/bridges/vk",
+                    internal_port=8080,
+                    container_name="support-vk-bridge",
+                )
+            ],
+        ),
+        "support",
+        NO_URL_LABEL,
+        None,
+    ),
 ]
 
 
@@ -772,6 +791,38 @@ def test_parse_manifest_routing_three_states() -> None:
     )
     assert entries.routing_none is False
     assert entries.routing is not None and entries.routing[0].type is Routing.DOMAIN
+
+
+def test_parse_manifest_path_routing_entry() -> None:
+    """T5: type: path парсится (мосты /bridges/*); поля domain/path/container_name."""
+    manifest = parse_manifest(
+        {
+            "name": "support",
+            "visibility": "public",
+            "routing": [
+                {
+                    "type": "domain",
+                    "domain": "help.example.test",
+                    "internal_port": 3000,
+                    "container_name": "support-zammad-web",
+                },
+                {
+                    "type": "path",
+                    "domain": "help.example.test",
+                    "path": "/bridges/vk",
+                    "internal_port": 8080,
+                    "container_name": "support-vk-bridge",
+                },
+            ],
+        }
+    )
+    assert len(manifest.routing) == 2
+    path_entry = manifest.routing[1]
+    assert path_entry.type is Routing.PATH
+    assert path_entry.domain == "help.example.test"
+    assert path_entry.path == "/bridges/vk"
+    assert path_entry.container_name == "support-vk-bridge"
+    assert path_entry.internal_port == 8080
 
 
 def test_parse_manifest_optional_sections() -> None:

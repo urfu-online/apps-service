@@ -298,6 +298,29 @@ class TestManifestCheck:
         assert finding.fix is None
         assert "routing: none" in finding.message
 
+    def test_path_routing_entry_without_domain_is_finding(self) -> None:
+        """T5: path-запись без domain → finding manifest/routing-entry."""
+        entry = RoutingEntry(type=Routing.PATH, path="/bridges/vk", container_name="vk-bridge", internal_port=8080)
+        findings = manifest_validators.check(make_service("support"), make_manifest("support", routing=[entry]))
+        entry_findings = [finding for finding in findings if finding.check == "manifest/routing-entry"]
+        assert len(entry_findings) == 1
+        assert "domain" in entry_findings[0].message
+
+    def test_path_routing_entry_valid(self) -> None:
+        """T5: корректная path-запись (с domain) findings не даёт."""
+        entry = RoutingEntry(
+            type=Routing.PATH,
+            domain="help.example.test",
+            path="/bridges/vk",
+            container_name="vk-bridge",
+            internal_port=8080,
+        )
+        findings = manifest_validators.check(
+            make_service("support"),
+            make_manifest("support", routing=[make_route_entry(), entry]),
+        )
+        assert [finding.check for finding in findings] == []
+
     def test_routing_none_negative(self) -> None:
         manifest = make_manifest(routing=[make_route_entry()])
         findings = manifest_validators.check(make_service(), manifest)
