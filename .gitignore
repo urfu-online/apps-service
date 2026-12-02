@@ -115,12 +115,10 @@ dmypy.json
 # Pyre type checker
 .pyre/
 
-.codeassistantmodes
 _core/master/master.db
 _core/caddy/config/
 _core/caddy/conf.d/
 _core/caddy/data/
-QWEN.md
 services/*
 
 # Local service overrides (для разработки — не коммитятся)
@@ -141,14 +139,6 @@ site/
 
 # Legacy / generated artifacts
 .legacy/
-
-# Qwen settings and temporary files
-.qwen/
-*.qwen_temp*
-
-# Specific .qwen files to ignore if they were previously committed
-.qwen/settings.json
-.qwen/settings.json.orig
 
 # Environment and secrets files
 secrets/
@@ -189,12 +179,10 @@ keys.json
 .Trashes
 ehthumbs.db
 Thumbs.db
-qwen-code-export-2026-04-15T17-14-53-274Z.md
 _core/caddy.backup.*/
 docs/combined.md
 git_diff_original.txt
 phase_3_failed_review.md
 9ccc3790-4df6-4796-bb1e-3ba326a66287_combined.md
 docs/*.bak
-.kilo/plans/*
 docs/development/Инфраструктура.zip
