@@ -86,9 +86,17 @@ def test_path_route_duplicate_rejected():
         ])
 
 
-def test_unknown_routing_type_still_rejected():
-    with pytest.raises(ValidationError):
-        _manifest([{"type": "bogus", "domain": "x.example.com"}])
+def test_unknown_routing_type_skipped_with_warning(caplog):
+    """T3: неизвестный type — warning + skip маршрута, манифест живёт.
+
+    Страховка rollout'а: тип, закоммиченный в манифест до деплоя кода,
+    не выбрасывает сервис из discovery целиком."""
+    manifest = _manifest(
+        SUPPORT_ROUTING + [{"type": "bridges-v2", "domain": "help.openedu.urfu.ru",
+                            "path": "/bridges/vk", "container_name": "support-vk-bridge"}]
+    )
+    assert {r.type for r in manifest.routing} == {"domain"}
+    assert any("bridges-v2" in rec.message for rec in caplog.records)
 
 
 def test_subfolder_path_field_unchanged():

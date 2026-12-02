@@ -21,6 +21,11 @@ routing:
     internal_port: 80
     container_name: test-multi-route
     strip_prefix: false
+  - type: path
+    domain: multi-route.example.com
+    path: /bridge
+    internal_port: 9090
+    container_name: test-bridge
 health:
   enabled: true
   endpoint: /health

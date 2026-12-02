@@ -138,6 +138,33 @@ class ServiceManifest(BaseModel):
                 v["databases"] = new_dbs
         return v
 
+    @validator("routing", pre=True)
+    def filter_unknown_route_types(cls, v):
+        """Устойчивость rollout'а: неизвестный type маршрута — warning + skip,
+        а не падение всего манифеста (иначе неизвестный тип, закоммиченный
+        до деплоя кода, выбрасывал бы сервис из discovery целиком)."""
+        if not v:
+            return v
+        known = {"domain", "subfolder", "port", "auto_subdomain", "path"}
+        kept = []
+        for item in v:
+            if not isinstance(item, dict):
+                kept.append(item)
+                continue
+            # Логика legacy: флаг auto_subdomain: true мигрируется
+            # валидатором RoutingConfigModel (type может отсутствовать/отличаться)
+            if item.get("auto_subdomain") is True:
+                kept.append(item)
+                continue
+            rtype = item.get("type")
+            if rtype in known:
+                kept.append(item)
+            else:
+                logger.warning(
+                    f"routing: неизвестный type маршрута {rtype!r} — маршрут пропущен"
+                )
+        return kept
+
     @validator("routing", always=True)
     def validate_path_routes(cls, v):
         """Перекрёстная проверка path-маршрутов в манифесте сервиса.

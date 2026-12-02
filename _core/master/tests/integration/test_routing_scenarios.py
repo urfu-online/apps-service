@@ -68,8 +68,9 @@ class TestRoutingScenarios:
                 assert multi_container.routing[0].container_name == "test-multi-container-web"
                 
                 multi_route = services["test-multi-route"]
-                assert len(multi_route.routing) == 3
-                assert {r.type for r in multi_route.routing} == {"auto_subdomain", "domain", "subfolder"}
+                assert len(multi_route.routing) == 4
+                assert {r.type for r in multi_route.routing} == {
+                    "auto_subdomain", "domain", "subfolder", "path"}
                 
                 api = services["test-api"]
                 assert api.visibility == "internal"
@@ -155,6 +156,17 @@ class TestRoutingScenarios:
                     assert "subfolder" in type_counts
                     assert "port" in type_counts
                     
+                    # T4: path-маршрут рендерится handle-блоком в site-блоке domain-маршрута
+                    multi_route_caddy = caddy.conf_d / "test-multi-route.caddy"
+                    assert multi_route_caddy.exists()
+                    content = multi_route_caddy.read_text()
+                    assert "handle /bridge/* {" in content
+                    assert "reverse_proxy http://test-bridge:9090" in content
+                    # handle до fallback
+                    assert content.index("handle /bridge/*") < content.index(
+                        "reverse_proxy http://test-multi-route:80"
+                    )
+                    
                     # Проверяем, что внутренние сервисы без роутинга не имеют конфигов
                     # (test-health-only не имеет роутинга, поэтому не должно быть файла)
                     # Для этого проверим, что нет файла с именем test-health-only
@@ -220,12 +232,13 @@ class TestRoutingScenarios:
                 
                 # 4. Мультироут сервис (test-multi-route)
                 multi_route = services["test-multi-route"]
-                assert len(multi_route.routing) == 3
-                # Проверяем, что все три типа присутствуют
+                assert len(multi_route.routing) == 4
+                # Проверяем, что все типы присутствуют (включая path)
                 types = {r.type for r in multi_route.routing}
                 assert "domain" in types
                 assert "subfolder" in types
                 assert "auto_subdomain" in types
+                assert "path" in types
     
     async def test_auto_subdomain_compatibility(self, temp_services_dir):
         """Проверка обратной совместимости с type: auto_subdomain."""
@@ -267,7 +280,7 @@ class TestRoutingScenarios:
                     # Для публичных сервисов с роутингом должен быть хотя бы один route
                     if svc.visibility == "public" and svc.routing:
                         for route in svc.routing:
-                            assert route.type in {"domain", "subfolder", "port", "auto_subdomain"}
+                            assert route.type in {"domain", "subfolder", "port", "auto_subdomain", "path"}
                             if route.type == "domain":
                                 assert route.domain is not None
                             elif route.type == "subfolder":
@@ -276,3 +289,6 @@ class TestRoutingScenarios:
                                 assert route.port is not None
                             elif route.type == "auto_subdomain":
                                 assert route.base_domain is not None
+                            elif route.type == "path":
+                                assert route.domain is not None
+                                assert route.path is not None
