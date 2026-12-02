@@ -122,6 +122,28 @@ async def test_path_route_with_env_var_domain(caddy_config_dir, monkeypatch):
     assert "reverse_proxy http://support-vk-bridge:8080" in content
 
 
+async def test_port_route_logging_import_inside_site_block(caddy_config_dir):
+    """Регрессия (стенд, 2026-12): `import logging ... port` в
+    port.caddy.j2 рендерился ВЫНЕ site-блока — Caddyfile-адаптер падал
+    («parsed 'log' as a site address... directives must appear in a site
+    block»), и весь конфиг Caddy откатывался: ни один port-маршрут не жил.
+    Все import'ы должны идти ПОСЛЕ строки адреса site ``:{port} {``."""
+    manifest = ServiceManifest(
+        name="api",
+        visibility="internal",
+        routing=[{"type": "port", "port": 9100, "internal_port": 8000,
+                  "container_name": "api"}],
+    )
+    with _mock_caddy_api():
+        caddy = CaddyManager(str(caddy_config_dir))
+        await caddy.regenerate_all({"api": manifest})
+
+    content = (caddy.conf_d / "api_port.caddy").read_text()
+    assert ":9100 {" in content
+    assert content.index(":9100 {") < content.index("import logging")
+    assert content.index(":9100 {") < content.index("import internal_only")
+
+
 async def test_stale_path_handles_removed_on_regeneration(caddy_config_dir):
     """Перегенерация без мостов убирает handle-блоки (живой прод-сценарий:
     ручные правки сгенерированных файлов не переживают рестарт master)."""
