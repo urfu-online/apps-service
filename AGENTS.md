@@ -34,12 +34,17 @@
 - `./restart_core.sh [--build]` — запуск core-сервисов (master + caddy), читает `.env` из корня
 - `ops` — устаревшее нейминг platform-cli на сервере (постепенно выводится); локально это `platform` / `platform2`
 
+## Прода-сервер
+- Деплой: `/apps` — git-клон `main`, core под docker compose (`platform-master` :8001, `caddy` :80/443); установка/обновление — `install-server.sh`, перезапуск — `restart_core.sh`.
+- **`_core/caddy/conf.d` генерируется master'ом при старте**: ручные правки сгенерированных `.caddy`-файлов теряются при любом рестарте (происходило в проде — маршруты мостов support правили вручную).
+- Манифесты сервисов и `service.local.yml` живут только на сервере — diff'ы по ним git-статус не покажет.
+
 ## Известные проблемы (ветка platform-cli-v2, 2026-10-08)
 - 25 legacy-тестов в `_core/platform-cli` падают: `tests/test_api_client.py::TestBackupAPIClient` (14 — в коде v2 убран `dry_run` у `create_backup`), `tests/test_cli.py::TestBackupCommands` (10 — изменились exit-коды), `test_rejects_129_chars` (1 — коллизия `click.Exit` vs `typer._click.Exit`). Тесты устарели относительно v2-рефактора — pre-existing failures, не регресс. Остальные ~887 проходят.
 
 ## Разработка сервисов
 - `service.yml` должен иметь блок `health:` (enabled/endpoint), иначе health check не работает; проверки — только HTTP GET, таймауты захардкожены.
-- Роутинг: один тип — `domain` / `subfolder` / `port` / `auto_subdomain`; комбинирование не поддерживается.
+- Роутинг: **список** записей, каждая своего типа (`domain` / `subfolder` / `port` / `auto_subdomain`); один сервис может иметь несколько маршрутов (на проде есть `domain` + `auto_subdomain` в одном манифесте).
 - Бэкапы: Kopia (`kopia_backup_manager.py`), расписания croniter без валидации cron-синтаксиса.
 
 ## Правила команды
