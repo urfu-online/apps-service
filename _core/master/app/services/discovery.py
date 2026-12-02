@@ -41,8 +41,14 @@ def _deep_merge(base: dict, override: dict) -> dict:
 
 
 class RoutingConfigModel(BaseModel):
-    """Модель конфигурации маршрутизации"""
-    type: Literal["domain", "subfolder", "port", "auto_subdomain"]
+    """Модель конфигурации маршрутизации
+
+    type == "path": дополнительный маршрут `handle <path>/*` внутри site-блока
+    домена `domain` (например, мосты /bridges/* на домене helpdesk).
+    В манифесте сервиса обязателен domain-маршрут на тот же домен —
+    «осиротевших» site без fallback не генерируем (проверка в ServiceManifest).
+    """
+    type: Literal["domain", "subfolder", "port", "auto_subdomain", "path"]
     domain: Optional[str] = None
     base_domain: Optional[str] = None
     path: Optional[str] = None
@@ -130,6 +136,43 @@ class ServiceManifest(BaseModel):
                     else:
                         continue
                 v["databases"] = new_dbs
+        return v
+
+    @validator("routing", always=True)
+    def validate_path_routes(cls, v):
+        """Перекрёстная проверка path-маршрутов в манифесте сервиса.
+
+        - path-маршрут обязан указывать domain и path;
+        - path начинается с / и не заканчивается им;
+        - в манифесте должен быть domain-маршрут на тот же домен
+          (path — только дополнение к существующему site);
+        - дубли (domain, path) в пределах манифеста запрещены.
+        """
+        if not v:
+            return v
+        domain_routes = {r.domain for r in v if r.type == "domain" and r.domain}
+        seen: set = set()
+        for route in v:
+            if route.type != "path":
+                continue
+            if not route.domain:
+                raise ValueError("routing: path-маршрут должен указывать domain")
+            if route.domain not in domain_routes:
+                raise ValueError(
+                    f"routing: path-маршрут {route.path!r} — домен {route.domain} "
+                    f"не имеет domain-маршрута в этом манифесте"
+                )
+            if not route.path or not route.path.startswith("/") or route.path.endswith("/"):
+                raise ValueError(
+                    f"routing: path в path-маршруте должен начинаться с / "
+                    f"и не заканчиваться им (получено {route.path!r})"
+                )
+            key = (route.domain, route.path)
+            if key in seen:
+                raise ValueError(
+                    f"routing: дублирующийся path-маршрут {route.path} для домена {route.domain}"
+                )
+            seen.add(key)
         return v
 
 
