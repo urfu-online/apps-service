@@ -41,6 +41,8 @@
 
 ## Известные проблемы (ветка platform-cli-v2, 2026-10-08)
 - 25 legacy-тестов в `_core/platform-cli` падают: `tests/test_api_client.py::TestBackupAPIClient` (14 — в коде v2 убран `dry_run` у `create_backup`), `tests/test_cli.py::TestBackupCommands` (10 — изменились exit-коды), `test_rejects_129_chars` (1 — коллизия `click.Exit` vs `typer._click.Exit`). Тесты устарели относительно v2-рефактора — pre-existing failures, не регресс. Остальные ~887 проходят.
+- Caddy **2.10 сменил дефолтный ACME-CA с Let's Encrypt на ZeroSSL** (авто-EAB, проверено на стенде: v2.10.2 без явного `ca` в Caddyfile шёл на acme.zerossl.com). Обновишь образ caddy в проде — дефолтный CA изменится, если не зафиксировать явно.
+- Потенциальная дыра `discovery.validate_domain`: накрывает domain- и auto_subdomain-маршруты, но **standalone base_domain subfolder-маршрута** (без domain-маршрута на тот же домен) on_demand_tls отклонит (403).
 - 25 устаревших unit-тестов в `_core/master` падают (`test_apprise_notifier`, `test_backup_config`, `test_backup_endpoints`, `test_backup_scheduler`, `test_kopia_backup_manager`, `test_service_endpoints` — ожидают поведение до auth-защиты/изменений API; pre-existing, не регресс). Остальные 167 проходят.
 
 ## Разработка сервисов
