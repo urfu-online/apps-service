@@ -25,3 +25,4 @@
 | [#48](https://github.com/urfu-online/apps-service/issues/48) | add service name index or alias | 🟡 Низкий | ⬜ | |
 | [#49](https://github.com/urfu-online/apps-service/issues/49) | platform list TUI fixes and improvements | 🟡 Низкий | ⬜ | |
 | [#50](https://github.com/urfu-online/apps-service/issues/50) | Привести к общему виду роутинг в service.yml. auto_subdomain: true -> type: auto_subdomain | 🟠 Средний | ⬜ | |
+| — | Path-роутинг (`type: path`) для мостов /bridges/* | 🟠 Средний | 🟡 T1–T6 ✅, T7 (роулл аут на сервер) ⬜ | [→](13-path-routing.md) |

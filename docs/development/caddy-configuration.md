@@ -89,6 +89,24 @@ class RoutingConfigModel(BaseModel):
 - Если `type: domain` → домен = `domain` (явно заданный)
 - Если `type: subfolder` → маршрут = `{base_domain}{path}`
 - Если `type: port` → доступ по `:{port}` без домена
+- Если `type: path` → `handle <path>/*` внутри site-блока домена `domain` (до fallback reverse_proxy того же site). Ограничения: `domain` обязателен, в манифесте сервиса должен быть `domain`-маршрут на тот же домен, формат `path` — `/prefix` без хвостового `/`, дубли (domain, path) запрещены.
+
+### Пример: мосты на домене (type: path)
+
+```yaml
+routing:
+  - type: domain
+    domain: help.openedu.urfu.ru
+    internal_port: 3000
+    container_name: support-zammad-web
+  - type: path
+    domain: help.openedu.urfu.ru
+    path: /bridges/vk
+    internal_port: 8080
+    container_name: support-vk-bridge
+```
+
+Генерируется в `support_help_openedu_urfu_ru.caddy`: `handle /bridges/vk/*` → `support-vk-bridge:8080`, остальные запросы домена — fallback на `support-zammad-web:3000`.
 
 ### Эндпоинт валидации TLS
 
