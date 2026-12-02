@@ -1,5 +1,5 @@
 from pathlib import Path
-from typing import Dict
+from typing import Dict, Sequence
 import aiofiles
 import aiohttp
 from jinja2 import Environment, FileSystemLoader
@@ -144,13 +144,14 @@ class CaddyManager:
         self,
         service: ServiceManifest,
         route,
-        path_routes: list = ()
+        path_routes: Sequence = ()
     ):
         """Генерация конфига для отдельного домена.
 
         path_routes — маршруты type == "path" того же домена; рендерятся
-        как handle <path>/* до fallback reverse_proxy (Caddy применяет
-        голый reverse_proxy только к запросам, не пойманным handle).
+        handle-блоками <path>/*. Приоритет handle над fallback reverse_proxy
+        даёт канонический порядок директив Caddy (handle раньше reverse_proxy),
+        а не порядок блоков в файле — позиция в шаблоне косметическая.
         """
         try:
             template = self.jinja.get_template("domain.caddy.j2")

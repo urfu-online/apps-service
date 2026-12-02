@@ -89,7 +89,7 @@ class RoutingConfigModel(BaseModel):
 - Если `type: domain` → домен = `domain` (явно заданный)
 - Если `type: subfolder` → маршрут = `{base_domain}{path}`
 - Если `type: port` → доступ по `:{port}` без домена
-- Если `type: path` → `handle <path>/*` внутри site-блока домена `domain` (до fallback reverse_proxy того же site). Ограничения: `domain` обязателен, в манифесте сервиса должен быть `domain`-маршрут на тот же домен, формат `path` — `/prefix` без хвостового `/`, дубли (domain, path) запрещены.
+- Если `type: path` → `handle <path>/*` внутри site-блока домена `domain` (до fallback reverse_proxy того же site). Ограничения: `domain` обязателен, в манифесте сервиса должен быть `domain`-маршрут на тот же домен, формат `path` — `/prefix` без хвостового `/`, дубли (domain, path) запрещены, `visibility: internal` недоступен (handle-маршруты исполняются до IP-ограничений).
 
 ### Пример: мосты на домене (type: path)
 

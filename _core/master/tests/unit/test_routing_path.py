@@ -4,6 +4,8 @@
 path-маршруты — только дополнение к существующему domain-маршруту,
 формат path, запрет дублей, регрессия для остальных типов.
 """
+import logging
+
 import pytest
 from pydantic import ValidationError
 
@@ -96,7 +98,38 @@ def test_unknown_routing_type_skipped_with_warning(caplog):
                             "path": "/bridges/vk", "container_name": "support-vk-bridge"}]
     )
     assert {r.type for r in manifest.routing} == {"domain"}
-    assert any("bridges-v2" in rec.message for rec in caplog.records)
+    warnings = [rec.message for rec in caplog.records if "bridges-v2" in rec.message]
+    assert warnings
+    # M6: в warning должно быть имя сервиса
+    assert all("support" in m for m in warnings)
+
+
+def test_legacy_auto_subdomain_flag_item_skipped_not_fatal(caplog):
+    """M1: legacy-item (auto_subdomain: true без type) — warn+skip в духе T3,
+    а не падение всего манифеста (миграция флага на модели не работает —
+    см. issue #50; здесь только устойчивость)."""
+    manifest = _manifest(
+        SUPPORT_ROUTING + [{"auto_subdomain": True, "container_name": "x"}]
+    )
+    assert {r.type for r in manifest.routing} == {"domain"}
+    assert any(rec.levelno >= logging.WARNING for rec in caplog.records)
+
+
+def test_path_route_for_internal_service_rejected():
+    """H1: path для internal-сервисов запрещён — handle-маршруты Caddy
+    исполняются до IP-ограничений (respond @blocked 403), бэкенд моста
+    был бы доступен извне."""
+    with pytest.raises(ValidationError, match="internal"):
+        ServiceManifest(
+            name="internal-bridge",
+            visibility="internal",
+            routing=[
+                {"type": "domain", "domain": "internal.example.com",
+                 "internal_port": 3000, "container_name": "internal-web"},
+                {"type": "path", "domain": "internal.example.com", "path": "/bridge",
+                 "internal_port": 8080, "container_name": "internal-bridge"},
+            ],
+        )
 
 
 def test_subfolder_path_field_unchanged():

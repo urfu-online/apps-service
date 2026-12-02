@@ -139,7 +139,7 @@ class ServiceManifest(BaseModel):
         return v
 
     @validator("routing", pre=True)
-    def filter_unknown_route_types(cls, v):
+    def filter_unknown_route_types(cls, v, values):
         """Устойчивость rollout'а: неизвестный type маршрута — warning + skip,
         а не падение всего манифеста (иначе неизвестный тип, закоммиченный
         до деплоя кода, выбрасывал бы сервис из discovery целиком)."""
@@ -151,32 +151,36 @@ class ServiceManifest(BaseModel):
             if not isinstance(item, dict):
                 kept.append(item)
                 continue
-            # Логика legacy: флаг auto_subdomain: true мигрируется
-            # валидатором RoutingConfigModel (type может отсутствовать/отличаться)
-            if item.get("auto_subdomain") is True:
-                kept.append(item)
-                continue
             rtype = item.get("type")
             if rtype in known:
                 kept.append(item)
             else:
                 logger.warning(
-                    f"routing: неизвестный type маршрута {rtype!r} — маршрут пропущен"
+                    f"routing: неизвестный type маршрута {rtype!r} "
+                    f"для сервиса {values.get('name')} — маршрут пропущен"
                 )
         return kept
 
     @validator("routing", always=True)
-    def validate_path_routes(cls, v):
+    def validate_path_routes(cls, v, values):
         """Перекрёстная проверка path-маршрутов в манифесте сервиса.
 
         - path-маршрут обязан указывать domain и path;
         - path начинается с / и не заканчивается им;
         - в манифесте должен быть domain-маршрут на тот же домен
           (path — только дополнение к существующему site);
-        - дубли (domain, path) в пределах манифеста запрещены.
+        - дубли (domain, path) в пределах манифеста запрещены;
+        - path для visibility: internal запрещён — handle-маршруты Caddy
+          исполняются до IP-ограничений (respond @blocked 403), и бэкенд
+          моста был бы доступен извне (см. 13-path-routing.md).
         """
         if not v:
             return v
+        if values.get("visibility") == "internal" and any(r.type == "path" for r in v):
+            raise ValueError(
+                "routing: type: path не поддерживается для internal-сервисов "
+                "(handle-маршруты обходят IP-ограничения internal_only)"
+            )
         domain_routes = {r.domain for r in v if r.type == "domain" and r.domain}
         seen: set = set()
         for route in v:
