@@ -104,15 +104,37 @@ def test_unknown_routing_type_skipped_with_warning(caplog):
     assert all("support" in m for m in warnings)
 
 
-def test_legacy_auto_subdomain_flag_item_skipped_not_fatal(caplog):
-    """M1: legacy-item (auto_subdomain: true без type) — warn+skip в духе T3,
-    а не падение всего манифеста (миграция флага на модели не работает —
-    см. issue #50; здесь только устойчивость)."""
+def test_legacy_auto_subdomain_flag_migrated(caplog):
+    """Legacy-item (auto_subdomain: true без type) мигрируется в
+    type: auto_subdomain (issue #50). Раньше field-валидатор миграции
+    был мёртвым кодом (extra-поля невидимы), маршрут отбрасывался —
+    сервис терял auto_subdomain-маршрут в discovery и Caddy.
+    Миграция перенесена в RoutingConfigModel.migrate_legacy_auto_subdomain
+    (root_validator pre), filter_unknown_route_types legacy-item пропускает."""
     manifest = _manifest(
-        SUPPORT_ROUTING + [{"auto_subdomain": True, "container_name": "x"}]
+        SUPPORT_ROUTING + [{"auto_subdomain": True, "base_domain": "apps.urfu.online",
+                            "container_name": "x"}]
     )
-    assert {r.type for r in manifest.routing} == {"domain"}
-    assert any(rec.levelno >= logging.WARNING for rec in caplog.records)
+    auto = [r for r in manifest.routing if r.type == "auto_subdomain"]
+    assert len(auto) == 1
+    assert auto[0].base_domain == "apps.urfu.online"
+    # legacy-флаг не должен давать warning об «неизвестном type»
+    assert not [rec for rec in caplog.records if "auto_subdomain" in rec.message]
+
+
+def test_legacy_auto_subdomain_base_migrated_to_base_domain():
+    """Legacy auto_subdomain_base переносится в base_domain при миграции."""
+    m = _manifest([{"auto_subdomain": True, "auto_subdomain_base": "legacy.example.com"}])
+    assert m.routing[0].type == "auto_subdomain"
+    assert m.routing[0].base_domain == "legacy.example.com"
+
+
+def test_legacy_flag_defaults_base_domain():
+    """Legacy-flag без base_domain получает дефолт apps.urfu.online
+    (set_default_base_domain продолжает работать после миграции)."""
+    m = _manifest([{"auto_subdomain": True}])
+    assert m.routing[0].type == "auto_subdomain"
+    assert m.routing[0].base_domain == "apps.urfu.online"
 
 
 def test_path_route_for_internal_service_rejected():

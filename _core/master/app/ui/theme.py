@@ -33,16 +33,17 @@ COLORS = {
 def apply_theme() -> None:
     """Применение единой темы ко всему приложению.
     
-    Вызывается один раз при старте приложения.
+    Вызывается один раз при старте приложения (до ui.run_with).
+    Используется shared=True: в NiceGUI 3 элементы, созданные вне page
+    context (при импорте), отбрасываются с предупреждением и стили
+    не применяются — shared-вариант пишется в Client.shared_head_html
+    и подхватывается всеми страницами.
     """
-    # Настраиваем Quasar тему
-    ui.query('body').classes('bg-grey-1')
-    
-    # Добавляем кастомные стили
     ui.add_css('''
         /* Общие стили */
         body {
             font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            background-color: #f5f5f5;
         }
         
         /* Карточки */
@@ -86,7 +87,7 @@ def apply_theme() -> None:
         .q-header {
             box-shadow: 0 1px 2px rgba(0,0,0,0.05) !important;
         }
-    ''')
+    ''', shared=True)
 
 
 def get_card_classes() -> str:

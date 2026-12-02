@@ -525,7 +525,8 @@ async def services_page():
 
 @ui.page("/services/{service_name}")
 async def service_detail_page(service_name: str):
-    ui.navigate.to("/services")
+    from app.ui.service_detail_page import render_service_detail_page
+    await render_service_detail_page(service_name)
 
 @ui.page("/logs")
 async def logs_page():

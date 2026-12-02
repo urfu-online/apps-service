@@ -6,6 +6,7 @@ from app.ui.components.base import (
     create_header,
     create_stat_card,
     create_empty_state,
+    format_routing,
 )
 
 
@@ -80,7 +81,7 @@ def _render_services_table(services):
             'name': service.display_name or service.name,
             'version': service.version or '—',
             'visibility': service.visibility,
-            'routing': _format_routing(service.routing),
+            'routing': format_routing(service),
             'service_name': service.name,
             'status': service.status,
         })
@@ -143,23 +144,6 @@ def _handle_toggle(args: dict):
     status = args.get("status", "unknown")
     action = 'deploy' if status != 'running' else 'stop'
     asyncio.ensure_future(_handle_action(service_name, action))
-
-
-def _format_routing(routing) -> str:
-    """Форматирование информации о маршрутизации."""
-    if not routing:
-        return "—"
-
-    parts = []
-    for route in routing:
-        if route.type == 'domain':
-            parts.append(f"🌐 {route.domain}")
-        elif route.type == 'subfolder':
-            parts.append(f"📁 {route.base_domain}{route.path}")
-        elif route.type == 'port':
-            parts.append(f"🔌 :{route.port}")
-
-    return " • ".join(parts) if parts else "—"
 
 
 async def _handle_action(service_name: str, action: str):

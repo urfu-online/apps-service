@@ -123,6 +123,34 @@ def create_empty_state(icon: str, message: str, action_label: Optional[str] = No
             ui.button(action_label, on_click=on_action).props('unelevated').classes('mt-4')
 
 
+def format_routing(service) -> str:
+    """Форматирование маршрутов сервиса для отображения в UI.
+
+    Поддерживает все типы маршрутов из RoutingConfigModel:
+    domain, subfolder, port, auto_subdomain, path.
+    """
+    routing = getattr(service, 'routing', None) or []
+    if not routing:
+        return '—'
+
+    parts = []
+    for route in routing:
+        rtype = route.type
+        if rtype == 'domain':
+            parts.append(f"🌐 {route.domain}")
+        elif rtype == 'subfolder':
+            parts.append(f"📁 {route.base_domain}{route.path}")
+        elif rtype == 'port':
+            parts.append(f"🔌 :{route.port}")
+        elif rtype == 'auto_subdomain':
+            base = route.base_domain or 'apps.urfu.online'
+            parts.append(f"🤖 {service.name}.{base}")
+        elif rtype == 'path':
+            parts.append(f"🧩 {route.domain}{route.path}/*" if route.domain else f"🧩 {route.path}/*")
+
+    return ' • '.join(parts) if parts else '—'
+
+
 def create_status_chip(status: str) -> ui.chip:
     """Создает чип статуса.
     

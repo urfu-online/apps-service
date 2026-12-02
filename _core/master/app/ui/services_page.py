@@ -5,6 +5,7 @@ from typing import List, Optional
 from app.ui.components.base import (
     create_header,
     create_empty_state,
+    format_routing,
 )
 
 
@@ -93,27 +94,11 @@ class ServicesPage:
                 'name': service.display_name or service.name,
                 'version': service.version or '—',
                 'visibility': service.visibility,
-                'routing': self._format_routing(service.routing),
+                'routing': format_routing(service),
                 'service_name': service.name,
                 'status': service.status,
             })
         return rows
-
-    def _format_routing(self, routing) -> str:
-        """Форматирование маршрутов."""
-        if not routing:
-            return '—'
-        
-        parts = []
-        for route in routing:
-            if route.type == 'domain':
-                parts.append(f"🌐 {route.domain}")
-            elif route.type == 'subfolder':
-                parts.append(f"📁 {route.base_domain}{route.path}")
-            elif route.type == 'port':
-                parts.append(f"🔌 :{route.port}")
-        
-        return ' | '.join(parts) if parts else '—'
 
     def _add_action_slots(self):
         """Добавление слотов для кнопок действий."""

@@ -1,7 +1,7 @@
 from pathlib import Path
 from typing import Dict, Optional, Literal
 import yaml
-from pydantic import BaseModel, validator
+from pydantic import BaseModel, root_validator, validator
 from datetime import datetime
 import asyncio
 import aiofiles
@@ -64,20 +64,24 @@ class RoutingConfigModel(BaseModel):
             return "apps.urfu.online"
         return v
 
-    @validator("type", pre=True)
-    def migrate_auto_subdomain_flag(cls, v, values):
-        """Обратная совместимость: auto_subdomain: true -> type: auto_subdomain."""
-        # Если в данных пришло поле auto_subdomain, игнорируем переданный type
-        if "auto_subdomain" in values and values["auto_subdomain"] is True:
-            return "auto_subdomain"
-        return v
+    @root_validator(pre=True)
+    def migrate_legacy_auto_subdomain(cls, values):
+        """Обратная совместимость с legacy-форматом манифестов:
 
-    @validator("base_domain", pre=True)
-    def migrate_auto_subdomain_base(cls, v, values):
-        """Перенос auto_subdomain_base в base_domain."""
-        if "auto_subdomain_base" in values:
-            return values["auto_subdomain_base"]
-        return v
+        ``auto_subdomain: true`` -> ``type: auto_subdomain``,
+        ``auto_subdomain_base`` -> ``base_domain``.
+
+        Реализовано как root_validator(pre): extra-поля (auto_subdomain,
+        auto_subdomain_base) видны в values field-валидаторов только после
+        обработки declared-полей, поэтому field-валидатор ``type`` legacy-флаг
+        увидеть не мог и маршрут отбрасывался целиком.
+        """
+        if isinstance(values, dict) and values.get("auto_subdomain") is True:
+            values = dict(values)
+            values.setdefault("type", "auto_subdomain")
+            if values.get("base_domain") is None and "auto_subdomain_base" in values:
+                values["base_domain"] = values["auto_subdomain_base"]
+        return values
 
     class Config:
         extra = "ignore"  # Игнорировать auto_subdomain и auto_subdomain_base при создании
@@ -149,6 +153,11 @@ class ServiceManifest(BaseModel):
         kept = []
         for item in v:
             if not isinstance(item, dict):
+                kept.append(item)
+                continue
+            # Legacy-формат (auto_subdomain: true без type) — пропуская,
+            # миграцию делает root_validator в RoutingConfigModel.
+            if item.get("auto_subdomain") is True:
                 kept.append(item)
                 continue
             rtype = item.get("type")

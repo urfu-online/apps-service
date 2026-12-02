@@ -169,28 +169,23 @@ class LogsPage:
                 self.export_button.props('remove', 'disable')
 
     async def _export_logs(self):
-        """Экспорт логов через API."""
+        """Экспорт логов: генерация файла через LogManager и скачивание в браузере."""
         from app.main import app
-        import json
 
         service_name = self.service_select.value if self.service_select else None
         if not service_name:
             ui.notify('Выберите сервис для экспорта', type='warning')
             return
 
+        service = app.state.discovery.get_service(service_name)
+        if not service:
+            ui.notify(f'Сервис {service_name} не найден', type='negative')
+            return
+
         try:
-            # Call the export API endpoint
-            async with app.state.http_client.get(
-                f'/api/logs/service/{service_name}/export'
-            ) as response:
-                if response.status_code == 200:
-                    # Get the file content and trigger download
-                    content = await response.read()
-                    # Create a blob and trigger download in browser
-                    ui.notify('Экспорт логов завершён', type='positive')
-                else:
-                    error_text = await response.text()
-                    ui.notify(f'Ошибка экспорта: {error_text}', type='negative')
+            export_path = await app.state.log_manager.export_logs(service)
+            ui.download(export_path)
+            ui.notify(f'Экспорт завершён: {export_path.name}', type='positive')
         except Exception as e:
             ui.notify(f'Ошибка экспорта: {e}', type='negative')
 

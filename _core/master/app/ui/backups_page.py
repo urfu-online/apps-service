@@ -1,6 +1,9 @@
-"""Страница управления бэкапами Kopia (Phase 4)."""
+"""Страница управления бэкапами Kopia.
+
+Все операции выполняются in-process через KopiaBackupManager
+(тот же паттерн, что и на других страницах UI).
+"""
 import asyncio
-import aiohttp
 from datetime import datetime, timezone
 from typing import List, Optional, Dict
 import humanize
@@ -23,12 +26,11 @@ class BackupsPage:
         self.polling_task: Optional[asyncio.Task] = None
         self.polling_interval = 5  # секунды
         self.loading = False
-        self.api_base = "/api/backups"
-        # Сохранение настроек для предотвращения сброса при рендере
-        self._retention_days_value: int = 7
-        self._keep_daily_value: int = 7
-        self._keep_weekly_value: int = 4
-        self._keep_monthly_value: int = 12
+
+    def _backup_manager(self):
+        """KopiaBackupManager из app.state (None, если Kopia недоступна)."""
+        from app.main import app
+        return getattr(app.state, 'backup', None)
 
     async def render(self):
         """Рендер страницы бэкапов."""
@@ -119,7 +121,7 @@ class BackupsPage:
                 )
 
     async def _load_backups(self, force: bool = False):
-        """Загрузка списка бэкапов через API."""
+        """Загрузка списка бэкапов через KopiaBackupManager."""
         if not self.selected_service:
             return
 
@@ -133,23 +135,16 @@ class BackupsPage:
             with self.backups_container:
                 ui.spinner(size='lg').classes('self-center my-8')
 
-            async with aiohttp.ClientSession() as session:
-                url = f"{self.api_base}/{self.selected_service}"
-                async with session.get(url) as resp:
-                    if resp.status == 200:
-                        snapshots = await resp.json()
-                        self.current_backups = snapshots
-                        self._render_backups_table()
-                    else:
-                        error = await resp.text()
-                        ui.notify(f'Ошибка загрузки: {error}', type='negative')
-                        self._show_error('Не удалось загрузить бэкапы')
-        except aiohttp.ClientError as e:
-            ui.notify(f'Сетевая ошибка: {e}', type='negative')
-            self._show_error('Ошибка соединения')
+            manager = self._backup_manager()
+            if not manager:
+                self._show_error('Kopia-менеджер недоступен (не настроена БД)')
+                return
+
+            self.current_backups = await manager.list_snapshots(self.selected_service)
+            self._render_backups_table()
         except Exception as e:
-            ui.notify(f'Неизвестная ошибка: {e}', type='negative')
-            self._show_error('Внутренняя ошибка')
+            ui.notify(f'Ошибка загрузки: {e}', type='negative')
+            self._show_error('Не удалось загрузить бэкапы')
         finally:
             self.loading = False
 
@@ -165,7 +160,7 @@ class BackupsPage:
                 icon='📭',
                 message=f'Нет бэкапов для {self.selected_service}',
                 action_label='Создать бэкап',
-                on_click=lambda: self._create_backup_dialog()
+                on_action=lambda: self._create_backup_dialog()
             )
             return
 
@@ -180,7 +175,7 @@ class BackupsPage:
                 icon='🔍',
                 message='Нет бэкапов с выбранным статусом',
                 action_label='Сбросить фильтр',
-                on_click=lambda: self.status_filter.set_value('')
+                on_action=lambda: self.status_filter.set_value('')
             )
             return
 
@@ -210,7 +205,8 @@ class BackupsPage:
                 'status': self._get_status_emoji(backup['status']),
                 'size': self._format_size(backup.get('size_bytes')),
                 'retention_days': f"{backup.get('retention_days', 7)} дн.",
-                'snapshot_id_full': snapshot_id,  # Только ID, а не все данные
+                # Полные данные строки для тултипов и кнопок действий
+                'backup_data': backup,
             })
 
         table = ui.table(
@@ -248,12 +244,12 @@ class BackupsPage:
         table.add_slot('body-cell-actions', '''
             <q-td :props="props">
                 <div class="row q-gutter-xs justify-center">
-                    <q-btn flat dense round icon="restore" 
-                           @click="$parent.$emit('restore', props.row.backup_data)" 
+                    <q-btn flat dense round icon="restore"
+                           @click="$parent.$emit('restore', props.row.backup_data)"
                            color="primary"
                            tooltip="Восстановить" />
-                    <q-btn flat dense round icon="delete" 
-                           @click="$parent.$emit('delete', props.row.backup_data)" 
+                    <q-btn flat dense round icon="delete"
+                           @click="$parent.$emit('delete', props.row.backup_data)"
                            color="negative"
                            tooltip="Удалить" />
                 </div>
@@ -264,15 +260,18 @@ class BackupsPage:
         table.on('restore', lambda e: self._restore_backup_dialog(e.args))
         table.on('delete', lambda e: self._delete_backup_dialog(e.args))
 
-    def _format_datetime(self, dt_str: str) -> str:
+    def _format_datetime(self, dt_str) -> str:
         """Форматирование даты и времени."""
-        try:
-            dt = datetime.fromisoformat(dt_str.replace('Z', '+00:00'))
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=timezone.utc)
-            return natural_time(dt)
-        except (ValueError, AttributeError):
-            return dt_str
+        if isinstance(dt_str, datetime):
+            dt = dt_str
+        else:
+            try:
+                dt = datetime.fromisoformat(str(dt_str).replace('Z', '+00:00'))
+            except (ValueError, TypeError):
+                return str(dt_str)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return natural_time(dt)
 
     def _format_size(self, size_bytes: Optional[int]) -> str:
         """Форматирование размера с помощью humanize."""
@@ -300,7 +299,7 @@ class BackupsPage:
                     icon='❌',
                     message=message,
                     action_label='Повторить',
-                    on_click=lambda: self._load_backups(force=True)
+                    on_action=lambda: self._load_backups(force=True)
                 )
 
     def _start_polling(self):
@@ -342,36 +341,49 @@ class BackupsPage:
             ui.notify('Выберите сервис', type='warning')
             return
 
+        from app.main import app
+        service = app.state.discovery.get_service(self.selected_service)
+        if service and service.backup and not service.backup.enabled:
+            ui.notify(
+                f'Бэкап отключён для {self.selected_service} (секция backup в service.yml)',
+                type='warning'
+            )
+            return
+
         with ui.dialog() as dialog, ui.card().classes('p-6 w-96'):
             ui.label('Создание бэкапа').classes('text-h6 mb-4')
             ui.label(f'Сервис: {self.selected_service}').classes('mb-4')
-
-            reason_input = ui.input('Комментарий (необязательно)').props('outlined')
+            dry_run_checkbox = ui.checkbox('Dry-run (проверка без создания снапшота)', value=False)
 
             with ui.row().classes('justify-end gap-2 mt-4'):
                 ui.button('Отмена', on_click=dialog.close).props('flat')
-                ui.button('Создать', on_click=lambda: self._create_backup(reason_input.value, dialog)) \
+                ui.button('Создать', on_click=lambda: self._create_backup(dry_run_checkbox.value, dialog)) \
                     .props('unelevated color=primary')
 
         dialog.open()
 
-    async def _create_backup(self, reason: str, dialog):
-        """Отправка запроса на создание бэкапа."""
+    async def _create_backup(self, dry_run: bool, dialog):
+        """Создание бэкапа через KopiaBackupManager."""
         dialog.close()
         ui.notify('Создание бэкапа...', type='info', timeout=None)
 
         try:
-            async with aiohttp.ClientSession() as session:
-                url = f"{self.api_base}/{self.selected_service}/backup"
-                payload = {'dry_run': False, 'reason': reason or 'manual'}
-                async with session.post(url, json=payload) as resp:
-                    if resp.status == 200:
-                        result = await resp.json()
-                        ui.notify(f'Бэкап создан: {result.get("snapshot_id", "—")}', type='positive')
-                        await self._load_backups(force=True)
-                    else:
-                        error = await resp.text()
-                        ui.notify(f'Ошибка: {error}', type='negative')
+            manager = self._backup_manager()
+            if not manager:
+                ui.notify('Kopia-менеджер недоступен', type='negative')
+                return
+
+            if dry_run:
+                result = await manager.dry_run_backup(self.selected_service)
+                if 'error' in result:
+                    ui.notify(f'Ошибка dry-run: {result["error"]}', type='negative')
+                else:
+                    ui.notify(f'Dry-run завершён: {result}', type='positive')
+            else:
+                record = await manager.run_backup(self.selected_service)
+                ui.notify(f'Бэкап создан: {record.snapshot_id}', type='positive')
+
+            await self._load_backups(force=True)
         except Exception as e:
             ui.notify(f'Ошибка: {e}', type='negative')
 
@@ -385,7 +397,7 @@ class BackupsPage:
             ui.label(f'Сервис: {service_name}').classes('mb-2')
             ui.label(f'Снапшот: {snapshot_id[:12]}...').classes('mb-4')
 
-            ui.label('Целевая директория (опционально)').classes('mb-2')
+            ui.label('Целевая директория (опционально, по умолчанию — директория сервиса)').classes('mb-2')
             target_input = ui.input(placeholder='/path/to/restore').props('outlined')
 
             ui.label('⚠️ Текущие данные будут заменены!', color='negative').classes('mb-4')
@@ -399,22 +411,22 @@ class BackupsPage:
         dialog.open()
 
     async def _restore_backup(self, service_name: str, snapshot_id: str, target: str, dialog):
-        """Отправка запроса на восстановление."""
+        """Восстановление снапшота через KopiaBackupManager."""
         dialog.close()
         ui.notify('Восстановление...', type='info', timeout=None)
 
         try:
-            async with aiohttp.ClientSession() as session:
-                url = f"{self.api_base}/{service_name}/restore/{snapshot_id}"
-                payload = {'target': target if target else None, 'force': False}
-                async with session.post(url, json=payload) as resp:
-                    if resp.status == 200:
-                        result = await resp.json()
-                        ui.notify(f'Восстановление завершено: {result.get("message", "—")}', type='positive')
-                        await self._load_backups(force=True)
-                    else:
-                        error = await resp.text()
-                        ui.notify(f'Ошибка: {error}', type='negative')
+            manager = self._backup_manager()
+            if not manager:
+                ui.notify('Kopia-менеджер недоступен', type='negative')
+                return
+
+            result = await manager.restore_snapshot(
+                service_name, snapshot_id, target=target or None, force=False
+            )
+            message = result.get('message') if isinstance(result, dict) else None
+            ui.notify(f'Восстановление завершено{f": {message}" if message else ""}', type='positive')
+            await self._load_backups(force=True)
         except Exception as e:
             ui.notify(f'Ошибка: {e}', type='negative')
 
@@ -435,82 +447,58 @@ class BackupsPage:
         dialog.open()
 
     async def _delete_backup(self, snapshot_id: str, dialog):
-        """Отправка запроса на удаление."""
+        """Удаление снапшота через KopiaBackupManager."""
         dialog.close()
         ui.notify('Удаление...', type='info', timeout=None)
 
         try:
-            async with aiohttp.ClientSession() as session:
-                url = f"{self.api_base}/snapshot/{snapshot_id}"
-                async with session.delete(url) as resp:
-                    if resp.status == 200:
-                        result = await resp.json()
-                        ui.notify(f'Удалено: {result.get("message", "—")}', type='positive')
-                        await self._load_backups(force=True)
-                    else:
-                        error = await resp.text()
-                        ui.notify(f'Ошибка: {error}', type='negative')
+            manager = self._backup_manager()
+            if not manager:
+                ui.notify('Kopia-менеджер недоступен', type='negative')
+                return
+
+            result = await manager.delete_snapshot(snapshot_id)
+            message = result.get('message') if isinstance(result, dict) else None
+            ui.notify(f'Удалено{f": {message}" if message else ""}', type='positive')
+            await self._load_backups(force=True)
         except Exception as e:
             ui.notify(f'Ошибка: {e}', type='negative')
 
     def _render_settings(self):
-        """Рендер вкладки настроек retention политик."""
+        """Рендер вкладки настроек политики хранения."""
+        from app.main import app
+
         with self.settings_container:
             ui.label('Политики хранения').classes('text-h6 mb-4')
-            ui.label('Настройте правила хранения снапшотов Kopia.').classes('text-body2 mb-6')
-
-            with ui.card().classes('p-4 mb-4'):
-                ui.label('Общие настройки').classes('text-subtitle1 mb-3')
-                with ui.row().classes('w-full gap-4'):
-                    self.retention_days_input = ui.number(
-                        label='Дней хранения',
-                        min=1,
-                        max=3650,
-                        value=self._retention_days_value,
-                        format='%.0f'
-                    ).props('outlined dense').classes('flex-1')
-                    self.keep_daily_input = ui.number(
-                        label='Ежедневных копий',
-                        min=1,
-                        max=100,
-                        value=self._keep_daily_value,
-                        format='%.0f'
-                    ).props('outlined dense').classes('flex-1')
-                with ui.row().classes('w-full gap-4 mt-2'):
-                    self.keep_weekly_input = ui.number(
-                        label='Еженедельных копий',
-                        min=1,
-                        max=52,
-                        value=self._keep_weekly_value,
-                        format='%.0f'
-                    ).props('outlined dense').classes('flex-1')
-                    self.keep_monthly_input = ui.number(
-                        label='Ежемесячных копий',
-                        min=1,
-                        max=120,
-                        value=self._keep_monthly_value,
-                        format='%.0f'
-                    ).props('outlined dense').classes('flex-1')
+            ui.label(
+                'Kopia поддерживает удаление снапшотов старше N дней '
+                '(prune --keep-within). Расписание бэкапов задаётся в service.yml '
+                '(секция backup) и здесь не меняется.'
+            ).classes('text-body2 mb-6')
 
             with ui.card().classes('p-4'):
-                ui.label('Применить к сервису').classes('text-subtitle1 mb-3')
+                ui.label('Применить политику к сервису').classes('text-subtitle1 mb-3')
                 with ui.row().classes('w-full gap-4 items-end'):
-                    from app.main import app
                     services = list(app.state.discovery.services.keys())
                     self.policy_service_select = ui.select(
                         options=services,
                         label='Сервис',
-                        value=None
+                        value=None,
+                        on_change=self._on_policy_service_change
+                    ).props('outlined dense').classes('flex-1')
+                    self.retention_days_input = ui.number(
+                        label='Дней хранения',
+                        min=1,
+                        max=3650,
+                        value=7,
+                        format='%.0f'
                     ).props('outlined dense').classes('flex-1')
                     ui.button(
                         'Применить политику',
                         icon='policy',
                         on_click=lambda: self._apply_retention_policy(
                             self.policy_service_select.value,
-                            self.retention_days_input.value,
-                            self.keep_daily_input.value,
-                            self.keep_weekly_input.value,
-                            self.keep_monthly_input.value
+                            self.retention_days_input.value
                         )
                     ).props('unelevated color=primary')
 
@@ -518,42 +506,41 @@ class BackupsPage:
 
             with ui.card().classes('p-4'):
                 ui.label('Информация').classes('text-subtitle1 mb-3')
-                ui.label('''Политики хранения определяют, как долго хранить снапшоты.
-• Дней хранения: удалять снапшоты старше указанного количества дней.
-• Ежедневные/еженедельные/ежемесячные копии: сохранять указанное количество последних снапшотов каждого периода.
-Применение политики запустит задание очистки (enforce retention) для выбранного сервиса.''').classes('text-body2')
+                ui.label('''Применение политики запускает задание очистки Kopia (prune)
+для выбранного сервиса: снапшоты старше заданного числа дней будут удалены.
+Значение по умолчанию подставляется из секции backup в service.yml сервиса.''').classes('text-body2')
 
-    async def _apply_retention_policy(self, service_name: str, retention_days: int,
-                                      keep_daily: int, keep_weekly: int, keep_monthly: int):
-        """Применить политику хранения к сервису."""
+    def _on_policy_service_change(self):
+        """Подстановка текущего значения retention_days из конфигурации сервиса."""
+        service_name = self.policy_service_select.value
+        if not service_name:
+            return
+        from app.main import app
+        service = app.state.discovery.get_service(service_name)
+        if service and service.backup:
+            self.retention_days_input.set_value(service.backup.retention_days)
+
+    async def _apply_retention_policy(self, service_name: str, retention_days):
+        """Применить политику хранения (enforce retention) к сервису."""
         if not service_name:
             ui.notify('Выберите сервис', type='warning')
             return
-
-        # Сохраняем значения для предотвращения сброса
-        self._retention_days_value = retention_days
-        self._keep_daily_value = keep_daily
-        self._keep_weekly_value = keep_weekly
-        self._keep_monthly_value = keep_monthly
+        try:
+            days = int(retention_days)
+        except (TypeError, ValueError):
+            ui.notify('Некорректное значение дней хранения', type='warning')
+            return
 
         ui.notify(f'Применение политики к {service_name}...', type='info', timeout=None)
 
         try:
-            async with aiohttp.ClientSession() as session:
-                url = f"{self.api_base}/{service_name}/retention"
-                payload = {
-                    "retention_days": retention_days,
-                    "keep_daily": keep_daily,
-                    "keep_weekly": keep_weekly,
-                    "keep_monthly": keep_monthly,
-                }
-                async with session.post(url, json=payload) as resp:
-                    if resp.status == 200:
-                        result = await resp.json()
-                        ui.notify(f'Политика применена: {result.get("message", "")}', type='positive')
-                    else:
-                        error = await resp.text()
-                        ui.notify(f'Ошибка: {error}', type='negative')
+            manager = self._backup_manager()
+            if not manager:
+                ui.notify('Kopia-менеджер недоступен', type='negative')
+                return
+
+            await manager.enforce_retention(service_name, days)
+            ui.notify(f'Политика применена: хранение {days} дн. для {service_name}', type='positive')
         except Exception as e:
             ui.notify(f'Ошибка: {e}', type='negative')
 
