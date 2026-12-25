@@ -116,12 +116,12 @@ class TestBuildMovedMessage:
 
     def test_golden_section_7_5(self) -> None:
         assert build_moved_message(["deploy", "api"], "service deploy api") == (
-            "Команда изменена в platform v2.\n" "Было: platform deploy api\n" "Стало: platform service deploy api"
+            "Команда изменена в platform v2.\nБыло: platform deploy api\nСтало: platform service deploy api"
         )
 
     def test_no_args_call(self) -> None:
         assert build_moved_message(["reload"], "proxy reload") == (
-            "Команда изменена в platform v2.\n" "Было: platform reload\n" "Стало: platform proxy reload"
+            "Команда изменена в platform v2.\nБыло: platform reload\nСтало: platform proxy reload"
         )
 
     def test_three_lines_without_hint(self) -> None:

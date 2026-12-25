@@ -41,8 +41,7 @@ def deploy(
 
         if dry_run:
             _cli.console.print(
-                f"[yellow]DRY-RUN:[/yellow] deploy '{service}' ({service_path}) "
-                f"c командами: {' '.join(args)}"
+                f"[yellow]DRY-RUN:[/yellow] deploy '{service}' ({service_path}) c командами: {' '.join(args)}"
             )
             _cli.compose_cmd(service_path, *args, dry_run=True)
             return
@@ -106,9 +105,7 @@ def status(service: str | None = _cli.typer.Argument(None, help="Имя серв
                         if "usage" in memory and "limit" in memory:
                             memory_mb = memory["usage"] / (1024 * 1024)
                             memory_limit_mb = memory["limit"] / (1024 * 1024)
-                            _cli.console.print(
-                                f"[bold]Память:[/bold] {memory_mb:.1f}MB / {memory_limit_mb:.1f}MB"
-                            )
+                            _cli.console.print(f"[bold]Память:[/bold] {memory_mb:.1f}MB / {memory_limit_mb:.1f}MB")
         except Exception as exc:
             _cli.logger.debug("memory stats skipped: %s", exc)
     else:

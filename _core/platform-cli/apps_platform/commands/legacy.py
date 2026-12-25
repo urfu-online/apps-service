@@ -69,7 +69,7 @@ def build_moved_message(old_argv: list[str], new_cmd: str) -> str:
     stderr выходило бы две подсказки, находка T8 → T9).
     """
     old_call = " ".join(old_argv)
-    return "Команда изменена в platform v2.\n" f"Было: platform {old_call}\n" f"Стало: platform {new_cmd}"
+    return f"Команда изменена в platform v2.\nБыло: platform {old_call}\nСтало: platform {new_cmd}"
 
 
 def _new_call(old_name: str, rest: list[str]) -> str:

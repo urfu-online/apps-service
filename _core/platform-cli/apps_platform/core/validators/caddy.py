@@ -54,8 +54,7 @@ def check(routes: Sequence[CaddyRoute], services: Sequence[ServiceRef]) -> list[
                     "caddy/duplicate-domain",
                     object=domain,
                     message=(
-                        f"домен {domain!r} (path {path!r}) объявлен повторно: "
-                        f"маршрутов {len(group)}, файлы: {sources}"
+                        f"домен {domain!r} (path {path!r}) объявлен повторно: маршрутов {len(group)}, файлы: {sources}"
                     ),
                     service=_attributed_service(group, services),
                 )

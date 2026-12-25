@@ -17,12 +17,8 @@ def list_services(
     visibility: str | None = _cli.typer.Option(
         None, "--visibility", "-v", help="Фильтр по видимости (public/internal)"
     ),
-    status_filter: str | None = _cli.typer.Option(
-        None, "--status", "-s", help="Фильтр по статусу (running/stopped)"
-    ),
-    check_availability: bool = _cli.typer.Option(
-        False, "--check", "-c", help="Проверять доступность сервисов"
-    ),
+    status_filter: str | None = _cli.typer.Option(None, "--status", "-s", help="Фильтр по статусу (running/stopped)"),
+    check_availability: bool = _cli.typer.Option(False, "--check", "-c", help="Проверять доступность сервисов"),
     insecure: bool = _cli.typer.Option(
         False,
         "--insecure",
@@ -105,9 +101,7 @@ def list_services(
 
         status_style = "green" if "running" in svc_status else "red"
         avail_style = (
-            "green"
-            if availability_status == "✓"
-            else ("red" if availability_status.startswith("✗") else "white")
+            "green" if availability_status == "✓" else ("red" if availability_status.startswith("✗") else "white")
         )
         table.add_row(
             name,

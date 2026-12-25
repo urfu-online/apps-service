@@ -219,7 +219,7 @@ def platform_lock(*, blocking: bool = False, timeout: float = 0.0) -> Iterator[N
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                console.print(f"[red]❌ Другая команда platform уже выполняется " f"(lock: {path}).[/red]")
+                console.print(f"[red]❌ Другая команда platform уже выполняется (lock: {path}).[/red]")
                 raise typer.Exit(1) from None
         yield
     finally:

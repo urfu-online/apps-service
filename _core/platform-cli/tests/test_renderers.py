@@ -27,9 +27,7 @@ from apps_platform.ui.renderers import json as json_renderer
 from apps_platform.ui.renderers import text as text_renderer
 
 #: Фиксированное сообщение заглушки §7.5 (мультистрочное — как его соберёт T7).
-GOLDEN_MESSAGE = (
-    "Команда изменена в platform v2.\n" "Было:     platform deploy api\n" "Стало:    platform service deploy api"
-)
+GOLDEN_MESSAGE = "Команда изменена в platform v2.\nБыло:     platform deploy api\nСтало:    platform service deploy api"
 
 GOLDEN_EXPECTED_STDERR = (
     "✘ Команда изменена в platform v2.\n"
@@ -292,7 +290,7 @@ class TestTextRendering:
     def test_object_line_rendered(self) -> None:
         err = PlatformError(code="service_not_found", message="Сервис не найден.", object="api")
         out = text_renderer.render_error(err)
-        assert out.stderr == ("✘ Сервис не найден.\n" "  Объект: api\n" "  Подсказка: platform service list --json\n")
+        assert out.stderr == ("✘ Сервис не найден.\n  Объект: api\n  Подсказка: platform service list --json\n")
 
     def test_no_hint_no_object_single_line(self) -> None:
         err = PlatformError(code="cancelled", message="Операция прервана по Ctrl-C; ничего не изменено.")

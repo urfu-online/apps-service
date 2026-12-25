@@ -417,6 +417,6 @@ class TestModulePurity:
                 roots.update(alias.name.split(".")[0] for alias in node.names)
             elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
                 roots.add(node.module.split(".")[0])
-        assert roots.isdisjoint(
-            FORBIDDEN_IMPORTS
-        ), f"запрещённые импорты в {source_path.name}: {sorted(roots & FORBIDDEN_IMPORTS)}"
+        assert roots.isdisjoint(FORBIDDEN_IMPORTS), (
+            f"запрещённые импорты в {source_path.name}: {sorted(roots & FORBIDDEN_IMPORTS)}"
+        )

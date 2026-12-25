@@ -627,9 +627,9 @@ class TestDomainBoundary:
                 roots.update(alias.name.split(".")[0] for alias in node.names)
             elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
                 roots.add(node.module.split(".")[0])
-        assert not (
-            roots & FORBIDDEN_IMPORTS
-        ), f"запрещённые импорты в {source_path.name}: {sorted(roots & FORBIDDEN_IMPORTS)}"
+        assert not (roots & FORBIDDEN_IMPORTS), (
+            f"запрещённые импорты в {source_path.name}: {sorted(roots & FORBIDDEN_IMPORTS)}"
+        )
 
     @pytest.mark.parametrize(
         "module",
@@ -684,6 +684,6 @@ class TestDomainBoundary:
                 assert isinstance(command, tuple)
                 assert command
                 assert all(isinstance(part, str) and part for part in command)
-                assert not (
-                    len(command) == 1 and " " in command[0]
-                ), "команда должна быть argv-массивом, не строкой shell"
+                assert not (len(command) == 1 and " " in command[0]), (
+                    "команда должна быть argv-массивом, не строкой shell"
+                )

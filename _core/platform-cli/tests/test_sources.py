@@ -409,9 +409,9 @@ def test_legacy_cli_imported_only_in_wrapper_modules() -> None:
     for path in _sources_files():
         _roots, modules, from_apps_platform, _prints = _import_facts(path)
         has_legacy = "apps_platform.legacy_cli" in modules or "legacy_cli" in from_apps_platform
-        assert has_legacy == (
-            path.name in WRAPPER_MODULES
-        ), f"{path.name}: legacy_cli импортирован={has_legacy}, разрешено={path.name in WRAPPER_MODULES}"
+        assert has_legacy == (path.name in WRAPPER_MODULES), (
+            f"{path.name}: legacy_cli импортирован={has_legacy}, разрешено={path.name in WRAPPER_MODULES}"
+        )
 
 
 # --- T3: манифесты, каталог, URL-правило §4.4, SERVICES_ROOT ---
@@ -2028,7 +2028,7 @@ def test_t5_parse_anonymous_handle_binds_upstream_to_site() -> None:
 def test_t5_parse_duplicate_domains_preserved_for_t8() -> None:
     """Дубли домена не схлопываются: их видит ``caddy/duplicate-domain`` (T8), парсер только честен."""
     routes = _t5_parse(
-        "example.test {\n    reverse_proxy http://one:80\n}\n" "example.test {\n    reverse_proxy http://two:80\n}\n"
+        "example.test {\n    reverse_proxy http://one:80\n}\nexample.test {\n    reverse_proxy http://two:80\n}\n"
     )
 
     assert [route.upstream for route in routes] == ["one:80", "two:80"]

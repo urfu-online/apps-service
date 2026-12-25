@@ -197,9 +197,7 @@ def _expand_env_vars(value: str, *, max_depth: int = 5) -> str:
 
 
 _PORT_MAPPING_HOST_CONTAINER_RE = re.compile(r"^(?P<host>\d+):(?P<container>\d+)$")
-_PORT_MAPPING_IP_HOST_CONTAINER_RE = re.compile(
-    r"^(?P<ip>(?:\[[^\]]+\])|[^:]+):(?P<host>\d+):(?P<container>\d+)$"
-)
+_PORT_MAPPING_IP_HOST_CONTAINER_RE = re.compile(r"^(?P<ip>(?:\[[^\]]+\])|[^:]+):(?P<host>\d+):(?P<container>\d+)$")
 
 
 def _parse_compose_port_mapping(port_mapping: str) -> int | None:

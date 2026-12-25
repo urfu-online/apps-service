@@ -81,8 +81,7 @@ def new(
 
         if dry_run:
             _cli.console.print(
-                f"[yellow]DRY-RUN:[/yellow] would create service '{name}' (visibility={visibility}) "
-                f"at {service_dir}"
+                f"[yellow]DRY-RUN:[/yellow] would create service '{name}' (visibility={visibility}) at {service_dir}"
             )
             _cli.console.print("Файлы, которые были бы созданы:")
             for rel in (

@@ -10,6 +10,7 @@
 - .ops-config.local.yml override
 - Отсутствие конфига → typer.Exit(1)
 """
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -20,7 +21,6 @@ import typer
 import yaml
 from typer.testing import CliRunner
 
-from apps_platform import legacy_cli as cli
 from apps_platform.legacy_cli import app, get_config, get_project_root
 
 Exit = typer.Exit
@@ -261,9 +261,8 @@ class TestGetConfig:
     ) -> None:
         """Конфиг отсутствует → ``typer.Exit(1)``."""
         monkeypatch.setenv("OPS_PROJECT_ROOT", str(tmp_path))
-        with patch("apps_platform.legacy_cli._SYSTEM_CONFIG_PATHS", ()):
-            with pytest.raises(Exit):
-                get_config()
+        with patch("apps_platform.legacy_cli._SYSTEM_CONFIG_PATHS", ()), pytest.raises(Exit):
+            get_config()
 
     def test_oserror_on_config_skipped_then_exit(
         self,
@@ -280,9 +279,9 @@ class TestGetConfig:
         with (
             patch("apps_platform.legacy_cli._SYSTEM_CONFIG_PATHS", ()),
             patch("builtins.open", side_effect=OSError("nope")),
+            pytest.raises(Exit),
         ):
-            with pytest.raises(Exit):
-                get_config()
+            get_config()
 
     def test_empty_yaml_returns_empty_dict(
         self,
@@ -309,9 +308,8 @@ class TestGetConfig:
         (project_root / ".ops-config.yml").write_text("invalid: : yaml: ]")
 
         monkeypatch.setenv("OPS_PROJECT_ROOT", str(project_root))
-        with patch("apps_platform.legacy_cli._SYSTEM_CONFIG_PATHS", ()):
-            with pytest.raises((Exit, yaml.YAMLError)):
-                get_config()
+        with patch("apps_platform.legacy_cli._SYSTEM_CONFIG_PATHS", ()), pytest.raises((Exit, yaml.YAMLError)):
+            get_config()
 
 
 class TestCacheInvalidation:

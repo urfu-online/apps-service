@@ -209,9 +209,9 @@ def test_ports_module_imports_are_clean() -> None:
     source = _ports_source_path().name
     assert roots.isdisjoint(FORBIDDEN_IMPORTS), f"запрещённые импорты в {source}: {sorted(roots & FORBIDDEN_IMPORTS)}"
     assert roots <= ALLOWED_IMPORTS, f"неожиданные импорты в {source}: {sorted(roots - ALLOWED_IMPORTS)}"
-    assert all(
-        level == 1 and module == "models" for level, module in relative
-    ), f"относительные импорты в {source} должны указывать только на .models: {relative}"
+    assert all(level == 1 and module == "models" for level, module in relative), (
+        f"относительные импорты в {source} должны указывать только на .models: {relative}"
+    )
 
 
 def test_serviceref_discovery_contract_signature() -> None:
