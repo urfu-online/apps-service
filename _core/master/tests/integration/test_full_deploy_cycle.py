@@ -177,7 +177,11 @@ class TestServiceDiscoveryFullCycle:
                 assert services["test-domain"].routing[0].type == "domain"
                 assert services["test-subfolder"].routing[0].type == "subfolder"
                 assert services["test-multi-container"].routing[0].container_name == "test-multi-container-web"
-                assert len(services["test-multi-route"].routing) == 3
+                multi_route = services["test-multi-route"].routing
+                assert len(multi_route) == 4
+                assert multi_route[3].type == "path"
+                assert multi_route[3].path == "/bridge"
+                assert multi_route[3].container_name == "test-bridge"
                 assert services["test-api"].visibility == "internal"
                 assert len(services["test-health-only"].routing) == 0
                 assert services["test-port-internal"].routing[0].type == "port"
