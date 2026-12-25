@@ -191,12 +191,16 @@ class TestServiceDiscoveryFullCycle:
 class TestCaddyManagerFullCycle:
     """Тестирование генерации Caddy конфигов."""
 
-    async def test_regenerate_all_domain_routing(self, test_fixtures_path, sample_service_manifest):
+    async def test_regenerate_all_domain_routing(self, test_fixtures_path, sample_service_manifest, tmp_path):
         """CaddyManager генерирует конфиг для domain-маршрутизации."""
         from app.services.caddy_manager import CaddyManager
+        import shutil
 
-        caddy_path = test_fixtures_path["caddy"]
-        manager = CaddyManager(str(caddy_path))
+        # Копируем фикстуры во временную директорию: regenerate_all пишет в
+        # conf.d, иначе тест грязнит tracked test-fixtures/caddy/
+        dst_caddy = tmp_path / "caddy"
+        shutil.copytree(test_fixtures_path["caddy"], dst_caddy)
+        manager = CaddyManager(str(dst_caddy))
 
         services = {
             "test-web-app": sample_service_manifest,
