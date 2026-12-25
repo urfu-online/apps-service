@@ -3,15 +3,15 @@
 """
 
 import os
-from datetime import UTC
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
+import typer
 import yaml
-from click.exceptions import Exit
 from typer.testing import CliRunner
 
+from apps_platform.api_client import APIClientError
 from apps_platform.caddy_parser import parse_caddy_config
 
 # Импортируем функции для тестирования
@@ -29,6 +29,9 @@ from apps_platform.legacy_cli import (
     app,
     validate_service_name,
 )
+
+# typer.Exit (v2: ``typer.exceptions.Exit``, не ``click.exceptions.Exit``)
+Exit = typer.Exit
 
 runner = CliRunner()
 
@@ -344,7 +347,22 @@ class TestListAvailabilityIntegration:
 
 
 class TestBackupCommands:
-    """Тесты команд управления бэкапами Kopia."""
+    """Тесты команд управления бэкапами Kopia (``commands/backups.py``).
+
+    Контракт v2:
+
+    - диспетч группы: подкоманды ``create``/``list``/``restore``/``delete``
+      + устаревший синтаксис ``backup <service>`` (скрытая команда
+      ``__legacy__``; первый токен больше не съедается позиционным
+      аргументом callback'а — см. ``_BackupGroup.resolve_command``);
+    - клиент берётся через ``commands.backups.get_api_client`` (async-CM),
+      ответы — dict; ``create_backup`` без ``dry_run``;
+    - ``_ensure_backup_enabled`` читает реальный ``service.yml``
+      (патятся ``legacy_cli.get_services``/``get_service_or_fail``);
+    - exit-коды: успех 0; бэкап не включён 1; API-ошибка 1; пустой список 0
+      (предупреждение + return, не Exit); ``delete`` без ``--force``
+      спрашивает подтверждение.
+    """
 
     @pytest.fixture
     def runner(self):
@@ -353,116 +371,122 @@ class TestBackupCommands:
 
     @pytest.fixture
     def mock_backup_api_client(self) -> AsyncMock:
-        """Мок BackupAPIClient."""
-        client = AsyncMock()
-        return client
+        """Мок v2-клиента бэкапов."""
+        return AsyncMock()
 
     @pytest.fixture
     def patch_backup_client(self, mock_backup_api_client: AsyncMock) -> None:
-        """Патч для получения BackupAPIClient."""
-        with patch("apps_platform.legacy_cli.BackupAPIClient") as mock_client_class:
-            mock_client_class.return_value.__aenter__.return_value = mock_backup_api_client
+        """Патч ``commands.backups.get_api_client`` (async-CM → мок-клиент)."""
+        with patch("apps_platform.commands.backups.get_api_client") as mock_get_client:
+            mock_get_client.return_value.__aenter__.return_value = mock_backup_api_client
             yield
 
-    @pytest.fixture
-    def mock_service_exists(self) -> None:
-        """Мок проверки существования сервиса."""
-        with patch("apps_platform.legacy_cli._service_exists", return_value=True) as mock:
-            yield mock
+    @staticmethod
+    def _write_service_project(tmp_path: Path, *, enabled: bool) -> Path:
+        """Каталог ``test-service`` с ``service.yml`` (секция backup)."""
+        svc_dir = tmp_path / "services" / "public" / "test-service"
+        svc_dir.mkdir(parents=True)
+        (svc_dir / "service.yml").write_text(
+            yaml.safe_dump({"backup": {"enabled": enabled}}),
+            encoding="utf-8",
+        )
+        return svc_dir
 
     @pytest.fixture
-    def mock_backup_enabled(self) -> None:
-        """Мок проверки включённого бэкапа."""
-        with patch("apps_platform.legacy_cli._get_backup_enabled", return_value=True) as mock:
-            yield mock
+    def backup_project_enabled(self, tmp_path: Path):
+        """Сервис с включённым бэкапом (реальный ``service.yml``)."""
+        svc_dir = self._write_service_project(tmp_path, enabled=True)
+        with (
+            patch(
+                "apps_platform.legacy_cli.get_services",
+                return_value={"test-service": {"path": svc_dir, "type": "public"}},
+            ),
+            patch("apps_platform.legacy_cli.get_service_or_fail", return_value=svc_dir),
+        ):
+            yield svc_dir
 
     @pytest.fixture
-    def mock_backup_disabled(self) -> None:
-        """Мок проверки отключённого бэкапа."""
-        with patch("apps_platform.legacy_cli._get_backup_enabled", return_value=False) as mock:
-            yield mock
+    def backup_project_disabled(self, tmp_path: Path):
+        """Сервис с выключенным бэкапом (реальный ``service.yml``)."""
+        svc_dir = self._write_service_project(tmp_path, enabled=False)
+        with (
+            patch(
+                "apps_platform.legacy_cli.get_services",
+                return_value={"test-service": {"path": svc_dir, "type": "public"}},
+            ),
+            patch("apps_platform.legacy_cli.get_service_or_fail", return_value=svc_dir),
+        ):
+            yield svc_dir
 
-    @pytest.mark.asyncio
     def test_backup_create_success(
         self,
         runner: CliRunner,
         patch_backup_client: None,
-        mock_service_exists: None,
-        mock_backup_enabled: None,
+        backup_project_enabled: Path,
         mock_backup_api_client: AsyncMock,
     ) -> None:
-        """backup create <svc> → stdout с ✅, код 0."""
-        mock_backup_api_client.create_backup.return_value = MagicMock(
-            snapshot_id="k123456789",
-            status="success",
-            message="Backup created successfully",
-            dry_run=False,
-        )
+        """backup create <svc> → stdout с ✅ и snapshot_id, код 0."""
+        mock_backup_api_client.create_backup.return_value = {
+            "snapshot_id": "k123456789",
+            "status": "success",
+            "message": "Backup created successfully",
+        }
 
         result = runner.invoke(app, ["backup", "create", "test-service"])
 
         assert result.exit_code == 0
-        assert "✅" in result.output or "success" in result.output.lower()
+        assert "✅" in result.output
         assert "k123456789" in result.output
-        mock_backup_api_client.create_backup.assert_called_once_with("test-service", dry_run=False)
+        # v2: dry_run убран — вызов без тела/флагов
+        mock_backup_api_client.create_backup.assert_called_once_with("test-service")
 
-    @pytest.mark.asyncio
     def test_backup_create_disabled(
         self,
         runner: CliRunner,
         patch_backup_client: None,
-        mock_service_exists: None,
-        mock_backup_disabled: None,
+        backup_project_disabled: Path,
     ) -> None:
-        """backup create <svc> → stdout с ❌ "disabled", код 1."""
+        """backup create <svc> → «не включены», код 1."""
         result = runner.invoke(app, ["backup", "create", "test-service"])
 
         assert result.exit_code == 1
-        assert "disabled" in result.output.lower() or "не включены" in result.output.lower()
-        assert "❌" in result.output or "error" in result.output.lower()
+        assert "не включены" in result.output.lower()
 
-    @pytest.mark.asyncio
     def test_backup_create_api_error(
         self,
         runner: CliRunner,
         patch_backup_client: None,
-        mock_service_exists: None,
-        mock_backup_enabled: None,
+        backup_project_enabled: Path,
         mock_backup_api_client: AsyncMock,
     ) -> None:
-        """backup create <svc> → stdout с ❌ "API error", код 1."""
-        from platform_cli.api.backup_client import APIClientError
-
-        mock_backup_api_client.create_backup.side_effect = APIClientError("Connection failed", 500)
+        """backup create <svc> → ❌ ошибка API, код 1."""
+        mock_backup_api_client.create_backup.side_effect = APIClientError("Connection failed")
 
         result = runner.invoke(app, ["backup", "create", "test-service"])
 
         assert result.exit_code == 1
-        assert "api" in result.output.lower() or "error" in result.output.lower() or "failed" in result.output
         assert "❌" in result.output
+        assert "Connection failed" in result.output
 
-    @pytest.mark.asyncio
     def test_backup_list_success(
         self,
         runner: CliRunner,
         patch_backup_client: None,
-        mock_service_exists: None,
+        backup_project_enabled: Path,
         mock_backup_api_client: AsyncMock,
     ) -> None:
-        """backup list <svc> → таблица Rich/текст с данными, код 0."""
-        from datetime import datetime
-
+        """backup list <svc> → таблица с данными, код 0."""
         mock_backup_api_client.list_backups.return_value = [
             {
                 "snapshot_id": "k123456789",
-                "created_at": datetime(2024, 1, 1, 12, 0, 0, tzinfo=UTC).isoformat(),
+                "created_at": "2024-01-01T12:00:00+00:00",
                 "size_bytes": 1024 * 1024,
                 "retention_days": 7,
                 "status": "completed",
             },
             {
                 "snapshot_id": "k987654321",
-                "created_at": datetime(2024, 1, 2, 12, 0, 0, tzinfo=UTC).isoformat(),
+                "created_at": "2024-01-02T12:00:00+00:00",
                 "size_bytes": 2048 * 1024,
                 "retention_days": 14,
                 "status": "completed",
@@ -474,54 +498,49 @@ class TestBackupCommands:
         assert result.exit_code == 0
         assert "k123456789" in result.output
         assert "k987654321" in result.output
-        assert "1.0 MB" in result.output or "1024" in result.output
+        assert "1.00 MB" in result.output
         mock_backup_api_client.list_backups.assert_called_once_with("test-service")
 
-    @pytest.mark.asyncio
     def test_backup_list_empty(
         self,
         runner: CliRunner,
         patch_backup_client: None,
-        mock_service_exists: None,
+        backup_project_enabled: Path,
         mock_backup_api_client: AsyncMock,
     ) -> None:
-        """backup list <svc> → "не найдено", код 1."""
+        """backup list <svc> → «не найдено», код 0 (v2: предупреждение + return)."""
         mock_backup_api_client.list_backups.return_value = []
 
         result = runner.invoke(app, ["backup", "list", "test-service"])
 
-        assert result.exit_code == 1
-        assert "not found" in result.output.lower() or "не найдено" in result.output or "empty" in result.output.lower()
+        assert result.exit_code == 0
+        assert "не найдено" in result.output.lower()
         mock_backup_api_client.list_backups.assert_called_once_with("test-service")
 
-    @pytest.mark.asyncio
     def test_backup_list_api_error(
         self,
         runner: CliRunner,
         patch_backup_client: None,
-        mock_service_exists: None,
+        backup_project_enabled: Path,
         mock_backup_api_client: AsyncMock,
     ) -> None:
-        """backup list <svc> → ошибка API, код 1."""
-        from platform_cli.api.backup_client import APIClientError
-
-        mock_backup_api_client.list_backups.side_effect = APIClientError("Service unavailable", 503)
+        """backup list <svc> → ❌ ошибка API, код 1."""
+        mock_backup_api_client.list_backups.side_effect = APIClientError("Service unavailable")
 
         result = runner.invoke(app, ["backup", "list", "test-service"])
 
         assert result.exit_code == 1
-        assert "api" in result.output.lower() or "error" in result.output.lower() or "503" in result.output
         assert "❌" in result.output
+        assert "Service unavailable" in result.output
 
-    @pytest.mark.asyncio
     def test_backup_restore_with_force(
         self,
         runner: CliRunner,
         patch_backup_client: None,
-        mock_service_exists: None,
+        backup_project_enabled: Path,
         mock_backup_api_client: AsyncMock,
     ) -> None:
-        """backup restore <svc> <id> --force → вызов API с force=true, код 0."""
+        """backup restore <svc> <id> --force --target → API с target/force, код 0."""
         mock_backup_api_client.restore_backup.return_value = {
             "success": True,
             "message": "Restoration started",
@@ -534,23 +553,23 @@ class TestBackupCommands:
         )
 
         assert result.exit_code == 0
-        assert "restoration" in result.output.lower() or "started" in result.output.lower() or "✅" in result.output
+        assert "restore-op-123" in result.output
+        # v2: команда передаёт аргументы позиционно (service, snapshot, target, force)
         mock_backup_api_client.restore_backup.assert_called_once_with(
             "test-service",
             "k123456789",
-            target="/tmp/restore",
-            force=True,
+            "/tmp/restore",
+            True,
         )
 
-    @pytest.mark.asyncio
     def test_backup_restore_without_force(
         self,
         runner: CliRunner,
         patch_backup_client: None,
-        mock_service_exists: None,
+        backup_project_enabled: Path,
         mock_backup_api_client: AsyncMock,
     ) -> None:
-        """backup restore <svc> <id> (без --force) → вызов API с force=false."""
+        """backup restore <svc> <id> (без --force) → force=False."""
         mock_backup_api_client.restore_backup.return_value = {
             "success": True,
             "message": "Restoration started",
@@ -565,46 +584,89 @@ class TestBackupCommands:
         mock_backup_api_client.restore_backup.assert_called_once_with(
             "test-service",
             "k123456789",
-            target="/tmp/restore",
-            force=False,
+            "/tmp/restore",
+            False,
         )
 
-    @pytest.mark.asyncio
     def test_backup_delete_success(
         self,
         runner: CliRunner,
         patch_backup_client: None,
         mock_backup_api_client: AsyncMock,
     ) -> None:
-        """Удаление снапшота успешно."""
+        """Удаление снапшота с --force (без подтверждения), код 0."""
         mock_backup_api_client.delete_backup.return_value = {
             "success": True,
             "message": "Snapshot deleted",
         }
 
-        result = runner.invoke(app, ["backup", "delete", "k123456789"])
+        result = runner.invoke(app, ["backup", "delete", "k123456789", "--force"])
 
         assert result.exit_code == 0
-        assert "deleted" in result.output.lower() or "удалён" in result.output or "✅" in result.output
+        assert "Snapshot deleted" in result.output
         mock_backup_api_client.delete_backup.assert_called_once_with("k123456789")
 
-    @pytest.mark.asyncio
     def test_backup_delete_not_found(
         self,
         runner: CliRunner,
         patch_backup_client: None,
         mock_backup_api_client: AsyncMock,
     ) -> None:
-        """Удаление несуществующего снапшота."""
-        from platform_cli.api.backup_client import APIClientError
+        """Удаление несуществующего снапшота → ❌, код 1."""
+        mock_backup_api_client.delete_backup.side_effect = APIClientError("Snapshot not found")
 
-        mock_backup_api_client.delete_backup.side_effect = APIClientError("Snapshot not found", 404)
-
-        result = runner.invoke(app, ["backup", "delete", "invalid-id"])
+        result = runner.invoke(app, ["backup", "delete", "invalid-id", "--force"])
 
         assert result.exit_code == 1
-        assert "not found" in result.output.lower() or "404" in result.output or "❌" in result.output
+        assert "❌" in result.output
+        assert "Snapshot not found" in result.output
         mock_backup_api_client.delete_backup.assert_called_once_with("invalid-id")
+
+    def test_backup_delete_confirm_yes(
+        self,
+        runner: CliRunner,
+        patch_backup_client: None,
+        mock_backup_api_client: AsyncMock,
+    ) -> None:
+        """backup delete <id> без --force + ввод «y» → подтверждение, код 0."""
+        mock_backup_api_client.delete_backup.return_value = {
+            "success": True,
+            "message": "Snapshot deleted",
+        }
+
+        result = runner.invoke(app, ["backup", "delete", "k123456789"], input="y\n")
+
+        assert result.exit_code == 0
+        assert "Вы уверены" in result.output
+        mock_backup_api_client.delete_backup.assert_called_once_with("k123456789")
+
+    def test_backup_legacy_syntax_creates_backup(
+        self,
+        runner: CliRunner,
+        patch_backup_client: None,
+        backup_project_enabled: Path,
+        mock_backup_api_client: AsyncMock,
+    ) -> None:
+        """Устаревший синтаксис ``backup <service>`` → предупреждение + create."""
+        mock_backup_api_client.create_backup.return_value = {"snapshot_id": "k123456789"}
+
+        result = runner.invoke(app, ["backup", "test-service"])
+
+        assert result.exit_code == 0
+        assert "устарела" in result.output
+        assert "k123456789" in result.output
+        mock_backup_api_client.create_backup.assert_called_once_with("test-service")
+
+    def test_backup_bare_shows_group_help(
+        self,
+        runner: CliRunner,
+    ) -> None:
+        """Голый ``platform backup`` → help группы, код 0."""
+        result = runner.invoke(app, ["backup"])
+
+        assert result.exit_code == 0
+        assert "Usage" in result.output
+        assert "create" in result.output
 
 
 class TestDryRun:
@@ -627,6 +689,7 @@ class TestDryRun:
 
         monkeypatch.setenv("OPS_PROJECT_ROOT", str(project_root))
         from apps_platform.legacy_cli import get_config, get_project_root
+
         get_project_root.cache_clear()
         get_config.cache_clear()
 
@@ -653,6 +716,7 @@ class TestDryRun:
 
         monkeypatch.setenv("OPS_PROJECT_ROOT", str(project_root))
         from apps_platform.legacy_cli import get_config, get_project_root
+
         get_project_root.cache_clear()
         get_config.cache_clear()
 
@@ -698,10 +762,8 @@ class TestPlatformLock:
 
         monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
 
-        with platform_lock():
-            with pytest.raises(_cli.typer.Exit):
-                with platform_lock():
-                    pass  # pragma: no cover
+        with platform_lock(), pytest.raises(_cli.typer.Exit), platform_lock():
+            pass  # pragma: no cover
 
     def test_blocking_lock_waits_until_released(
         self,
@@ -773,9 +835,8 @@ class TestPlatformLock:
         try:
             assert holder_entered.wait(timeout=2.0)
 
-            with pytest.raises(_cli.typer.Exit):
-                with platform_lock(blocking=True, timeout=0.2):
-                    pass  # pragma: no cover
+            with pytest.raises(_cli.typer.Exit), platform_lock(blocking=True, timeout=0.2):
+                pass  # pragma: no cover
         finally:
             holder_release.set()
             t.join(timeout=3.0)
