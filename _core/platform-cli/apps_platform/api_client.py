@@ -7,7 +7,6 @@ import asyncio
 import logging
 import os
 from typing import Any
-from typing import Any
 
 import aiohttp
 from aiohttp import ClientSession, ClientTimeout
@@ -245,7 +244,9 @@ def get_api_client() -> APIClient:
     Returns:
         Настроенный экземпляр APIClient
     """
-    from .config import get_config, _get_ssl_verify
+    # v2-конвенция: хелперы живут в ``legacy_cli`` (кэш v1 + печать ошибки
+    # и ``typer.Exit`` при отсутствии конфига); импорт из ``.config`` был
+    # остатком extract-рефактора и затенялся этим импортом (F811).
     from .legacy_cli import _get_ssl_verify, get_config
 
     config = get_config()

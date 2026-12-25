@@ -1,32 +1,68 @@
 """Команды управления бэкапами Kopia: backup create/list/restore/delete.
 
 Хелперы остаются в ``apps_platform.legacy_cli``; обращения идут через ``_cli``.
+
+Два синтаксиса группы:
+
+- ``platform backup <subcommand> ...`` — подкоманды create/list/restore/delete;
+- ``platform backup <service>`` — устаревший синтаксис (= ``backup create``).
+
+Почему legacy-разбор живёт в :meth:`_BackupGroup.resolve_command`, а не в
+позиционном аргументе callback'а: ``TyperGroup.parse_args`` (как и
+``click.MultiCommand.parse_args``) обрабатывает параметры группы **до**
+резолва подкоманды — позиционный аргумент callback'а съедал бы первый токен,
+и ``backup create <svc>`` разбирался как ``service="create"`` + подкоманда
+``<svc>`` → ``No such command`` (exit 2). Скрытая команда ``__legacy__``
+перехватывает неизвестный одиночный токен и исполняет устаревший путь.
 """
 
 from __future__ import annotations
+
+import asyncio
+
+from typer.core import TyperGroup
 
 from apps_platform import legacy_cli as _cli
 from apps_platform.api_client import get_api_client
 
 app = _cli.app
 
+
+class _BackupGroup(TyperGroup):
+    """Группа backup: подкоманды + legacy-разбор неизвестного одиночного токена."""
+
+    def resolve_command(self, ctx: _cli.typer.Context, args: list[str]):
+        if len(args) == 1 and self.get_command(ctx, args[0]) is None:
+            legacy = self.get_command(ctx, "__legacy__")
+            if legacy is not None:
+                # Legacy-синтаксис: `platform backup <service>` → скрытая команда.
+                return args[0], legacy, list(args)
+        return super().resolve_command(ctx, args)
+
+
 # Группа команд для управления бэкапами Kopia
-backup_app = _cli.typer.Typer(name="backup", help="Управление бэкапами Kopia")
+backup_app = _cli.typer.Typer(name="backup", help="Управление бэкапами Kopia", cls=_BackupGroup)
 app.add_typer(backup_app)
 
 
 @backup_app.callback(invoke_without_command=True)
-def backup_callback(
-    ctx: _cli.typer.Context,
-    service: str = _cli.typer.Argument(..., help="Имя сервиса (устаревший синтаксис)"),
-):
-    """Создать бэкап сервиса (устаревший синтаксис)."""
+def backup_callback(ctx: _cli.typer.Context) -> None:
+    """Группа команд бэкапов: ``create``/``list``/``restore``/``delete``.
+
+    Голый ``platform backup`` (без токенов) → help группы; одиночный
+    неизвестный токен разбирает :meth:`_BackupGroup.resolve_command`.
+    """
     if ctx.invoked_subcommand is None:
-        _cli.console.print(
-            "[yellow]⚠️  Команда 'platform backup' устарела, "
-            "используйте 'platform backup create'[/yellow]"
-        )
-        _cli.asyncio.run(_backup_create_async(service))
+        _cli.console.print(ctx.get_help())
+
+
+@backup_app.command("__legacy__", hidden=True)
+def backup_legacy(
+    service: str = _cli.typer.Argument(..., help="Имя сервиса (устаревший синтаксис)"),
+) -> None:
+    """Создать бэкап сервиса (устаревший синтаксис ``platform backup <service>``)."""
+    _cli.console.print("[yellow]⚠️  Команда 'platform backup' устарела, используйте 'platform backup create'[/yellow]")
+    asyncio.run(_backup_create_async(service))
 
 
 async def _ensure_backup_enabled(service_name: str) -> None:
@@ -39,9 +75,7 @@ async def _ensure_backup_enabled(service_name: str) -> None:
         _cli.console.print("[red]❌ Файл service.yml не найден[/red]")
         raise _cli.typer.Exit(1)
 
-    service_config = await _cli.asyncio.to_thread(
-        lambda: _cli.yaml.safe_load(service_yml_path.read_text(encoding="utf-8"))
-    )
+    service_config = await asyncio.to_thread(lambda: _cli.yaml.safe_load(service_yml_path.read_text(encoding="utf-8")))
 
     backup_config = service_config.get("backup", {})
     if not backup_config.get("enabled", False):
@@ -54,7 +88,7 @@ def backup_create(
     service: str = _cli.typer.Argument(..., help="Имя сервиса"),
 ) -> None:
     """Создать бэкап сервиса (Kopia)."""
-    _cli.asyncio.run(_backup_create_async(service))
+    asyncio.run(_backup_create_async(service))
 
 
 async def _backup_create_async(service_name: str) -> None:
@@ -77,7 +111,7 @@ def backup_list(
     service: str = _cli.typer.Argument(..., help="Имя сервиса"),
 ) -> None:
     """Показать список снапшотов сервиса."""
-    _cli.asyncio.run(_backup_list_async(service))
+    asyncio.run(_backup_list_async(service))
 
 
 async def _backup_list_async(service_name: str) -> None:
@@ -129,7 +163,7 @@ def backup_restore(
     force: bool = _cli.typer.Option(False, "--force", "-f", help="Принудительное восстановление"),
 ) -> None:
     """Восстановить снапшот сервиса."""
-    _cli.asyncio.run(_backup_restore_async(service, snapshot_id, target, force))
+    asyncio.run(_backup_restore_async(service, snapshot_id, target, force))
 
 
 async def _backup_restore_async(
@@ -163,7 +197,7 @@ def backup_delete(
         if not confirm:
             _cli.console.print("[yellow]⚠️ Операция отменена[/yellow]")
             raise _cli.typer.Exit(0)
-    _cli.asyncio.run(_backup_delete_async(snapshot_id))
+    asyncio.run(_backup_delete_async(snapshot_id))
 
 
 async def _backup_delete_async(snapshot_id: str) -> None:
