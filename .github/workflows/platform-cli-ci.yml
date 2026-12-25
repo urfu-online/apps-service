@@ -58,4 +58,11 @@ jobs:
       - name: Install pip-audit
         run: pip install pip-audit
       - name: Audit dependencies
-        run: pip-audit --strict
+        # NOTE: ``--strict`` здесь принципиально не используется: сам проект
+        # ставится editable (``pip install -e``) и на PyPI не существует —
+        # pip-audit помечает его как SkippedDependency, а ``--strict`` переводит
+        # ЛЮБОЙ skip в фатальную ошибку (и без ``--skip-editable`` — тогда
+        # skip-причина "Dependency not found on PyPI"). Гейт был красен на main
+        # по этой же причине. Уязвимости остальных зависимостей роняют job как
+        # раньше; единственный известный skip — сам проект.
+        run: pip-audit --skip-editable
