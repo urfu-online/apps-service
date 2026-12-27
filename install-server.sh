@@ -91,7 +91,9 @@ LAST_CMD=""
 MASTER_CONTAINER="platform-master"
 CADDY_CONTAINER="caddy"
 PLATFORM_NETWORK="platform_network"
-MASTER_URL="http://127.0.0.1:8001"
+# Production не публикует порт Master на хост (expose 8000): проверки идут
+# через docker exec внутри контейнера (образ Master содержит curl — см. Dockerfile).
+MASTER_INTERNAL_URL="http://127.0.0.1:8000"
 CADDY_ADMIN_URL="http://127.0.0.1:2019"
 TEST_SERVICE="smoke-test"
 TEST_PATH="/smoke-test"
@@ -270,6 +272,28 @@ http_code() { # $1 = url, печатает HTTP-код (000 при недост�
     echo "${out:-000}"
 }
 
+# HTTP-запросы к Master внутри контейнера (порт Master на хост не публикуется).
+# $1 = path; остальные аргументы — дополнительные флаги curl (например -H).
+master_http_code() {
+    local path="$1"; shift
+    local out
+    out=$(docker exec "$MASTER_CONTAINER" curl -s --noproxy '*' -o /dev/null \
+        -w '%{http_code}' -m 10 "$@" "${MASTER_INTERNAL_URL}${path}" 2>/dev/null) || true
+    echo "${out:-000}"
+}
+
+# Запрос с сохранением тела в файл на хосте; печатает HTTP-код.
+# $1 = path, $2 = outfile, остальные аргументы — флаги curl.
+master_http_get_file() {
+    local path="$1" outfile="$2"; shift 2
+    local out code
+    out=$(docker exec "$MASTER_CONTAINER" curl -s --noproxy '*' -m 10 \
+        -w $'\n%{http_code}' "$@" "${MASTER_INTERNAL_URL}${path}" 2>/dev/null) || true
+    printf '%s' "${out%$'\n'*}" > "$outfile"
+    code="${out##*$'\n'}"
+    echo "${code:-000}"
+}
+
 dump_diagnostics() {
     echo ""
     echo -e "${C}┌─ ДИАГНОСТИКА ОКРУЖЕНИЯ (для отладки) ─────────────────────────────${N}"
@@ -291,11 +315,11 @@ dump_diagnostics() {
     echo -e "${C}└────────────────────────────────────────────────────────────────────${N}"
 }
 
-wait_http() { # $1 = url, $2 = timeout сек, $3 = ожидаемый код (по умолчанию 2xx)
-    local url="$1" timeout="${2:-120}" want="${3:-2}" start code
+wait_master_http() { # $1 = path, $2 = timeout сек, $3 = ожидаемый код (по умолчанию 2xx)
+    local path="$1" timeout="${2:-120}" want="${3:-2}" start code
     start=$(date +%s)
     while true; do
-        code=$(http_code "$url")
+        code=$(master_http_code "$path")
         case "$code" in
             ${want}*) return 0 ;;
         esac
@@ -740,6 +764,40 @@ else
     grep -q '^PLATFORM_DOMAIN=' "$ENV_FILE" || warn "В $ENV_FILE нет PLATFORM_DOMAIN — добавьте вручную"
 fi
 
+# --- Kopia env (до старта master: compose прокидывает KOPIA_* в Master) ---
+# Пароль репозитория нужен и Kopia-контейнеру (_core/kopia/.env), и Master
+# (корневой .env). Готовим до ШАГА 6, иначе свежеустановленный master
+# стартует без KOPIA_* и backup.enabled-сервисы остаются с выключенными бэкапами.
+KOP_DIR="$APPS_ROOT/_core/kopia"
+if [ -f "$KOP_DIR/docker-compose.yml" ]; then
+    run mkdir -p /data/kopia "$KOP_DIR/config"
+    if [ ! -f "$KOP_DIR/.env" ]; then
+        KPASS=$(openssl rand -hex 24)
+        cat > "$KOP_DIR/.env" <<KENV_EOF
+KOPIA_REPOSITORY=/repository
+KOPIA_REPOSITORY_PASSWORD=$KPASS
+KOPIA_STORAGE_TYPE=filesystem
+KOPIA_SERVER_USERNAME=admin
+KENV_EOF
+        chmod 0600 "$KOP_DIR/.env"
+        ok "Создан $KOP_DIR/.env (пароль репозитория сгенерирован)"
+    else
+        ok "$KOP_DIR/.env уже существует — не трогаю"
+    fi
+    if [ -f "$ENV_FILE" ] && ! grep -q '^KOPIA_REPOSITORY=' "$ENV_FILE"; then
+        KPASS_SYNC=$(grep '^KOPIA_REPOSITORY_PASSWORD=' "$KOP_DIR/.env" | tail -1 | cut -d= -f2- || true)
+        if [ -n "$KPASS_SYNC" ]; then
+            {
+                echo ""
+                echo "# Kopia — синхронизировано install-server.sh из _core/kopia/.env"
+                echo "KOPIA_REPOSITORY=/repository"
+                echo "KOPIA_REPOSITORY_PASSWORD=$KPASS_SYNC"
+            } >> "$ENV_FILE"
+            ok "KOPIA_* добавлены в $ENV_FILE (читает master)"
+        fi
+    fi
+fi
+
 if [ -n "$ACME_EMAIL" ]; then
     log "Установка ACME e-mail в Caddyfile: $ACME_EMAIL"
     run sed -i "s/^\\s*email .*/\\temail $ACME_EMAIL/" "$APPS_ROOT/_core/caddy/Caddyfile"
@@ -833,9 +891,10 @@ else
     fi
 fi
 
-log "Ожидание готовности master ($MASTER_URL/healthz), до 180 секунд..."
+log "Ожидание готовности master (docker exec $MASTER_CONTAINER curl ${MASTER_INTERNAL_URL}/healthz), до 180 секунд..."
 MASTER_UP=false
 MASTER_FAIL_REASON=""
+CODE="000"
 for _ in $(seq 1 60); do
     MSTATE=$(docker inspect -f '{{.State.Status}}|{{.RestartCount}}|{{.State.ExitCode}}' "$MASTER_CONTAINER" 2>/dev/null || echo "missing|0|0")
     MSTATUS="${MSTATE%%|*}"
@@ -847,7 +906,7 @@ for _ in $(seq 1 60); do
         MASTER_FAIL_REASON="контейнер $MASTER_CONTAINER в состоянии '$MSTATUS' (exit=${MSTATE##*|}) — вероятно, падает при старте"
         break
     fi
-    CODE=$(http_code "$MASTER_URL/healthz")
+    CODE=$(master_http_code /healthz)
     if [ "$CODE" = "200" ]; then
         MASTER_UP=true
         break
@@ -856,7 +915,7 @@ for _ in $(seq 1 60); do
 done
 
 if $MASTER_UP; then
-    res PASS "Master отвечает на /healthz" "$MASTER_URL/healthz"
+    res PASS "Master отвечает на /healthz" "${MASTER_INTERNAL_URL}/healthz (docker exec ${MASTER_CONTAINER})"
 else
     [ -n "$MASTER_FAIL_REASON" ] || MASTER_FAIL_REASON="тайм-аут 180s, последний HTTP-код: $CODE"
     res FAIL "Master отвечает на /healthz" "$MASTER_FAIL_REASON"
@@ -864,8 +923,8 @@ else
     die "Master не поднялся — без него дальнейшие проверки бессмысленны. Диагностика выше (docker logs $MASTER_CONTAINER)."
 fi
 
-if OUT=$(wait_http "$MASTER_URL/readyz" 60); then
-    READY_BODY=$(curl -s --noproxy '*' -m 10 "$MASTER_URL/readyz" || true)
+if OUT=$(wait_master_http /readyz 60); then
+    READY_BODY=$(docker exec "$MASTER_CONTAINER" curl -s --noproxy '*' -m 10 "${MASTER_INTERNAL_URL}/readyz" 2>/dev/null || true)
     res PASS "Master готов (/readyz 200)" "$(echo "$READY_BODY" | tr '\n' ' ' | cut -c1-200)"
 else
     res FAIL "Master готов (/readyz 200)" "$OUT"
@@ -894,35 +953,13 @@ STEP="Шаг 6b: kopia"
 KOP_DIR="$APPS_ROOT/_core/kopia"
 if [ ! -f "$KOP_DIR/docker-compose.yml" ]; then
     warn "kopia-compose не найден ($KOP_DIR) — шаг пропущен"
+elif [ ! -f "$KOP_DIR/.env" ]; then
+    res FAIL "Kopia: .env не подготовлен" "$KOP_DIR/.env отсутствует"
 else
     run mkdir -p /data/kopia "$KOP_DIR/config"
-    if [ ! -f "$KOP_DIR/.env" ]; then
-        KPASS=$(openssl rand -hex 24)
-        cat > "$KOP_DIR/.env" <<KENV_EOF
-KOPIA_REPOSITORY=/repository
-KOPIA_REPOSITORY_PASSWORD=$KPASS
-KOPIA_STORAGE_TYPE=filesystem
-KOPIA_SERVER_USERNAME=admin
-KOPIA_SERVER_PASSWORD_FILE=/kopia/server.pass
-KENV_EOF
-        chmod 0600 "$KOP_DIR/.env"
-        ok "Создан $KOP_DIR/.env (пароль репозитория сгенерирован)"
-        # Пароль нужен и master (KopiaBackupManager) — дублируем в корневой .env
-        if [ -f "$ENV_FILE" ] && ! grep -q '^KOPIA_REPOSITORY=' "$ENV_FILE"; then
-            {
-                echo ""
-                echo "# Kopia — синхронизировано install-server.sh из _core/kopia/.env"
-                echo "KOPIA_REPOSITORY=/repository"
-                echo "KOPIA_REPOSITORY_PASSWORD=$KPASS"
-            } >> "$ENV_FILE"
-            ok "KOPIA_* добавлены в $ENV_FILE (читает master)"
-        fi
-    else
-        ok "$KOP_DIR/.env уже существует — не трогаю"
-    fi
 
     if (cd "$KOP_DIR" && run docker compose up -d); then
-        log "Ожидание готовности kopia (healthcheck), до 90 секунд..."
+        log "Ожидание готовности kopia (healthcheck: TLS server + client config), до 90 секунд..."
         KOP_HEALTH="unknown"
         for _ in $(seq 1 30); do
             KOP_HEALTH=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' kopia 2>/dev/null || echo "missing")
@@ -930,7 +967,7 @@ KENV_EOF
             sleep 3
         done
         if [ "$KOP_HEALTH" = "healthy" ]; then
-            res PASS "Kopia: контейнер healthy (репозиторий создан)" "$(docker logs kopia --tail 1 2>/dev/null | head -c 120)"
+            res PASS "Kopia: контейнер healthy (TLS server + client config готовы)" "$(docker logs kopia --tail 1 2>/dev/null | head -c 120)"
         else
             res FAIL "Kopia: контейнер healthy" "health=$KOP_HEALTH"
             hint "docker logs kopia --tail 30"
@@ -991,13 +1028,15 @@ if [[ "$SEED_OUT" =~ (CREATED|EXISTS)\ id=([0-9]+) ]]; then
     {
         echo "# Platform API credentials (generated $(date -u +%FT%TZ) by install-server.sh)"
         echo "# В builtin-режиме токен API = числовой id пользователя."
-        echo "MASTER_URL=$MASTER_URL"
+        echo "# Master доступен внутри platform_network (http://platform-master:8000) и через Caddy /admin;"
+        echo "# порт Master на хост не публикуется — используйте docker exec platform-master curl ..."
+        echo "MASTER_URL=http://platform-master:8000"
         echo "API_TOKEN=$ADMIN_UID"
         echo "ADMIN_USERNAME=admin"
         echo "ADMIN_PASSWORD=$ADMIN_PASSWORD"
         echo ""
-        echo "# Пример запроса:"
-        echo "# curl -H 'Authorization: Bearer $ADMIN_UID' $MASTER_URL/api/services/"
+        echo "# Пример запроса (с хоста):"
+        echo "# docker exec $MASTER_CONTAINER curl -s -H 'Authorization: Bearer $ADMIN_UID' http://127.0.0.1:8000/api/services/"
     } > "$CREDS_FILE"
     chmod 0600 "$CREDS_FILE"
     res PASS "Admin-пользователь API создан" "id=$ADMIN_UID, учётные данные: $CREDS_FILE"
@@ -1008,8 +1047,8 @@ fi
 
 # smoke-проверка авторизованного API
 if [ -n "$ADMIN_UID" ]; then
-    CODE=$(curl -s --noproxy '*' -o "$TMP_DIR/api_services.json" -w '%{http_code}' -m 10 \
-        -H "Authorization: Bearer $ADMIN_UID" "$MASTER_URL/api/services/")
+    CODE=$(master_http_get_file /api/services/ "$TMP_DIR/api_services.json" \
+        -H "Authorization: Bearer $ADMIN_UID")
     if [ "$CODE" = "200" ]; then
         res PASS "API /api/services/ доступен с Bearer-токеном" "HTTP 200"
     else
@@ -1195,19 +1234,19 @@ else
     res FAIL "Сеть $PLATFORM_NETWORK" "не найдена"
 fi
 
-# 9.3 Master: healthz / readyz / metrics / UI
-CODE=$(http_code "$MASTER_URL/healthz"); [ "$CODE" = "200" ] \
+# 9.3 Master: healthz / readyz / metrics / UI (внутри контейнера, порт на хост не публикуется)
+CODE=$(master_http_code /healthz); [ "$CODE" = "200" ] \
     && res PASS "Master /healthz" "HTTP 200" \
     || res FAIL "Master /healthz" "HTTP $CODE"
-CODE=$(http_code "$MASTER_URL/readyz"); [ "$CODE" = "200" ] \
+CODE=$(master_http_code /readyz); [ "$CODE" = "200" ] \
     && res PASS "Master /readyz (db/discovery/caddy)" "HTTP 200" \
     || res FAIL "Master /readyz (db/discovery/caddy)" "HTTP $CODE"
-CODE=$(http_code "$MASTER_URL/metrics"); [ "$CODE" = "200" ] \
+CODE=$(master_http_code /metrics); [ "$CODE" = "200" ] \
     && res PASS "Master /metrics (Prometheus)" "HTTP 200" \
     || res WARN "Master /metrics (Prometheus)" "HTTP $CODE"
-CODE=$(http_code "$MASTER_URL/"); [ "$CODE" = "200" ] \
-    && res PASS "Веб-интерфейс UI на :8001" "HTTP 200" \
-    || res FAIL "Веб-интерфейс UI на :8001" "HTTP $CODE"
+CODE=$(master_http_code /); [ "$CODE" = "200" ] \
+    && res PASS "Веб-интерфейс UI Master" "HTTP 200 (внутри контейнера; наружу через Caddy /admin)" \
+    || res FAIL "Веб-интерфейс UI Master" "HTTP $CODE"
 
 # 9.4 Caddy admin API + валидность конфига
 if curl -fsS --noproxy '*' -m 10 "$CADDY_ADMIN_URL/config/" > "$TMP_DIR/caddy_config.json" 2>/dev/null; then
@@ -1221,9 +1260,77 @@ else
     res WARN "Caddyfile валиден (caddy validate)" "$(docker exec "$CADDY_CONTAINER" caddy validate --config /etc/caddy/Caddyfile 2>&1 | tail -2 | tr '\n' ' ')"
 fi
 
+# 9.4a Маршрут /admin (UI Master) через Caddy: проверяем сгенерированный
+# subfolder-конфиг и загруженную конфигурацию Caddy. Проверка конфигурационная
+# и не зависит от готовности внешнего TLS/ACME.
+ADMIN_CONF_FILE=""
+for _ in $(seq 1 10); do
+    for candidate in "$APPS_ROOT/_core/caddy/conf.d/"_subfolder_*.caddy; do
+        [ -f "$candidate" ] || continue
+        if grep -q 'path /admin/\*' "$candidate" 2>/dev/null; then
+            ADMIN_CONF_FILE="$candidate"
+            break
+        fi
+    done
+    [ -n "$ADMIN_CONF_FILE" ] && break
+    sleep 2
+done
+if [ -n "$ADMIN_CONF_FILE" ] \
+    && grep -q "${MASTER_CONTAINER}" "$ADMIN_CONF_FILE" \
+    && grep -q 'import internal_only' "$ADMIN_CONF_FILE" \
+    && grep -q "reverse_proxy http://${MASTER_CONTAINER}:8000" "$ADMIN_CONF_FILE"; then
+    res PASS "Caddy: маршрут /admin сгенерирован" "$(basename "$ADMIN_CONF_FILE"): /admin -> http://${MASTER_CONTAINER}:8000 (internal_only)"
+else
+    res FAIL "Caddy: маршрут /admin сгенерирован" "в conf.d нет subfolder-маршрута /admin -> http://${MASTER_CONTAINER}:8000 с internal_only"
+    hint "docker logs $MASTER_CONTAINER 2>&1 | grep -i -E 'discovery|caddy|error'"
+fi
+
+if [ -s "$TMP_DIR/caddy_config.json" ]; then
+    if jq -e --arg upstream "${MASTER_CONTAINER}:8000" '
+        ([.. | strings | select(. == $upstream)] | length > 0)
+        and ([.. | strings | select(startswith("/admin"))] | length > 0)
+    ' "$TMP_DIR/caddy_config.json" >/dev/null 2>&1; then
+        res PASS "Caddy загрузил маршрут /admin (admin config)" "${MASTER_CONTAINER}:8000"
+    else
+        res FAIL "Caddy загрузил маршрут /admin (admin config)" "в конфиге Caddy нет /admin или upstream ${MASTER_CONTAINER}:8000"
+        hint "docker exec $CADDY_CONTAINER caddy reload --config /etc/caddy/Caddyfile"
+    fi
+else
+    res FAIL "Caddy загрузил маршрут /admin (admin config)" "конфиг Caddy admin API не получен"
+fi
+
+# 9.4b HTTP-проверка /admin через Caddy. internal_only может отдать 403, а
+# внешний TLS/ACME для домена может быть ещё не готов — это WARN, не FAIL:
+# наличие маршрута уже подтверждено конфигом и admin API выше.
+ADMIN_CODE="000"
+ADMIN_SERVED=false
+for _ in $(seq 1 10); do
+    if [ "$PLATFORM_DOMAIN" = "localhost" ]; then
+        ADMIN_CODE=$(curl -sk --noproxy '*' -o "$TMP_DIR/admin_body.txt" \
+            -w '%{http_code}' -m 10 "https://localhost/admin/" 2>/dev/null) || ADMIN_CODE="000"
+    else
+        ADMIN_CODE=$(curl -sk --noproxy '*' --resolve "${PLATFORM_DOMAIN}:443:127.0.0.1" \
+            -o "$TMP_DIR/admin_body.txt" -w '%{http_code}' -m 10 \
+            "https://${PLATFORM_DOMAIN}/admin/" 2>/dev/null) || ADMIN_CODE="000"
+    fi
+    if [ "$ADMIN_CODE" != "000" ] && ! grep -q "Service not found" "$TMP_DIR/admin_body.txt" 2>/dev/null; then
+        ADMIN_SERVED=true
+        break
+    fi
+    sleep 2
+done
+if $ADMIN_SERVED; then
+    res PASS "Caddy обслуживает /admin" "HTTP $ADMIN_CODE (маршрут /admin совпал, fallback не сработал)"
+elif [ "$ADMIN_CODE" = "000" ]; then
+    res WARN "Caddy обслуживает /admin" "нет ответа по HTTPS (внешний TLS/ACME ещё не готов?); маршрут проверен по конфигу"
+else
+    res FAIL "Caddy обслуживает /admin" "HTTP $ADMIN_CODE: $(head -c 120 "$TMP_DIR/admin_body.txt" 2>/dev/null)"
+fi
+
 # 9.5 Discovery: сервис виден через API
 if [ -n "$ADMIN_UID" ] && ! $SKIP_TEST_SERVICE; then
-    curl -s --noproxy '*' -m 10 -H "Authorization: Bearer $ADMIN_UID" "$MASTER_URL/api/services/" > "$TMP_DIR/api_services2.json" || true
+    master_http_get_file /api/services/ "$TMP_DIR/api_services2.json" \
+        -H "Authorization: Bearer $ADMIN_UID" >/dev/null || true
     if grep -q "$TEST_SERVICE" "$TMP_DIR/api_services2.json" 2>/dev/null; then
         res PASS "Discovery: $TEST_SERVICE виден в /api/services/" "OK"
     else
@@ -1231,8 +1338,8 @@ if [ -n "$ADMIN_UID" ] && ! $SKIP_TEST_SERVICE; then
     fi
 
     # 9.6 Health-функция: API отвечает и выполняет проверку
-    curl -s --noproxy '*' -m 15 -H "Authorization: Bearer $ADMIN_UID" \
-        "$MASTER_URL/api/health/service/$TEST_SERVICE" > "$TMP_DIR/api_health.json" || true
+    master_http_get_file "/api/health/service/$TEST_SERVICE" "$TMP_DIR/api_health.json" \
+        -H "Authorization: Bearer $ADMIN_UID" >/dev/null || true
     if grep -q 'is_healthy' "$TMP_DIR/api_health.json" 2>/dev/null; then
         HEALTH_VAL=$(grep -o '"is_healthy":[^,]*' "$TMP_DIR/api_health.json" | head -1)
         ERR_VAL=$(grep -o '"error":[^,}]*' "$TMP_DIR/api_health.json" | head -1)
@@ -1250,7 +1357,8 @@ fi
 # класс инцидента «манифест не прошёл валидацию -> сервис пропал из Caddy».
 if [ -n "$ADMIN_UID" ]; then
     SVC_FILES=$(find "$APPS_ROOT/services" -mindepth 3 -maxdepth 3 -name service.yml 2>/dev/null | wc -l)
-    curl -s --noproxy '*' -m 10 -H "Authorization: Bearer $ADMIN_UID" "$MASTER_URL/api/services/" > "$TMP_DIR/api_services3.json" || true
+    master_http_get_file /api/services/ "$TMP_DIR/api_services3.json" \
+        -H "Authorization: Bearer $ADMIN_UID" >/dev/null || true
     API_COUNT=$(grep -o '"name":' "$TMP_DIR/api_services3.json" 2>/dev/null | wc -l)
     if [ "$API_COUNT" -ge "$SVC_FILES" ]; then
         res PASS "Discovery видит все сервисы" "манифестов в services/: $SVC_FILES, в API: $API_COUNT"
@@ -1299,14 +1407,13 @@ if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q 'Status: a
     for p in 80/tcp 443/tcp; do
         echo " $UFW_PORTS " | grep -q " $p " || MISSING="$MISSING $p"
     done
-    echo " $UFW_PORTS " | grep -q " 8001/tcp " || MISSING="$MISSING 8001/tcp(UI)"
     if [ -n "$MISSING" ]; then
         res WARN "Файрвол ufw активен" "не открыты:$MISSING (уже открытые: $UFW_PORTS)"
     else
         res PASS "Файрвол ufw активен" "нужные порты открыты: $UFW_PORTS"
     fi
 else
-    res PASS "Файрвол ufw" "не активен — порты 80/443/8001 доступны (настраивайте security groups/iptables при необходимости)"
+    res PASS "Файрвол ufw" "не активен — порты 80/443 доступны (настраивайте security groups/iptables при необходимости)"
 fi
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1345,11 +1452,11 @@ echo "  Полный лог:      $LOG_FILE"
 echo "  Режим:           $([ "$LIVE_STACK" = true ] && echo 'обновление работающей платформы' || echo 'чистая установка')"
 [ -n "$BACKUP_DIR" ] && echo "  Бэкап состояния: $BACKUP_DIR (откат: восстановить оттуда master.db/services/caddy)"
 echo "  Корень проекта:  $APPS_ROOT"
-echo "  UI платформы:    http://${SERVER_IP:-<ip-сервера>}:8001  (пока без авторизации)"
+echo "  UI платформы:    https://${PLATFORM_DOMAIN}/admin  (через Caddy; порт Master на хост не публикуется)"
 if [ -f "$APPS_ROOT/.platform-credentials" ]; then
     echo "  API-токен:       $APPS_ROOT/.platform-credentials (API_TOKEN / ADMIN_PASSWORD)"
     if [ -n "$ADMIN_UID" ]; then
-        echo "  Пример API:      curl -H 'Authorization: Bearer $ADMIN_UID' $MASTER_URL/api/services/"
+        echo "  Пример API:      docker exec $MASTER_CONTAINER curl -s -H 'Authorization: Bearer $ADMIN_UID' ${MASTER_INTERNAL_URL}/api/services/"
     fi
 fi
 if ! $SKIP_TEST_SERVICE; then

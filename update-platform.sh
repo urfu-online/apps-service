@@ -95,9 +95,10 @@ restart_core() {
 
 verify_update() {
     log "Verifying the update..."
-    MASTER_HEALTH_URL="http://localhost:8001/healthz"
-    log "Checking master health at $MASTER_HEALTH_URL..."
-    MASTER_STATUS=$(curl -s -o /dev/null -w "%{http_code}" "$MASTER_HEALTH_URL") || warn "Master health check failed"
+    # Production не публикует порт Master на хост (expose 8000): проверяем изнутри контейнера.
+    MASTER_HEALTH_URL="http://127.0.0.1:8000/healthz"
+    log "Checking master health at $MASTER_HEALTH_URL (docker exec platform-master)..."
+    MASTER_STATUS=$(docker exec platform-master curl -s --noproxy '*' -o /dev/null -w "%{http_code}" "$MASTER_HEALTH_URL") || warn "Master health check failed"
     [[ "$MASTER_STATUS" =~ ^20[0-9]$ ]] && log "Master health check OK (Status: $MASTER_STATUS)" || warn "Master health check failed (Status: $MASTER_STATUS)"
 
     WEB_STATUS=$(curl -s -o /dev/null -w "%{http_code}" "http://localhost/") || warn "Web check failed"

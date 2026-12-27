@@ -1,23 +1,37 @@
 services:
   kopia:
-    image: kopia/kopia:latest
+    # Версия зафиксирована на проверенной в staging (T2.8); можно переопределить KOPIA_IMAGE.
+    image: ${KOPIA_IMAGE:-kopia/kopia:0.23.1}
     container_name: kopia
     restart: unless-stopped
     volumes:
       - ../../services:/services:ro
       - /data/kopia:/repository
-      - ./config:/kopia
+      # Каталог config содержит repository.config, TLS cert/key и client.config;
+      # его же read-only монтирует master как /kopia-client.
+      - ./config:/kopia/config
       - ./entrypoint.sh:/kopia/entrypoint.sh:ro
     environment:
       - KOPIA_REPOSITORY=${KOPIA_REPOSITORY:-/repository}
-      - KOPIA_REPOSITORY_PASSWORD=${KOPIA_REPOSITORY_PASSWORD}
+      - KOPIA_REPOSITORY_PASSWORD=${KOPIA_REPOSITORY_PASSWORD:-}
       # kopia CLI читает пароль репозитория из KOPIA_PASSWORD — нужен для
-      # healthcheck и любых kopia-команд внутри контейнера
-      - KOPIA_PASSWORD=${KOPIA_REPOSITORY_PASSWORD}
+      # provisioning/healthcheck и любых kopia-команд внутри контейнера
+      - KOPIA_PASSWORD=${KOPIA_REPOSITORY_PASSWORD:-}
       - KOPIA_STORAGE_TYPE=${KOPIA_STORAGE_TYPE:-filesystem}
       - KOPIA_SERVER_USERNAME=${KOPIA_SERVER_USERNAME:-admin}
-      - KOPIA_SERVER_PASSWORD_FILE=${KOPIA_SERVER_PASSWORD_FILE:-/kopia/server.pass}
-      - KOPIA_SERVER_PASSWORD=${KOPIA_SERVER_PASSWORD:-}
+      - KOPIA_SERVER_PASSWORD=${KOPIA_SERVER_PASSWORD:-${KOPIA_REPOSITORY_PASSWORD:-}}
+      - KOPIA_SERVER_CONTROL_USER=${KOPIA_SERVER_USERNAME:-admin}
+      - KOPIA_SERVER_CONTROL_PASSWORD=${KOPIA_SERVER_PASSWORD:-${KOPIA_REPOSITORY_PASSWORD:-}}
+      - KOPIA_SERVER_ADDRESS=${KOPIA_SERVER_ADDRESS:-0.0.0.0:51515}
+      # TLS + client config для Master лежат в ./config (общий bind-mount с master).
+      - KOPIA_CONFIG_PATH=/kopia/config/repository.config
+      - KOPIA_TLS_CERT_FILE=/kopia/config/tls.cert
+      - KOPIA_TLS_KEY_FILE=/kopia/config/tls.key
+      - KOPIA_TLS_FINGERPRINT_FILE=/kopia/config/tls.fingerprint
+      - KOPIA_CLIENT_CONFIG_FILE=/kopia/config/client.config
+      - KOPIA_CLIENT_HOSTNAME=${KOPIA_CLIENT_HOSTNAME:-master}
+      - KOPIA_CLIENT_SERVER_URL=${KOPIA_CLIENT_SERVER_URL:-https://kopia:51515}
+      - KOPIA_CLIENT_CACHE_DIR=${KOPIA_CLIENT_CACHE_DIR:-/tmp/kopia-client-cache}
       # Опционально для s3/sftp-репозиториев (см. .env.example)
       - KOPIA_S3_BUCKET=${KOPIA_S3_BUCKET:-}
       - KOPIA_S3_ENDPOINT=${KOPIA_S3_ENDPOINT:-}
@@ -32,16 +46,20 @@ services:
     ports:
       # UI/сервер бэкапов только с localhost хоста (не светим наружу)
       - "127.0.0.1:51515:51515"
-    entrypoint: /kopia/entrypoint.sh
+    entrypoint: ["/bin/sh", "/kopia/entrypoint.sh"]
     command: []
     healthcheck:
-      test: ["CMD", "kopia", "--config-file=/kopia/config/repository.config", "repository", "status"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-      start_period: 30s
+      test:
+        [
+          "CMD-SHELL",
+          "test -f /kopia/config/client.config && kopia server status --address=https://127.0.0.1:51515 --server-cert-fingerprint=$$(cat /kopia/config/tls.fingerprint)",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
     networks:
-      # Та же сеть, что и master: KopiaBackupManager ходит на http://kopia:51515
+      # Та же сеть, что и master: Master ходит на https://kopia:51515
       - platform
 
 networks:
