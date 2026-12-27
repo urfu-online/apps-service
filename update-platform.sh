@@ -23,11 +23,38 @@ else
     warn ".env not found at $ENV_FILE; continuing without --env-file"
 fi
 
+# PLATFORM_DOMAIN из .env (для master_url в .ops-config.local.yml); по умолчанию localhost.
+PLATFORM_DOMAIN=$(grep '^PLATFORM_DOMAIN=' "$ENV_FILE" 2>/dev/null | tail -1 | cut -d= -f2- | tr -d ' "' || true)
+PLATFORM_DOMAIN="${PLATFORM_DOMAIN:-localhost}"
+
 check_directory() {
     if [[ ! -d "$PROJECT_ROOT/_core" ]] || [[ ! -d "$PROJECT_ROOT/services" ]]; then
         error "This script must be run from the project root where _core and services directories exist."
         exit 1
     fi
+}
+
+# master_url для CLI в gitignored .ops-config.local.yml (deep-merge поверх
+# .ops-config.yml): production не публикует порт Master на хост, дефолт CLI
+# http://localhost:8001 не работает — CLI ходит в Master через Caddy /admin.
+# Идемпотентно: существующий ключ обновляется, остальное содержимое файла
+# сохраняется. Та же логика, что в install-server.sh (ensure_ops_master_url).
+ensure_ops_master_url() { # $1 = путь к .ops-config.local.yml, $2 = master_url
+    local file="$1" url="$2"
+    if [[ -f "$file" ]] && grep -q '^master_url:' "$file"; then
+        sed -i "s|^master_url:.*|master_url: ${url}|" "$file"
+    elif [[ -f "$file" ]]; then
+        printf '\n# master_url для CLI: доступ к Master через Caddy (порт на хост не публикуется)\nmaster_url: %s\n' "$url" >> "$file"
+    else
+        printf '# Local override .ops-config.yml (gitignored; CLI deep-merge поверх)\nmaster_url: %s\n' "$url" > "$file"
+    fi
+}
+
+ensure_cli_master_url() {
+    local domain="${PLATFORM_DOMAIN:-localhost}"
+    local local_cfg="$PROJECT_ROOT/.ops-config.local.yml"
+    ensure_ops_master_url "$local_cfg" "https://${domain}/admin"
+    log "CLI master_url: $local_cfg -> https://${domain}/admin"
 }
 
 create_backups() {
@@ -127,6 +154,7 @@ main() {
 
     create_backups
     pull_latest_code
+    ensure_cli_master_url
     restart_core
     verify_update
     show_checklist

@@ -152,6 +152,11 @@ v1-контракт сохранён для обратной совместим�
   composition root. Без env путь берётся из `.ops-config.yml` (`services_path`,
   дефолт `services`); ядро — `core_path` (дефолт `_core`), Caddy — `core_path/caddy/conf.d`.
 - Токен Master API — только `PLATFORM_API_TOKEN` (не конфиг, не печатается).
+- Адрес Master API — `master_url`: CLI > `.ops-config.yml`/`.ops-config.local.yml`
+  > `http://localhost:8001`. На сервере (порт 8001 на хост не публикуется) —
+  `https://<PLATFORM_DOMAIN>/admin`; это значение идемпотентно пишет
+  `install-server.sh` в gitignored `.ops-config.local.yml`. Стенды с
+  self-signed TLS — `PLATFORM_SSL_VERIFY=false`.
 
 ## Разработка
 

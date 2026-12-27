@@ -861,6 +861,31 @@ else
     res FAIL "platform CLI установлен" "бинарник platform не найден даже после fallback-установки"
 fi
 
+# --- master_url для CLI (.ops-config.local.yml, gitignored) ---
+# Production не публикует порт Master на хост (дефолт CLI
+# http://localhost:8001 больше не работает, приёмка стенда yoga, п.5).
+# Прописываем master_url через Caddy /admin в gitignored local-override:
+# CLI deep-merge'ит .ops-config.local.yml поверх .ops-config.yml, tracked-
+# файл не пачкается. Идемпотентно: существующий ключ обновляется, остальные
+# ключи/файл сохраняются.
+OPS_LOCAL_FILE="$APPS_ROOT/.ops-config.local.yml"
+MASTER_URL_PUBLIC="https://${PLATFORM_DOMAIN}/admin"
+# BEGIN:OPS_LOCAL_MASTER_URL
+ensure_ops_master_url() { # $1 = путь к .ops-config.local.yml, $2 = master_url
+    local file="$1" url="$2"
+    if [ -f "$file" ] && grep -q '^master_url:' "$file"; then
+        # Обновляем значение существующего top-level ключа (остальное не трогаем)
+        sed -i "s|^master_url:.*|master_url: ${url}|" "$file"
+    elif [ -f "$file" ]; then
+        printf '\n# master_url для CLI: доступ к Master через Caddy (порт на хост не публикуется)\nmaster_url: %s\n' "$url" >> "$file"
+    else
+        printf '# Local override .ops-config.yml (gitignored; CLI deep-merge поверх)\nmaster_url: %s\n' "$url" > "$file"
+    fi
+}
+# END:OPS_LOCAL_MASTER_URL
+ensure_ops_master_url "$OPS_LOCAL_FILE" "$MASTER_URL_PUBLIC"
+res PASS "CLI master_url (.ops-config.local.yml)" "master_url: $MASTER_URL_PUBLIC"
+
 # ─────────────────────────────────────────────────────────────────────────────
 # ШАГ 6. Сборка и запуск core (master + caddy)
 # ─────────────────────────────────────────────────────────────────────────────
@@ -993,8 +1018,34 @@ STEP="Шаг 7: admin-пользователь"
 
 # В builtin-режиме нет login-endpoint: API-токеном служит числовой id пользователя.
 # Создаём суперпользователя штатной моделью приложения внутри контейнера.
-ADMIN_PASSWORD=$(openssl rand -base64 18 | tr -d '/+=' | cut -c1-20)
-log "Создание/проверка пользователя 'admin' в $MASTER_CONTAINER (пароль генерируется)"
+#
+# Политика пароля (приёмка стенда yoga, п.9) — credentials не должны
+# расходиться с реальным паролем:
+#   • в .platform-credentials уже есть ADMIN_PASSWORD → используем его: даже
+#     существующему пользователю выставляем этот же пароль (hash гарантированно
+#     совпадает с файлом);
+#   • файла/пароля нет → генерируем новый и устанавливаем (create и exists).
+CREDS_FILE="$APPS_ROOT/.platform-credentials"
+# BEGIN:ADMIN_PASSWORD_RESOLVE
+resolve_admin_password() { # $1 = путь к .platform-credentials; печатает пароль
+    local creds_file="$1" existing=""
+    if [ -f "$creds_file" ]; then
+        existing=$(grep '^ADMIN_PASSWORD=' "$creds_file" | tail -1 | cut -d= -f2- || true)
+    fi
+    if [ -n "$existing" ]; then
+        printf '%s' "$existing"
+    else
+        openssl rand -base64 18 | tr -d '/+=' | cut -c1-20
+    fi
+}
+# END:ADMIN_PASSWORD_RESOLVE
+ADMIN_PASSWORD=$(resolve_admin_password "$CREDS_FILE")
+if grep -qs '^ADMIN_PASSWORD=' "$CREDS_FILE"; then
+    log "ADMIN_PASSWORD взят из существующего $CREDS_FILE (пароль пользователя 'admin' выставляется совпадающим)"
+else
+    log "ADMIN_PASSWORD сгенерирован (в $CREDS_FILE нет ADMIN_PASSWORD)"
+fi
+log "Создание/проверка пользователя 'admin' в $MASTER_CONTAINER"
 SEED_OUT=$(docker exec -i -w /app -e SMOKE_ADMIN_PASSWORD="$ADMIN_PASSWORD" "$MASTER_CONTAINER" python3 - <<'PY' 2>&1
 import os, sys
 from app.core.database import db_manager, SessionLocal
@@ -1004,16 +1055,22 @@ db_manager.create_tables()
 db = SessionLocal()
 try:
     user = db.query(User).filter(User.username == "admin").first()
+    password = os.environ["SMOKE_ADMIN_PASSWORD"]
     if user is None:
         user = User(username="admin", email="admin@localhost", is_active=True, is_superuser=True)
-        user.password = os.environ["SMOKE_ADMIN_PASSWORD"]
+        user.password = password
         db.add(user)
         db.commit()
         db.refresh(user)
         print(f"CREATED id={user.id}")
     else:
+        # Пароль выставляем и существующему пользователю: SMOKE_ADMIN_PASSWORD
+        # — это либо пароль из .platform-credentials (переиспользование),
+        # либо новый сгенерированный — hash всегда совпадает с тем значением,
+        # которое будет записано в файл учётных данных.
         user.is_superuser = True
         user.is_active = True
+        user.password = password
         db.commit()
         print(f"EXISTS id={user.id}")
 finally:
@@ -1024,13 +1081,14 @@ echo "$SEED_OUT" | sed 's/^/    | /'
 
 if [[ "$SEED_OUT" =~ (CREATED|EXISTS)\ id=([0-9]+) ]]; then
     ADMIN_UID="${BASH_REMATCH[2]}"
-    CREDS_FILE="$APPS_ROOT/.platform-credentials"
     {
         echo "# Platform API credentials (generated $(date -u +%FT%TZ) by install-server.sh)"
         echo "# В builtin-режиме токен API = числовой id пользователя."
-        echo "# Master доступен внутри platform_network (http://platform-master:8000) и через Caddy /admin;"
-        echo "# порт Master на хост не публикуется — используйте docker exec platform-master curl ..."
-        echo "MASTER_URL=http://platform-master:8000"
+        echo "# MASTER_URL — доступ к Master через Caddy /admin (порт Master на хост не"
+        echo "# публикуется); то же значение CLI читает из .ops-config.local.yml (master_url)."
+        echo "# MASTER_INTERNAL_URL=http://platform-master:8000 — внутри platform_network"
+        echo "# (с хоста: docker exec $MASTER_CONTAINER curl http://127.0.0.1:8000/...)."
+        echo "MASTER_URL=https://${PLATFORM_DOMAIN}/admin"
         echo "API_TOKEN=$ADMIN_UID"
         echo "ADMIN_USERNAME=admin"
         echo "ADMIN_PASSWORD=$ADMIN_PASSWORD"
@@ -1262,7 +1320,8 @@ fi
 
 # 9.4a Маршрут /admin (UI Master) через Caddy: проверяем сгенерированный
 # subfolder-конфиг и загруженную конфигурацию Caddy. Проверка конфигурационная
-# и не зависит от готовности внешнего TLS/ACME.
+# и не зависит от готовности внешнего TLS/ACME. Требуется и uri strip_prefix
+# (без него NiceGUI получает /admin/... и отвечает 404 — находка yoga, HIGH-1).
 ADMIN_CONF_FILE=""
 for _ in $(seq 1 10); do
     for candidate in "$APPS_ROOT/_core/caddy/conf.d/"_subfolder_*.caddy; do
@@ -1278,10 +1337,11 @@ done
 if [ -n "$ADMIN_CONF_FILE" ] \
     && grep -q "${MASTER_CONTAINER}" "$ADMIN_CONF_FILE" \
     && grep -q 'import internal_only' "$ADMIN_CONF_FILE" \
+    && grep -q 'uri @strip_path strip_prefix /admin' "$ADMIN_CONF_FILE" \
     && grep -q "reverse_proxy http://${MASTER_CONTAINER}:8000" "$ADMIN_CONF_FILE"; then
-    res PASS "Caddy: маршрут /admin сгенерирован" "$(basename "$ADMIN_CONF_FILE"): /admin -> http://${MASTER_CONTAINER}:8000 (internal_only)"
+    res PASS "Caddy: маршрут /admin сгенерирован" "$(basename "$ADMIN_CONF_FILE"): /admin -> http://${MASTER_CONTAINER}:8000, strip_prefix + internal_only"
 else
-    res FAIL "Caddy: маршрут /admin сгенерирован" "в conf.d нет subfolder-маршрута /admin -> http://${MASTER_CONTAINER}:8000 с internal_only"
+    res FAIL "Caddy: маршрут /admin сгенерирован" "в conf.d нет subfolder-маршрута /admin -> http://${MASTER_CONTAINER}:8000 с uri strip_prefix /admin и internal_only"
     hint "docker logs $MASTER_CONTAINER 2>&1 | grep -i -E 'discovery|caddy|error'"
 fi
 
@@ -1299,9 +1359,12 @@ else
     res FAIL "Caddy загрузил маршрут /admin (admin config)" "конфиг Caddy admin API не получен"
 fi
 
-# 9.4b HTTP-проверка /admin через Caddy. internal_only может отдать 403, а
-# внешний TLS/ACME для домена может быть ещё не готов — это WARN, не FAIL:
-# наличие маршрута уже подтверждено конфигом и admin API выше.
+# 9.4b HTTP-проверка /admin через Caddy. Ужесточено (приёмка yoga, HIGH-1):
+# PASS только для 200 или 3xx (редирект на форму входа) — раньше любой код,
+# кроме "Service not found", считался успехом, и 404 от NiceGUI (без strip
+# префикса) проходил как PASS. 404/403/прочее → FAIL. external TLS/ACME может
+# быть ещё не готов (код 000) — это WARN, не FAIL: маршрут уже подтверждён
+# конфигом и admin API выше.
 ADMIN_CODE="000"
 ADMIN_SERVED=false
 for _ in $(seq 1 10); do
@@ -1313,18 +1376,18 @@ for _ in $(seq 1 10); do
             -o "$TMP_DIR/admin_body.txt" -w '%{http_code}' -m 10 \
             "https://${PLATFORM_DOMAIN}/admin/" 2>/dev/null) || ADMIN_CODE="000"
     fi
-    if [ "$ADMIN_CODE" != "000" ] && ! grep -q "Service not found" "$TMP_DIR/admin_body.txt" 2>/dev/null; then
-        ADMIN_SERVED=true
-        break
-    fi
+    case "$ADMIN_CODE" in
+        2*|3*) ADMIN_SERVED=true; break ;;
+    esac
     sleep 2
 done
 if $ADMIN_SERVED; then
-    res PASS "Caddy обслуживает /admin" "HTTP $ADMIN_CODE (маршрут /admin совпал, fallback не сработал)"
+    res PASS "Caddy обслуживает /admin" "HTTP $ADMIN_CODE (200/3xx — UI или редирект на форму входа)"
 elif [ "$ADMIN_CODE" = "000" ]; then
     res WARN "Caddy обслуживает /admin" "нет ответа по HTTPS (внешний TLS/ACME ещё не готов?); маршрут проверен по конфигу"
 else
-    res FAIL "Caddy обслуживает /admin" "HTTP $ADMIN_CODE: $(head -c 120 "$TMP_DIR/admin_body.txt" 2>/dev/null)"
+    res FAIL "Caddy обслуживает /admin" "HTTP $ADMIN_CODE (ожидался 200/3xx; 404/403 — маршрут или strip-префикс сломаны): $(head -c 120 "$TMP_DIR/admin_body.txt" 2>/dev/null)"
+    hint "grep -n 'strip_prefix' $APPS_ROOT/_core/caddy/conf.d/_subfolder_*.caddy"
 fi
 
 # 9.5 Discovery: сервис виден через API

@@ -7,6 +7,10 @@
   обработчика, разрешение с сессией обычного пользователя в required;
 - минимальный UI-логин/logout (``app.ui.login_page``): ``AuthProvider.authenticate``,
   Principal в подписанной сессии/``app.storage.user``, без секретов;
+- ``X-Forwarded-Prefix`` (Caddy subfolder ``/admin``): санитизация заголовка,
+  action формы ``{prefix}/login`` в ``authorized_page``/``login_page_get/post``,
+  редиректы остаются без префикса (добавляет NiceGUI
+  ``RedirectWithPrefixMiddleware``);
 - статическую проверку: все ``@ui.page`` через ``authorized_page``, все
   callback-и в ``app/ui/`` обёрнуты ``authorized_callback``.
 """
@@ -79,7 +83,11 @@ def _principal_dict() -> dict:
     }
 
 
-def _make_client(principal: dict | None = None, path: str = "/services"):
+def _make_client(
+    principal: dict | None = None,
+    path: str = "/services",
+    headers: dict[str, str] | None = None,
+):
     session: dict = {}
     if principal is not None:
         session["principal"] = principal
@@ -87,6 +95,7 @@ def _make_client(principal: dict | None = None, path: str = "/services"):
         session=session,
         url=SimpleNamespace(path=path),
         state=SimpleNamespace(),
+        headers=headers if headers is not None else {},
     )
     return SimpleNamespace(request=request)
 
@@ -274,7 +283,11 @@ async def test_authorized_callback_exposes_verified_principal(guard, monkeypatch
 # ──────────────────────────────────────────────
 
 
-def _make_form_request(body: str = "", session: dict | None = None) -> Request:
+def _make_form_request(
+    body: str = "",
+    session: dict | None = None,
+    headers: list[tuple[bytes, bytes]] | None = None,
+) -> Request:
     scope = {
         "type": "http",
         "asgi": {"version": "3.0"},
@@ -284,7 +297,8 @@ def _make_form_request(body: str = "", session: dict | None = None) -> Request:
         "path": "/login",
         "raw_path": b"/login",
         "query_string": b"",
-        "headers": [(b"content-type", b"application/x-www-form-urlencoded")],
+        "headers": [(b"content-type", b"application/x-www-form-urlencoded")]
+        + (headers or []),
         "client": ("127.0.0.1", 12345),
         "server": ("testserver", 80),
         "session": session if session is not None else {},
@@ -414,6 +428,139 @@ def test_login_page_renders_form_or_read_only_notice():
     read_only_html = login_page.render_login_page_html(read_only=True)
     assert "read_only" in read_only_html
     assert "<form" not in read_only_html
+
+
+# ──────────────────────────────────────────────
+# X-Forwarded-Prefix: subfolder-монтирование /admin за Caddy (находка yoga, HIGH-1)
+# ──────────────────────────────────────────────
+
+_ADMIN_PREFIX_HEADER = [(b"x-forwarded-prefix", b"/admin")]
+
+
+def test_sanitize_forwarded_prefix():
+    sanitize = login_page.sanitize_forwarded_prefix
+    assert sanitize("/admin") == "/admin"
+    assert sanitize("/admin/") == "/admin"  # завершающий слэш отбрасывается
+    assert sanitize("/a/b/c") == "/a/b/c"
+    assert sanitize(None) == ""
+    assert sanitize("") == ""
+    assert sanitize("/") == ""  # корень → префикс не применяется
+    assert sanitize("//evil.example") == ""  # protocol-relative
+    assert sanitize("https://evil.example/admin") == ""  # абсолютный URL
+    assert sanitize("admin") == ""  # без ведущего слэша
+    assert sanitize("/ad min") == ""  # пробел
+    assert sanitize('/ad"min') == ""  # кавычка (инъекция в action)
+    assert sanitize("/ad\r\nmin") == ""  # управляющие символы
+    assert sanitize("/ad\\min") == ""  # backslash
+    assert sanitize("/админ") == "/админ"  # не-ASCII в пути допустим
+
+
+def test_render_login_page_html_uses_prefix_in_form_action():
+    html = login_page.render_login_page_html(prefix="/admin")
+    assert 'action="/admin/login"' in html
+    # render санитизирует сам: /admin/ и мусорные префиксы не ломают форму
+    assert 'action="/admin/login"' in login_page.render_login_page_html(prefix="/admin/")
+    assert 'action="/login"' in login_page.render_login_page_html(prefix="/a\"b")
+    # без префикса — обратная совместимость
+    assert 'action="/login"' in login_page.render_login_page_html()
+
+
+@pytest.mark.asyncio
+async def test_authorized_page_login_form_uses_forwarded_prefix(guard, monkeypatch):
+    monkeypatch.setattr(
+        access_module,
+        "get_active_client",
+        lambda: _make_client(None, headers={"x-forwarded-prefix": "/admin"}),
+    )
+
+    @authorized_page
+    async def protected_page():
+        return "secret-page-content"
+
+    response = await protected_page()
+
+    assert isinstance(response, HTMLResponse)
+    body = response.body.decode("utf-8")
+    assert 'action="/admin/login"' in body
+    assert "secret-page-content" not in body
+
+
+@pytest.mark.asyncio
+async def test_login_page_get_renders_prefixed_form(guard, monkeypatch):
+    active_guard, _provider = guard
+    monkeypatch.setattr(login_page, "get_active_guard", lambda: active_guard)
+    request = _make_form_request(headers=_ADMIN_PREFIX_HEADER)
+
+    response = await login_page.login_page_get(request)
+
+    assert response.status_code == 200
+    assert b'action="/admin/login"' in response.body
+
+
+@pytest.mark.asyncio
+async def test_login_page_get_redirect_keeps_location_unprefixed(guard, monkeypatch):
+    """С валидной сессией — 303 на next БЕЗ префикса в Location:
+    RedirectWithPrefixMiddleware NiceGUI сам добавит X-Forwarded-Prefix."""
+    active_guard, _provider = guard
+    monkeypatch.setattr(login_page, "get_active_guard", lambda: active_guard)
+    request = _make_form_request(
+        session={"principal": _principal_dict()}, headers=_ADMIN_PREFIX_HEADER
+    )
+
+    response = await login_page.login_page_get(request)
+
+    assert isinstance(response, RedirectResponse)
+    assert response.status_code == 303
+    assert response.headers["location"] == "/"
+
+
+@pytest.mark.asyncio
+async def test_login_post_error_page_uses_prefix(
+    guard, monkeypatch, nicegui_user_storage
+):
+    active_guard, _provider = guard
+    monkeypatch.setattr(login_page, "get_active_guard", lambda: active_guard)
+    request = _make_form_request(
+        urlencode({"username": "alice", "password": "wrong"}),
+        headers=_ADMIN_PREFIX_HEADER,
+    )
+
+    response = await login_page.login_page_post(request)
+
+    assert response.status_code == 401
+    assert b'action="/admin/login"' in response.body
+
+
+@pytest.mark.asyncio
+async def test_login_post_success_redirect_keeps_location_unprefixed(
+    guard, monkeypatch, nicegui_user_storage
+):
+    active_guard, provider = guard
+    monkeypatch.setattr(login_page, "get_active_guard", lambda: active_guard)
+    request = _make_form_request(
+        urlencode({"username": "alice", "password": provider.password, "next": "/logs"}),
+        headers=_ADMIN_PREFIX_HEADER,
+    )
+
+    response = await login_page.login_page_post(request)
+
+    assert isinstance(response, RedirectResponse)
+    assert response.headers["location"] == "/logs"
+
+
+@pytest.mark.asyncio
+async def test_login_form_response_minimal_fallback_uses_prefix(monkeypatch):
+    """Fallback без app.ui.login_page (исключение рендера) тоже учитывает
+    префикс: action="{prefix}/login"."""
+    def _boom(**kwargs):
+        raise RuntimeError("no login page module")
+
+    monkeypatch.setattr(login_page, "render_login_page_html", _boom)
+
+    response = access_module._login_form_response("/services", "/admin")
+
+    assert response.status_code == 200
+    assert 'action="/admin/login"' in response.body.decode("utf-8")
 
 
 def test_login_routes_registered_and_allowlisted():

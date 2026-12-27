@@ -1,4 +1,4 @@
-name: platform-master
+name: master
 display_name: Platform Master
 version: "1.0.0"
 description: Центральный сервис управления платформой

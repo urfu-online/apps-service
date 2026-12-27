@@ -555,16 +555,38 @@ def _request_path(client: Any) -> str:
     return path or "/"
 
 
-def _login_form_response(next_path: str = "/") -> HTMLResponse:
-    """Отдать HTML-форму логина (без NiceGUI socket — работает анонимно)."""
+def _request_prefix(client: Any) -> str:
+    """``X-Forwarded-Prefix`` запроса страницы (Caddy subfolder /admin).
+
+    Санитизируется ``sanitize_forwarded_prefix`` (login_page); без
+    reverse-proxy/заголовка → ``""``.
+    """
+    request = getattr(client, "request", None)
+    if request is None:
+        return ""
+    try:
+        from app.ui.login_page import sanitize_forwarded_prefix
+
+        return sanitize_forwarded_prefix(request.headers.get("x-forwarded-prefix"))
+    except Exception:  # noqa: BLE001 — клиент без headers (unit-тесты)
+        return ""
+
+
+def _login_form_response(next_path: str = "/", prefix: str = "") -> HTMLResponse:
+    """Отдать HTML-форму логина (без NiceGUI socket — работает анонимно).
+
+    ``prefix`` — префикс монтирования reverse-proxy: action формы
+    ``{prefix}/login`` (при ``/admin`` иначе POST ушёл бы мимо маршрута).
+    """
     try:
         from app.ui.login_page import render_login_page_html
 
-        content = render_login_page_html(next_path=next_path)
+        content = render_login_page_html(next_path=next_path, prefix=prefix)
     except Exception:  # noqa: BLE001 — минимальный fallback
+        action = f"{prefix}/login" if prefix else "/login"
         content = (
             "<!doctype html><html><body><h1>Вход в Platform Manager</h1>"
-            '<form method="post" action="/login">'
+            f'<form method="post" action="{action}">'
             '<input name="username" autocomplete="username" required>'
             '<input name="password" type="password" autocomplete="current-password" required>'
             '<button type="submit">Войти</button></form></body></html>'
@@ -606,7 +628,9 @@ def authorized_page(
                     active_guard.require_session(session_source)
                 except AccessDenied:
                     logger.info("Unauthenticated UI page access; showing login form")
-                    return _login_form_response(_request_path(client))
+                    return _login_form_response(
+                        _request_path(client), _request_prefix(client)
+                    )
             return await _invoke_maybe_async(func, *args, **kwargs)
 
         setattr(wrapper, "__authorized_page__", True)

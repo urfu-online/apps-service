@@ -4,7 +4,8 @@
 - шаблоны domain/subfolder/auto_subdomain/port рендерят ``import internal_only``
   для любой не-public visibility (``internal``/``core``) и не рендерят для
   ``public`` (единый fail-closed подход);
-- discovery реальной раскладки ``_core/master/service.yml`` даёт subfolder
+- discovery реальной раскладки ``_core/master/service.yml`` (name: master —
+  имя совпадает с каталогом, без ``manifest/name-mismatch``) даёт subfolder
   ``/admin``, ``internal_port=8000`` и effective visibility ``core`` без
   диагностик несовместимости/legacy-retention;
 - CaddyManager генерирует ``_subfolder_*.caddy`` с reverse_proxy на
@@ -106,7 +107,48 @@ def test_subfolder_template_internal_only_by_visibility(
     )
     assert ("import internal_only" in content) is expect_guard
     assert "reverse_proxy http://platform-master:8000" in content
+    # Точный путь /admin матчится (иначе /admin без слэша → Caddy fallback 404)
+    # и strip_prefix снимает префикс до бэкенда (регрессия стенда yoga, HIGH-1).
+    assert "path /admin\n" in content
     assert "path /admin/*" in content
+    assert "uri @strip_path strip_prefix /admin" in content
+    assert "header_up X-Forwarded-Prefix /admin" in content
+
+
+@pytest.mark.parametrize("templates_dir", _template_dirs())
+@pytest.mark.parametrize(
+    "strip_prefix,expect_strip",
+    [(True, True), (False, False)],
+)
+def test_subfolder_template_strip_prefix_toggle(
+    tmp_path, templates_dir, strip_prefix, expect_strip
+):
+    """strip_prefix: false — ни matcher @strip_path, ни uri strip_prefix."""
+    manager = _manager_with_templates(tmp_path, templates_dir)
+    template = manager.jinja.get_template("subfolder.caddy.j2")
+    service = ServiceManifest(
+        name="svc",
+        visibility="public",
+        routing=[{
+            "type": "subfolder",
+            "base_domain": "apps.example.com",
+            "path": "/svc",
+            "internal_port": 8080,
+            "container_name": "svc",
+            "strip_prefix": strip_prefix,
+        }],
+    )
+    content = template.render(
+        base_domain="apps.example.com",
+        services=[(service, service.routing[0])],
+        generated_at="2026-12-27T00:00:00+00:00",
+    )
+    assert ("uri @strip_path strip_prefix /svc" in content) is expect_strip
+    assert ("@strip_path {" in content) is expect_strip
+    assert ("header_up X-Forwarded-Prefix /svc" in content) is expect_strip
+    # Матчер исключает уже переписанные assets-пути (order-independent strip)
+    if expect_strip:
+        assert "not path /svc/svc-assets/*" in content
 
 
 @pytest.mark.parametrize(
@@ -195,8 +237,9 @@ async def test_real_master_core_layout_discovers_admin_and_renders_caddy(
         mock_status.return_value = "unknown"
         services = await discovery.scan_all()
 
-    assert set(services) == {"platform-master"}
-    manifest = services["platform-master"]
+    assert set(services) == {"master"}
+    manifest = services["master"]
+    assert manifest.name == "master"
     assert manifest.visibility == "core"
     assert len(manifest.routing) == 1
     route = manifest.routing[0]
@@ -211,6 +254,9 @@ async def test_real_master_core_layout_discovers_admin_and_renders_caddy(
 
     messages = [rec.message for rec in caplog.records]
     assert not any("manifest/visibility-dir" in msg for msg in messages)
+    # Реальная раскладка: name манифеста == имя каталога 'master' —
+    # диагностика manifest/name-mismatch не допускается (находка yoga, п.3).
+    assert not any("manifest/name-mismatch" in msg for msg in messages)
     assert not any(
         "retention" in msg and "deprecated" in msg for msg in messages
     )
@@ -223,7 +269,9 @@ async def test_real_master_core_layout_discovers_admin_and_renders_caddy(
     assert generated.exists()
     content = generated.read_text(encoding="utf-8")
     assert "apps.example.test {" in content
+    assert "path /admin\n" in content
     assert "path /admin/*" in content
+    assert "uri @strip_path strip_prefix /admin" in content
     assert "import internal_only" in content
     assert "reverse_proxy http://platform-master:8000" in content
     assert "header_up X-Forwarded-Prefix /admin" in content

@@ -10,6 +10,12 @@ NiceGUI-сессии ``app.storage.user`` (подпись — ``SECRET_KEY`` /
 Маршруты ``/login`` и ``/login/logout`` входят в публичный allowlist
 middleware; ``read_only`` (включая недоступный auth-провайдер) вход отключает,
 но страницы рендерятся без логина, а мутации запрещены ``require_mutation``.
+
+За reverse-proxy с subfolder-монтированием (Caddy ``/admin`` со
+``strip_prefix``) action формы берётся из ``X-Forwarded-Prefix``
+(``sanitize_forwarded_prefix``): ``/admin/login``, иначе POST ушёл бы мимо
+маршрута. Редиректы остаются без префикса — их добавляет NiceGUI
+``RedirectWithPrefixMiddleware``.
 """
 
 from __future__ import annotations
@@ -34,6 +40,41 @@ logger = logging.getLogger(__name__)
 LOGIN_PATH = "/login"
 LOGOUT_PATH = "/login/logout"
 
+# Заголовок reverse-proxy (Caddy subfolder /admin) с префиксом монтирования.
+FORWARDED_PREFIX_HEADER = "x-forwarded-prefix"
+
+# Символы, которые в валидном префиксе встречаться не должны (инъекция в
+# HTML-атрибут action / заголовки Location).
+_PREFIX_FORBIDDEN = frozenset('"\' \t\r\n\\')
+
+
+def sanitize_forwarded_prefix(value: str | None) -> str:
+    """Санитизировать ``X-Forwarded-Prefix`` для подстановки в HTML.
+
+    Допустим только абсолютный путь вида ``/...`` (без ``//``), без пробелов,
+    кавычек, backslash и управляющих символов; завершающий ``/`` отбрасывается
+    (``/admin/`` → ``/admin``). Невалидное/пустое значение → ``""`` (префикс
+    не применяется, форма работает и без reverse-proxy).
+    """
+    if not value or not isinstance(value, str):
+        return ""
+    prefix = value.strip()
+    if not prefix.startswith("/") or prefix.startswith("//"):
+        return ""
+    if any(ch in _PREFIX_FORBIDDEN for ch in prefix):
+        return ""
+    return prefix.rstrip("/")
+
+
+def forwarded_prefix_from_request(request: Request | None) -> str:
+    """Префикс из ``X-Forwarded-Prefix`` запроса (``""`` если заголовка нет)."""
+    if request is None:
+        return ""
+    try:
+        return sanitize_forwarded_prefix(request.headers.get(FORWARDED_PREFIX_HEADER))
+    except Exception:  # noqa: BLE001 — клиент без headers (unit-тесты)
+        return ""
+
 
 def safe_next_path(next_path: str | None) -> str:
     """Разрешить только локальный относительный путь (защита от open redirect)."""
@@ -55,9 +96,21 @@ def render_login_page_html(
     error: str | None = None,
     next_path: str = "/",
     read_only: bool = False,
+    prefix: str = "",
 ) -> str:
-    """Сформировать HTML страницы входа (без внешних ресурсов и секретов)."""
+    """Сформировать HTML страницы входа (без внешних ресурсов и секретов).
+
+    ``prefix`` — префикс монтирования (``X-Forwarded-Prefix``, например
+    ``/admin``): action формы становится ``{prefix}/login``, иначе при
+    reverse-proxy с subfolder-монтированием POST ушёл бы на корень домена
+    мимо маршрута (Caddy fallback 404). Редиректы префикса не требуют —
+    NiceGUI ``RedirectWithPrefixMiddleware`` сам добавляет
+    ``X-Forwarded-Prefix`` к ``Location``.
+    """
     next_value = html.escape(safe_next_path(next_path), quote=True)
+    form_action = html.escape(
+        sanitize_forwarded_prefix(prefix) + LOGIN_PATH, quote=True
+    )
     error_block = (
         f'<div class="error" role="alert">{html.escape(error)}</div>'
         if error
@@ -71,7 +124,7 @@ def render_login_page_html(
     else:
         body = (
             f"{error_block}"
-            '<form method="post" action="/login" autocomplete="on">'
+            f'<form method="post" action="{form_action}" autocomplete="on">'
             f'<input type="hidden" name="next" value="{next_value}">'
             '<label for="username">Логин</label>'
             '<input id="username" name="username" type="text" '
@@ -197,6 +250,7 @@ async def render_login_page(
     error: str | None = None,
     next_path: str = "/",
     read_only: bool = False,
+    prefix: str = "",
 ) -> HTMLResponse:
     """Отрендерить HTML-ответ формы входа (используется route/страницами)."""
     return HTMLResponse(
@@ -204,6 +258,7 @@ async def render_login_page(
             error=error,
             next_path=safe_next_path(next_path),
             read_only=read_only,
+            prefix=prefix,
         ),
         status_code=200,
     )
@@ -214,15 +269,19 @@ async def login_page_get(request: Request) -> Response:
     guard = get_active_guard()
     read_only = guard.effective_mode is not AuthMode.REQUIRED
     next_path = safe_next_path(request.query_params.get("next"))
+    prefix = forwarded_prefix_from_request(request)
     if not read_only and guard.effective_mode is AuthMode.REQUIRED:
         try:
             guard.require_session(request)
         except Exception:  # noqa: BLE001 — нет сессии → показываем форму
             pass
         else:
+            # Редирект без префикса: RedirectWithPrefixMiddleware добавит его.
             return RedirectResponse(safe_next_path(next_path), status_code=303)
     return HTMLResponse(
-        content=render_login_page_html(next_path=next_path, read_only=read_only),
+        content=render_login_page_html(
+            next_path=next_path, read_only=read_only, prefix=prefix
+        ),
         status_code=200,
     )
 
@@ -239,11 +298,13 @@ async def _read_form(request: Request) -> dict[str, str]:
 async def login_page_post(request: Request) -> Response:
     """POST /login — проверить credentials через AuthProvider и открыть сессию."""
     guard = get_active_guard()
+    prefix = forwarded_prefix_from_request(request)
     if guard.effective_mode is not AuthMode.REQUIRED:
         return HTMLResponse(
             content=render_login_page_html(
                 error="Вход отключён: UI работает в режиме read_only",
                 read_only=True,
+                prefix=prefix,
             ),
             status_code=403,
         )
@@ -257,6 +318,7 @@ async def login_page_post(request: Request) -> Response:
             content=render_login_page_html(
                 error="Введите логин и пароль",
                 next_path=next_path,
+                prefix=prefix,
             ),
             status_code=400,
         )
@@ -267,6 +329,7 @@ async def login_page_post(request: Request) -> Response:
             content=render_login_page_html(
                 error="Неверный логин или пароль",
                 next_path=next_path,
+                prefix=prefix,
             ),
             status_code=401,
         )
@@ -326,9 +389,11 @@ def register_login_routes(nicegui_app: Any) -> None:
 
 
 __all__ = [
+    "FORWARDED_PREFIX_HEADER",
     "LOGIN_PATH",
     "LOGOUT_PATH",
     "clear_principal_from_session",
+    "forwarded_prefix_from_request",
     "login_page_get",
     "login_page_post",
     "logout_current_user",
@@ -337,5 +402,6 @@ __all__ = [
     "render_login_page",
     "render_login_page_html",
     "safe_next_path",
+    "sanitize_forwarded_prefix",
     "store_principal_in_session",
 ]
