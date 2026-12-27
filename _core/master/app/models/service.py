@@ -14,9 +14,14 @@ class ServiceType(str, enum.Enum):
 
 
 class ServiceVisibility(str, enum.Enum):
-    """Видимость сервиса"""
+    """Видимость сервиса.
+
+    ``core`` — internal-эквивалентная effective visibility сервисов из
+    ``_core/`` (ADR-005/ADR-008); хранится в проекции как есть.
+    """
     PUBLIC = "public"
     INTERNAL = "internal"
+    CORE = "core"
 
 
 class ServiceStatus(str, enum.Enum):

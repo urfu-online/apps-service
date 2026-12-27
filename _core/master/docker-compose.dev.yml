@@ -8,6 +8,9 @@ services:
     build:
       args:
         - BUILD_ENV=dev
+    # Dev-профиль: порт доступен только на loopback, не на 0.0.0.0
+    ports:
+      - "127.0.0.1:8001:8000"
     environment:
       - APP_ENV=dev
       - DEBUG=true

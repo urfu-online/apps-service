@@ -16,28 +16,22 @@ def test_backup_config_defaults():
     assert config.retention_days == 7
     assert config.paths == []
     assert config.databases == []
-    assert config.kopia_policy == {
-        "keep-daily": 7,
-        "keep-weekly": 4,
-        "keep-monthly": 6,
-        "keep-annual": 2,
-    }
     assert config.storage_type == "filesystem"
     assert config.s3_endpoint is None
     assert config.s3_bucket is None
+    # kopia_policy deprecated и отсутствует в модели (ADR-005 §4).
+    assert "kopia_policy" not in config.model_dump()
+    assert not hasattr(config, "kopia_policy")
 
 
-def test_backup_config_custom_values(monkeypatch):
+def test_backup_config_custom_values():
     """Тест создания BackupConfig с пользовательскими значениями."""
-    monkeypatch.setenv("KOPIA_REPOSITORY", "/path/to/repo")
-    monkeypatch.setenv("KOPIA_REPOSITORY_PASSWORD", "secret")
     config = BackupConfig(
         enabled=True,
         schedule="*/5 * * * *",
         retention_days=30,
         paths=["/data", "/config"],
         databases=["postgresql://localhost/mydb"],
-        kopia_policy={"keep-daily": 3},
         storage_type="s3",
         s3_endpoint="https://s3.example.com",
         s3_bucket="my-backups",
@@ -47,10 +41,10 @@ def test_backup_config_custom_values(monkeypatch):
     assert config.retention_days == 30
     assert config.paths == ["/data", "/config"]
     assert config.databases == ["postgresql://localhost/mydb"]
-    assert config.kopia_policy == {"keep-daily": 3}
     assert config.storage_type == "s3"
     assert config.s3_endpoint == "https://s3.example.com"
     assert config.s3_bucket == "my-backups"
+    assert "kopia_policy" not in config.model_dump()
 
 
 def test_backup_config_invalid_cron():
@@ -65,48 +59,52 @@ def test_backup_config_valid_cron():
     assert config.schedule == "0 */6 * * *"
 
 
-def test_backup_config_enabled_without_env_vars(monkeypatch):
-    """Тест валидации с enabled=True и отсутствующими KOPIA переменными окружения."""
-    # Убедимся, что переменные не установлены
+def test_backup_config_enabled_is_declarative_without_env_vars(
+    monkeypatch, caplog
+):
+    """enabled=True без KOPIA env остаётся enabled (ADR-005 §1, ADR-006 §1).
+
+    Модель не читает Kopia env: отсутствие конфига типизируется gateway как
+    ``not_configured`` при реальной операции, а не отключает бэкап молча.
+    """
     monkeypatch.delenv("KOPIA_REPOSITORY", raising=False)
     monkeypatch.delenv("KOPIA_REPOSITORY_PASSWORD", raising=False)
-    
-    with pytest.raises(ValueError, match="KOPIA_REPOSITORY and KOPIA_REPOSITORY_PASSWORD"):
-        BackupConfig(enabled=True)
+
+    with caplog.at_level("WARNING"):
+        config = BackupConfig(enabled=True)
+
+    assert config.enabled is True
+    assert not any("KOPIA" in rec.message for rec in caplog.records)
 
 
 def test_backup_config_enabled_with_env_vars(monkeypatch):
-    """Тест валидации с enabled=True и установленными KOPIA переменными."""
+    """enabled=True остаётся enabled и при заданных KOPIA переменных."""
     monkeypatch.setenv("KOPIA_REPOSITORY", "/path/to/repo")
     monkeypatch.setenv("KOPIA_REPOSITORY_PASSWORD", "secret")
-    
+
     config = BackupConfig(enabled=True)
     assert config.enabled is True
 
 
-def test_backup_config_disabled_ignores_env_vars(monkeypatch):
-    """Тест, что при enabled=False переменные окружения не проверяются."""
-    # Переменные не установлены, но конфиг должен создаться
+def test_backup_config_disabled_default_without_env_vars(monkeypatch):
+    """Дефолт enabled=False не зависит от переменных окружения."""
     monkeypatch.delenv("KOPIA_REPOSITORY", raising=False)
     monkeypatch.delenv("KOPIA_REPOSITORY_PASSWORD", raising=False)
-    
-    config = BackupConfig(enabled=False)
+
+    config = BackupConfig()
     assert config.enabled is False
 
 
-def test_backup_config_storage_type_validation(monkeypatch):
+def test_backup_config_storage_type_validation():
     """Тест валидации storage_type."""
-    monkeypatch.setenv("KOPIA_REPOSITORY", "/path/to/repo")
-    monkeypatch.setenv("KOPIA_REPOSITORY_PASSWORD", "secret")
     # Допустимые значения
     config1 = BackupConfig(storage_type="filesystem")
     assert config1.storage_type == "filesystem"
-    
+
     config2 = BackupConfig(
         storage_type="s3",
         s3_endpoint="https://example.com",
         s3_bucket="bucket",
-        enabled=False  # чтобы не требовались env переменные
     )
     assert config2.storage_type == "s3"
     
@@ -145,10 +143,46 @@ def test_backup_config_s3_fields_ignored_for_filesystem():
     assert config.s3_bucket == "bucket"
 
 
-def test_backup_config_extra_fields_forbidden():
-    """Тест, что дополнительные поля запрещены."""
-    with pytest.raises(ValueError, match="Extra inputs are not permitted"):
-        BackupConfig(unknown_field="value")
+def test_backup_config_extra_fields_ignored():
+    """Лишние ключи в секции backup игнорируются (манифест не падает)."""
+    config = BackupConfig(unknown_field="value")
+    assert "unknown_field" not in config.model_dump()
+
+
+def test_backup_config_kopia_policy_deprecated_and_ignored(caplog):
+    """kopia_policy принимается без ошибки, игнорируется и логирует warning."""
+    with caplog.at_level("WARNING"):
+        config = BackupConfig(kopia_policy={"keep-daily": 3})
+
+    assert config.retention_days == 7
+    assert "kopia_policy" not in config.model_dump()
+    assert not hasattr(config, "kopia_policy")
+    assert any(
+        rec.message == "backup.kopia_policy is deprecated and ignored"
+        for rec in caplog.records
+    )
+
+
+def test_backup_config_legacy_retention_key_migrated_with_warning(caplog):
+    """Legacy-ключ retention принимается с warning и маппится в retention_days."""
+    with caplog.at_level("WARNING"):
+        config = BackupConfig(retention=30)
+
+    assert config.retention_days == 30
+    assert "retention" not in config.model_dump()
+    assert any("retention" in rec.message for rec in caplog.records)
+
+
+def test_backup_config_retention_days_takes_precedence_over_legacy(caplog):
+    """При наличии обоих ключей канонический retention_days приоритетнее."""
+    with caplog.at_level("WARNING"):
+        config = BackupConfig(retention=30, retention_days=14, kopia_policy={})
+
+    assert config.retention_days == 14
+    assert any(
+        rec.message == "backup.kopia_policy is deprecated and ignored"
+        for rec in caplog.records
+    )
 
 
 def test_backup_config_retention_days_range():

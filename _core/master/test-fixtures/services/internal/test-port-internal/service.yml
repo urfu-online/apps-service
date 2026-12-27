@@ -6,6 +6,7 @@ type: docker-compose
 visibility: internal
 routing:
   - type: port
+    port: 9005
     internal_port: 80
     container_name: test-port-internal
     strip_prefix: false

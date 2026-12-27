@@ -1,3 +1,10 @@
+"""Legacy-менеджер Restic-бэкапов — вне runtime (T2.6/B4).
+
+Не создаётся в ``main.py``; runtime-путь бэкапов — ``BackupOperations`` →
+``KopiaCliGateway``. Модуль оставлен только для совместимости импортов и не
+должен содержать хардкодов путей репозитория.
+"""
+
 import asyncio
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
@@ -15,6 +22,19 @@ from app.config import settings
 
 # Настройка логирования
 logger = logging.getLogger(__name__)
+
+
+def _default_backup_scripts_root() -> Path:
+    """Найти ``_core/backup/scripts`` в репозитории или контейнере."""
+    here = Path(__file__).resolve()
+    candidates = [
+        here.parents[2] / "_core" / "backup" / "scripts",
+        here.parents[3] / "backup" / "scripts",
+    ]
+    for candidate in candidates:
+        if candidate.is_dir():
+            return candidate
+    return candidates[0]
 
 
 def deprecated(message: str = ""):
@@ -57,7 +77,7 @@ class BackupManager:
         # Restic репозиторий
         self.restic_repo = settings.RESTIC_REPOSITORY
         self.restic_password = settings.RESTIC_PASSWORD
-        self.restic_scripts_path = Path("/projects/apps-service-opus/_core/backup/scripts")
+        self.restic_scripts_path = _default_backup_scripts_root()
     
     async def backup_service(
         self,
@@ -91,7 +111,7 @@ class BackupManager:
                         result["errors"].append(f"Path traversal detected: {path}")
                         continue
 
-                    source_path = Path("/projects/apps-service-opus/services") / service.visibility.value / service.name / path
+                    source_path = Path(settings.SERVICES_PATH) / service.visibility.value / service.name / path
                     if source_path.exists():
                         file_result = await self._backup_files(
                             source_path,
@@ -265,7 +285,7 @@ class BackupManager:
         try:
             # Подготовка окружения для Restic
             env = os.environ.copy()
-            env["RESTIC_REPOSITORY"] = self.restic_repo or "/projects/apps-service-opus/backups"
+            env["RESTIC_REPOSITORY"] = self.restic_repo or str(self.backup_base_path)
             env["RESTIC_PASSWORD"] = self.restic_password or "changeit"
             
             # Запуск скрипта бэкапа

@@ -1,13 +1,24 @@
-"""Страница просмотра логов."""
+"""Страница просмотра логов.
+
+Чтение/экспорт логов выполняются через прикладной фасад
+``app.state.log_operations`` (``LogOperations``), без прямого доступа к
+менеджеру логов; все callback-и обёрнуты ``authorized_callback``
+(экспорт — мутация с аудитом ``logs.export``).
+"""
 import asyncio
+import logging
 from nicegui import ui
 from datetime import datetime, timezone, timedelta
 from typing import List, Optional
 
+from app.core.access import authorized_callback, get_current_principal
+from app.services.tail_spec import TailSpec
 from app.ui.components.base import (
     create_header,
 )
 from app.utils.i18n import natural_delta
+
+logger = logging.getLogger(__name__)
 
 
 class LogsPage:
@@ -37,22 +48,32 @@ class LogsPage:
         self.export_button: Optional[ui.button] = None
         self.auto_refresh_toggle: Optional[ui.toggle] = None
 
-    async def render(self):
-        """Рендер страницы логов."""
+    def _log_operations(self):
+        """Прикладной фасад логов из app.state (LogOperations)."""
         from app.main import app
 
+        return getattr(app.state, 'log_operations', None)
+
+    async def render(self):
+        """Рендер страницы логов."""
         # Заголовок
-        create_header(title='Логи', show_refresh=True, on_refresh=lambda: self._load_logs())
+        create_header(
+            title='Логи',
+            show_refresh=True,
+            on_refresh=authorized_callback(lambda: self._load_logs(), mutation=False),
+        )
 
         # Панель фильтров
         with ui.card().classes('w-full px-6 mt-4').props('flat'):
             with ui.row().classes('w-full gap-4 items-end'):
-                # Выбор сервиса
-                services = list(app.state.discovery.services.keys())
+                # Выбор сервиса (имена из фасада, без прямого discovery)
+                operations = self._log_operations()
+                list_names = getattr(operations, 'list_service_names', None)
+                services = list_names() if callable(list_names) else []
                 self.service_select = ui.select(
                     options=services,
                     label='Сервис',
-                    on_change=lambda _: self._load_logs()
+                    on_change=authorized_callback(lambda _: self._load_logs(), mutation=False),
                 ).props('outlined dense').classes('flex-1')
 
                 # Период времени
@@ -66,14 +87,14 @@ class LogsPage:
                     },
                     value='1h',
                     label='Период',
-                    on_change=lambda _: self._load_logs()
+                    on_change=authorized_callback(lambda _: self._load_logs(), mutation=False),
                 ).props('outlined dense').classes('w-40')
 
                 # Поиск
                 self.search_input = ui.input(
                     label='Поиск',
                     placeholder='Текст в логах',
-                    on_change=lambda _: self._filter_logs()
+                    on_change=authorized_callback(lambda _: self._filter_logs(), mutation=False),
                 ).props('outlined dense').classes('flex-1')
 
                 # Кнопки управления
@@ -81,24 +102,38 @@ class LogsPage:
                     # Phase 4: Loading spinner
                     self.loading_spinner = ui.spinner(size='sm').classes('hidden')
                     
-                    ui.button('Загрузить', icon='refresh', on_click=lambda: self._load_logs()) \
-                        .props('unelevated')
-                    ui.button('Очистить', icon='clear', on_click=lambda: self._clear_logs()) \
-                        .props('flat')
+                    ui.button(
+                        'Загрузить',
+                        icon='refresh',
+                        on_click=authorized_callback(lambda: self._load_logs(), mutation=False),
+                    ).props('unelevated')
+                    ui.button(
+                        'Очистить',
+                        icon='clear',
+                        on_click=authorized_callback(lambda: self._clear_logs(), mutation=False),
+                    ).props('flat')
                     
-                    # Phase 4: Export button
-                    self.export_button = ui.button('Экспорт', icon='download', on_click=lambda: self._export_logs()) \
-                        .props('flat')
+                    # Phase 4: Export button (мутация: аудит logs.export)
+                    self.export_button = ui.button(
+                        'Экспорт',
+                        icon='download',
+                        on_click=authorized_callback(lambda: self._export_logs(), mutation=True),
+                    ).props('flat')
                     
                     # Phase 4: Auto-refresh toggle
                     self.auto_refresh_toggle = ui.toggle(
                         {False: 'Авто', True: 'Авто'},
                         value=False,
-                        on_change=lambda e: self._toggle_auto_refresh(e.value)
+                        on_change=authorized_callback(
+                            lambda e: self._toggle_auto_refresh(e.value),
+                            mutation=False,
+                        ),
                     ).props('dense flat round').classes('w-20')
                     
-                    ui.button(icon='arrow_downward', on_click=self._toggle_auto_scroll) \
-                        .props('flat round').tooltip('Автопрокрутка')
+                    ui.button(
+                        icon='arrow_downward',
+                        on_click=authorized_callback(self._toggle_auto_scroll, mutation=False),
+                    ).props('flat round').tooltip('Автопрокрутка')
 
         # Область логов
         with ui.card().classes('w-full px-6 mt-4').props('flat bordered'):
@@ -117,9 +152,7 @@ class LogsPage:
         return datetime.now(timezone.utc) - delta
 
     async def _load_logs(self):
-        """Загрузка логов."""
-        from app.main import app
-
+        """Загрузка логов через прикладной фасад LogOperations."""
         if not self.log_area:
             return
 
@@ -128,9 +161,9 @@ class LogsPage:
             ui.notify('Выберите сервис', type='warning')
             return
 
-        service = app.state.discovery.get_service(service_name)
-        if not service:
-            ui.notify(f'Сервис {service_name} не найден', type='negative')
+        operations = self._log_operations()
+        if operations is None:
+            ui.notify('Сервис логов недоступен', type='negative')
             return
 
         # Phase 4: Show loading spinner
@@ -145,18 +178,32 @@ class LogsPage:
         since = self._get_since_time(time_range)
 
         try:
-            logs = await app.state.log_manager.get_service_logs(
-                service,
-                tail=1000,
-                since=since.isoformat()
+            result = await operations.get_logs(
+                service_name,
+                tail=TailSpec.Lines(1000),
+                since=since.isoformat(),
+                principal=get_current_principal(),
             )
+            if not result.is_ok:
+                error = result.error
+                if error is not None and error.kind == 'service_not_found':
+                    ui.notify(f'Сервис {service_name} не найден', type='negative')
+                else:
+                    ui.notify(
+                        f"Ошибка загрузки логов: {error.reason if error else 'unknown'}",
+                        type='negative',
+                    )
+                self.status_label.set_text('Ошибка загрузки')
+                return
+            logs = result.ok or []
             self.logs_cache = logs
 
             # Отображаем
             self._display_logs()
 
             self.status_label.set_text(f'Загружено {len(logs)} записей')
-            self.period_label.set_text(f'Период: {natural_delta(self.TIME_RANGES.get(time_range, timedelta(hours=1)))} назад')
+            period = self.TIME_RANGES.get(time_range, timedelta(hours=1))
+            self.period_label.set_text(f'Период: {natural_delta(period)} назад')
         except Exception as e:
             ui.notify(f'Ошибка загрузки логов: {e}', type='negative')
             self.status_label.set_text('Ошибка загрузки')
@@ -169,24 +216,38 @@ class LogsPage:
                 self.export_button.props('remove', 'disable')
 
     async def _export_logs(self):
-        """Экспорт логов: генерация файла через LogManager и скачивание в браузере."""
-        from app.main import app
-
+        """Экспорт логов через LogOperations (аудит logs.export с principal)."""
         service_name = self.service_select.value if self.service_select else None
         if not service_name:
             ui.notify('Выберите сервис для экспорта', type='warning')
             return
 
-        service = app.state.discovery.get_service(service_name)
-        if not service:
-            ui.notify(f'Сервис {service_name} не найден', type='negative')
+        operations = self._log_operations()
+        if operations is None:
+            ui.notify('Сервис логов недоступен', type='negative')
             return
 
         try:
-            export_path = await app.state.log_manager.export_logs(service)
+            result = await operations.export_logs(
+                service_name,
+                tail=TailSpec.All,
+                principal=get_current_principal(),
+            )
+            if not result.is_ok or result.ok is None:
+                error = result.error
+                if error is not None and error.kind == 'service_not_found':
+                    ui.notify(f'Сервис {service_name} не найден', type='negative')
+                else:
+                    ui.notify(
+                        f"Ошибка экспорта: {error.reason if error else 'unknown'}",
+                        type='negative',
+                    )
+                return
+            export_path = result.ok
             ui.download(export_path)
             ui.notify(f'Экспорт завершён: {export_path.name}', type='positive')
         except Exception as e:
+            logger.error("Log export UI failed: %s", type(e).__name__)
             ui.notify(f'Ошибка экспорта: {e}', type='negative')
 
     def _toggle_auto_refresh(self, enabled: bool):

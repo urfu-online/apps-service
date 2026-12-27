@@ -6,13 +6,17 @@
     import common_headers
     import logging {{ service.name }} domain
 
-    {% if service.visibility == 'internal' %}
+    {% if service.visibility != 'public' %}
     import internal_only
     {% endif %}
 
-    {% for p_route in path_routes %}
-    # Path-маршрут (type: path): handle <path>/* -> бэкенд до fallback
+    {% for owned in path_routes %}
+    {% set p_route = owned.route %}
+    # Path-маршрут (type: path, owner: {{ owned.owner_service }}, visibility: {{ owned.owner_visibility }}): handle <path>/* -> бэкенд до fallback
     handle {{ p_route.path }}/* {
+        {% if owned.owner_visibility != 'public' %}
+        import internal_only
+        {% endif %}
         {% if p_route.container_name %}
         reverse_proxy http://{{ p_route.container_name }}:{{ p_route.internal_port }}
         {% else %}

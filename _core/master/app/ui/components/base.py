@@ -2,10 +2,23 @@
 from nicegui import ui
 from typing import Callable, Optional
 
+from app.core.access import authorized_callback
+
+
+async def _logout_click() -> None:
+    """Logout из UI: очистить сессию и перейти на форму входа."""
+    from app.ui.login_page import logout_current_user
+
+    await logout_current_user()
+    ui.navigate.to('/login')
+
 
 def create_header(title: str = "🚀 Platform Manager", show_refresh: bool = True,
                   on_refresh: Optional[Callable] = None, show_navigation: bool = True) -> None:
     """Создает стандартный заголовок страницы.
+
+    Все callback-и обёрнуты в ``authorized_callback`` (read-only: навигация,
+    обновление, выход — не мутации домена).
     
     Args:
         title: Заголовок страницы
@@ -22,20 +35,35 @@ def create_header(title: str = "🚀 Platform Manager", show_refresh: bool = Tru
                 with ui.row().classes('gap-2'):
                     if show_refresh:
                         refresh_action = on_refresh if on_refresh else lambda: ui.navigate.reload()
-                        ui.button(icon='refresh', on_click=refresh_action) \
-                            .props('flat dense round').tooltip('Обновить')
+                        ui.button(
+                            icon='refresh',
+                            on_click=authorized_callback(refresh_action, mutation=False),
+                        ).props('flat dense round').tooltip('Обновить')
+                    ui.button(
+                        'Выход',
+                        icon='logout',
+                        on_click=authorized_callback(_logout_click, mutation=False),
+                    ).props('flat dense').classes('text-capitalize')
             
             # Навигационная панель
             if show_navigation:
                 with ui.row().classes('w-full mt-2 gap-1'):
-                    ui.button('Главная', icon='home', on_click=lambda: ui.navigate.to('/')) \
-                        .props('flat dense').classes('text-capitalize')
-                    ui.button('Сервисы', icon='apps', on_click=lambda: ui.navigate.to('/services')) \
-                        .props('flat dense').classes('text-capitalize')
-                    ui.button('Логи', icon='description', on_click=lambda: ui.navigate.to('/logs')) \
-                        .props('flat dense').classes('text-capitalize')
-                    ui.button('Бэкапы', icon='backup', on_click=lambda: ui.navigate.to('/backups')) \
-                        .props('flat dense').classes('text-capitalize')
+                    ui.button(
+                        'Главная', icon='home',
+                        on_click=authorized_callback(lambda: ui.navigate.to('/'), mutation=False),
+                    ).props('flat dense').classes('text-capitalize')
+                    ui.button(
+                        'Сервисы', icon='apps',
+                        on_click=authorized_callback(lambda: ui.navigate.to('/services'), mutation=False),
+                    ).props('flat dense').classes('text-capitalize')
+                    ui.button(
+                        'Логи', icon='description',
+                        on_click=authorized_callback(lambda: ui.navigate.to('/logs'), mutation=False),
+                    ).props('flat dense').classes('text-capitalize')
+                    ui.button(
+                        'Бэкапы', icon='backup',
+                        on_click=authorized_callback(lambda: ui.navigate.to('/backups'), mutation=False),
+                    ).props('flat dense').classes('text-capitalize')
 
 
 def create_page_title(title: str, subtitle: Optional[str] = None) -> None:
@@ -98,7 +126,10 @@ def create_icon_button(icon: str, on_click: Callable, color: str = 'default',
         color: Цвет
         tooltip: Подсказка
     """
-    btn = ui.button(icon=icon, on_click=on_click).props('flat dense round')
+    btn = ui.button(
+        icon=icon,
+        on_click=authorized_callback(on_click, mutation=False),
+    ).props('flat dense round')
     if color != 'default':
         btn.props(f'color={color}')
     if tooltip:
@@ -107,20 +138,24 @@ def create_icon_button(icon: str, on_click: Callable, color: str = 'default',
 
 
 def create_empty_state(icon: str, message: str, action_label: Optional[str] = None,
-                       on_action: Optional[Callable] = None) -> None:
+                       on_action: Optional[Callable] = None, action_mutation: bool = False) -> None:
     """Создает состояние "пусто" для отображения когда нет данных.
-    
+
     Args:
         icon: Иконка состояния
         message: Сообщение пользователю
         action_label: Текст кнопки действия
-        on_action: Callback действия
+        on_action: Callback действия (оборачивается authorized_callback)
+        action_mutation: True, если действие является мутацией домена
     """
     with ui.column().classes('w-full items-center justify-center py-12'):
         ui.label(icon).classes('text-6xl text-grey-5 mb-4')
         ui.label(message).classes('text-subtitle1 text-grey-7 text-center')
         if action_label and on_action:
-            ui.button(action_label, on_click=on_action).props('unelevated').classes('mt-4')
+            ui.button(
+                action_label,
+                on_click=authorized_callback(on_action, mutation=action_mutation),
+            ).props('unelevated').classes('mt-4')
 
 
 def format_routing(service) -> str:

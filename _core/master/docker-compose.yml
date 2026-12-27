@@ -7,8 +7,10 @@ services:
         - BUILD_ENV=prod
     container_name: platform-master
     restart: unless-stopped
-    ports:
-      - "8001:8000"
+    # Production: порт Master не публикуется на хост — доступ только внутри
+    # platform_network (через Caddy /admin и AccessGuard).
+    expose:
+      - "8000"
     user: "0:0"
     # Важно: задаём критичные переменные через интерполяцию с дефолтами.
     # Это защищает от `null` при запуске без `export` и без локального `.env`.
@@ -18,6 +20,7 @@ services:
       - BACKUP_PATH=${BACKUP_PATH:-/backups}
       - DATABASE_URL=${DATABASE_URL:-sqlite:///./master.db}
       - AUTH_PROVIDER=${AUTH_PROVIDER:-builtin}
+      - MASTER_UI_AUTH_MODE=${MASTER_UI_AUTH_MODE:-required}
       - APP_ENV=${APP_ENV:-prod}
       - PLATFORM_DOMAIN=${PLATFORM_DOMAIN:-localhost}
       - KEYCLOAK_SERVER_URL=${KEYCLOAK_SERVER_URL:-http://keycloak:8080/auth}
@@ -36,11 +39,21 @@ services:
       - LOG_CACHE_SIZE=${LOG_CACHE_SIZE:-5000}
       - LOG_ENABLE_PERSISTENCE=${LOG_ENABLE_PERSISTENCE:-false}
       - LOG_STORAGE_PATH=${LOG_STORAGE_PATH:-./.logs_cache}
-      # Kopia (бэкапы). Без этих переменных backup.enabled=true в манифестах
-      # сервисов не работает — см. app/services/backup_models.py.
+      # Kopia (бэкапы): параметры подключения к Kopia-серверу/репозиторию.
+      # BackupConfig.enabled — декларативное значение манифеста
+      # (app/services/backup_models.py), эти переменные его не выключают;
+      # без них операция Kopia вернёт типизированный not_configured.
       - KOPIA_REPOSITORY=${KOPIA_REPOSITORY:-}
       - KOPIA_REPOSITORY_PASSWORD=${KOPIA_REPOSITORY_PASSWORD:-}
-      - KOPIA_SERVER_URL=${KOPIA_SERVER_URL:-}
+      - KOPIA_HOST=${KOPIA_HOST:-kopia}
+      - KOPIA_PORT=${KOPIA_PORT:-51515}
+      - KOPIA_USER=${KOPIA_USER:-admin}
+      - KOPIA_SERVER_PASSWORD=${KOPIA_SERVER_PASSWORD:-${KOPIA_REPOSITORY_PASSWORD:-}}
+      - KOPIA_SERVER_URL=${KOPIA_SERVER_URL:-https://kopia:51515}
+      # Kopia 0.23: client config (TLS + repository user admin@master)
+      # генерируется entrypoint'ом _core/kopia/entrypoint.sh в ./config и
+      # монтируется сюда read-only.
+      - KOPIA_CONFIG_PATH=${KOPIA_CONFIG_PATH:-/kopia-client/client.config}
       - RESTIC_REPOSITORY=${RESTIC_REPOSITORY:-}
       - RESTIC_PASSWORD=${RESTIC_PASSWORD:-}
       # Уведомления (Apprise + ntfy)
@@ -51,11 +64,18 @@ services:
     volumes:
       - ./master.db:/app/master.db
       - ../../services:/services
+      # Core-раскладка (_core): discovery вычисляет core_root как sibling
+      # services/ (SERVICES_PATH=/services -> /_core, app/core/paths.py).
+      # Без этого маунта _core/master/service.yml не виден и /admin не
+      # генерируется.
+      - ../../_core:/_core:ro
       - ../../_core/caddy:/caddy
       - ../../backups/backups:/backups
       # Скрипты бэкапов (kopia_backup.sh и др.) — путь, который ожидает
       # KopiaBackupManager (app/services/kopia_backup_manager.py)
       - ../../_core/backup/scripts:/app/_core/backup/scripts:ro
+      # Kopia client config (TLS + repository user), создаётся контейнером kopia
+      - ../kopia/config:/kopia-client:ro
       - /var/run/docker.sock:/var/run/docker.sock
     networks:
       - platform

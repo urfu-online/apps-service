@@ -1,10 +1,11 @@
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from typing import List, Optional
 from pydantic import BaseModel
 from datetime import datetime, timezone
 import asyncio
 import logging
 
+from app.core.access import AccessDenied, Principal, get_active_guard
 from app.core.security import get_current_user
 from app.core.database import get_db
 from app.models.deployment import Deployment, DeploymentLog
@@ -12,6 +13,40 @@ from app.models.deployment import Deployment, DeploymentLog
 router = APIRouter()
 
 logger = logging.getLogger(__name__)
+
+
+def _get_service_operations():
+    """Фасад сервисов из app.state (без прямого доступа к адаптерам/каталогу)."""
+    from app.application.service_operations import get_service_operations
+
+    operations = get_service_operations()
+    if operations is None:
+        raise HTTPException(status_code=503, detail="Service operations unavailable")
+    return operations
+
+
+def _resolve_principal(request: Request, current_user) -> Principal:
+    """Principal из middleware или из ответа get_current_user (без секретов)."""
+    state_principal = getattr(getattr(request, "state", None), "principal", None)
+    if isinstance(state_principal, Principal):
+        return state_principal
+    if isinstance(current_user, Principal):
+        return current_user
+    if isinstance(current_user, dict):
+        try:
+            return Principal.from_user_dict(current_user, auth_provider="api")
+        except ValueError:
+            pass
+    username = str(getattr(current_user, "username", "api"))
+    return Principal(user_id=username, username=username, auth_provider="api")
+
+
+def _require_mutation(principal: Principal) -> None:
+    """Проверить право на мутацию (в read_only → 403 до фоновой задачи)."""
+    try:
+        get_active_guard().require_mutation(principal)
+    except AccessDenied as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc.detail)) from exc
 
 # Хранилище фоновых задач — предотвращает GC
 _background_tasks: list[asyncio.Task] = []
@@ -101,23 +136,22 @@ async def get_deployment_logs(
 
 @router.post("/service/{service_id}/deploy", response_model=DeploymentResponse)
 async def start_deployment(
+    http_request: Request,
     service_id: int,
     request: DeployRequest,
     current_user = Depends(get_current_user),
     db = Depends(get_db)
 ):
-    """Запуск нового деплоя"""
-    # Проверяем существование сервиса
-    from app.main import app
-    service_manifest = None
-    for service in app.state.discovery.services.values():
-        if service.id == service_id:
-            service_manifest = service
-            break
-    
+    """Запуск нового деплоя через фасад сервисных операций."""
+    operations = _get_service_operations()
+    principal = _resolve_principal(http_request, current_user)
+    _require_mutation(principal)
+
+    # Проверяем существование сервиса через прикладной фасад
+    service_manifest = operations.get_service_by_id(service_id)
     if not service_manifest:
         raise HTTPException(status_code=404, detail="Service not found")
-    
+
     # Создаем запись о деплое
     deployment = Deployment(
         service_id=service_id,
@@ -127,11 +161,10 @@ async def start_deployment(
     db.add(deployment)
     db.commit()
     db.refresh(deployment)
-    
-    # Запускаем деплой в фоне
-    from app.main import app
+
+    # Запускаем деплой в фоне (principal передаётся для аудита/проверки мутации)
     _create_tracked_task(
-        _execute_deployment(deployment.id, service_manifest, request)
+        _execute_deployment(deployment.id, service_manifest, request, principal)
     )
 
     return deployment
@@ -139,32 +172,41 @@ async def start_deployment(
 
 @router.post("/{deployment_id}/rollback", response_model=DeploymentResponse)
 async def rollback_deployment(
+    http_request: Request,
     deployment_id: int,
     current_user = Depends(get_current_user),
     db = Depends(get_db)
 ):
     """Откат деплоя"""
+    principal = _resolve_principal(http_request, current_user)
+    _require_mutation(principal)
+
     deployment = db.query(Deployment).filter(Deployment.id == deployment_id).first()
     if not deployment:
         raise HTTPException(status_code=404, detail="Deployment not found")
-    
+
     if not deployment.rollback_available:
         raise HTTPException(status_code=400, detail="Rollback not available for this deployment")
-    
+
     # Помечаем деплой как откатываемый
     deployment.status = "rolling_back"
     db.commit()
-    
+
     # Запускаем откат в фоне
     _create_tracked_task(
-        _execute_rollback(deployment.id)
+        _execute_rollback(deployment.id, principal)
     )
-    
+
     return deployment
 
 
-async def _execute_deployment(deployment_id: int, service, request: DeployRequest):
-    """Выполнение деплоя в фоне"""
+async def _execute_deployment(
+    deployment_id: int,
+    service,
+    request: DeployRequest,
+    principal: Principal | None = None,
+):
+    """Выполнение деплоя в фоне через ServiceOperations."""
     from app.main import app
     db = next(get_db())
 
@@ -178,21 +220,33 @@ async def _execute_deployment(deployment_id: int, service, request: DeployReques
         deployment.status = "in_progress"
         db.commit()
 
-        # Выполняем деплой через DockerManager
-        result = await app.state.docker.deploy_service(
-            service,
+        # Выполняем деплой через прикладной фасад (Principal + audit)
+        operations = _get_service_operations()
+        result = await operations.deploy(
+            service.name,
+            principal=principal,
             build=request.build,
-            pull=request.pull
+            pull=request.pull,
         )
+        payload = result.ok if result.is_ok else None
+        if payload is None:
+            reason = (
+                result.error.reason
+                if result.error is not None and result.error.reason
+                else "Service deploy failed"
+            )
+            payload = {"success": False, "message": reason, "logs": []}
+
+        success = bool(payload.get("success", False))
 
         # Обновляем статус
-        deployment.status = "completed" if result.get("success", False) else "failed"
-        deployment.success = result.get("success", False)
+        deployment.status = "completed" if success else "failed"
+        deployment.success = success
         deployment.finished_at = datetime.now(timezone.utc)
-        deployment.rollback_available = result.get("success", False)
+        deployment.rollback_available = success
 
         # Сохраняем логи
-        logs = result.get("logs", "")
+        logs = payload.get("logs", "")
         if logs:
             for log_line in logs:
                 if log_line.strip():  # Пропускаем пустые строки
@@ -209,7 +263,7 @@ async def _execute_deployment(deployment_id: int, service, request: DeployReques
         await app.state.notifier.send_deployment_notification(
             service.name,
             request.version,
-            "success" if result.get("success", False) else "failed",
+            "success" if success else "failed",
             "\n".join(logs[-10:]) if logs else None  # Последние 10 строк логов
         )
 
@@ -241,8 +295,8 @@ async def _execute_deployment(deployment_id: int, service, request: DeployReques
         db.close()
 
 
-async def _execute_rollback(deployment_id: int):
-    """Выполнение отката в фоне"""
+async def _execute_rollback(deployment_id: int, principal: Principal | None = None):
+    """Выполнение отката в фоне через ServiceOperations."""
     from app.main import app
     db = next(get_db())
 
@@ -253,8 +307,9 @@ async def _execute_rollback(deployment_id: int):
             logger.error(f"Deployment {deployment_id} not found for rollback")
             return
 
-        # Получаем сервис
-        service_manifest = app.state.discovery.get_service_by_id(deployment.service_id)
+        # Получаем сервис через прикладной фасад
+        operations = _get_service_operations()
+        service_manifest = operations.get_service_by_id(deployment.service_id)
         if not service_manifest:
             logger.error(f"Service {deployment.service_id} not found for rollback")
             deployment.status = "rollback_failed"
@@ -268,16 +323,22 @@ async def _execute_rollback(deployment_id: int):
 
         # Здесь должна быть логика отката
         # В упрощенной реализации просто перезапускаем предыдущую версию
-        result = await app.state.docker.restart_service(service_manifest)
+        # через фасад (require_mutation + audit service.mutation).
+        result = await operations.restart(
+            service_manifest.name,
+            principal=principal,
+        )
+        payload = result.ok if result.is_ok else None
+        success = bool(payload.get("success", False)) if payload else False
 
         # Обновляем статус
-        deployment.status = "rollback_completed" if result.get("success", False) else "rollback_failed"
+        deployment.status = "rollback_completed" if success else "rollback_failed"
         deployment.finished_at = datetime.now(timezone.utc)
         db.commit()
 
         # Отправляем уведомление
         await app.state.notifier.send(
-            f"🔄 Rollback {'completed' if result.get('success', False) else 'failed'} for {service_manifest.name}"
+            f"🔄 Rollback {'completed' if success else 'failed'} for {service_manifest.name}"
         )
 
     except Exception as e:

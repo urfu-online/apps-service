@@ -22,7 +22,7 @@
         # Rewrite /{{ service.name }}-assets/* -> {{ route.path }}/{{ service.name }}-assets/*
         rewrite @assets {{ route.path }}{uri}
 
-        {% if service.visibility == 'internal' %}
+        {% if service.visibility != 'public' %}
         import internal_only
         {% endif %}
 

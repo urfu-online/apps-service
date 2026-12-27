@@ -2,6 +2,8 @@
 from nicegui import ui
 from typing import List, Optional
 
+from app.application.service_operations import get_service_operations
+from app.core.access import authorized_callback, get_current_principal
 from app.ui.components.base import (
     create_header,
     create_empty_state,
@@ -22,9 +24,8 @@ class ServicesPage:
 
     async def render(self):
         """Рендер страницы сервисов."""
-        from app.main import app
-
-        self.services = list(app.state.discovery.services.values())
+        operations = get_service_operations()
+        self.services = list(operations.list_services()) if operations is not None else []
         self.filtered_services = self.services.copy()
 
         # Заголовок
@@ -40,17 +41,26 @@ class ServicesPage:
                     options=['all', 'public', 'internal'],
                     value='all',
                     label='Видимость',
-                    on_change=lambda _: self._apply_filters()
+                    on_change=authorized_callback(
+                        lambda _: self._apply_filters(),
+                        mutation=False,
+                    ),
                 ).props('outlined dense')
             with ui.column():
                 self.status_filter = ui.select(
                     options=['all', 'running', 'stopped', 'partial'],
                     value='all',
                     label='Статус',
-                    on_change=lambda _: self._apply_filters()
+                    on_change=authorized_callback(
+                        lambda _: self._apply_filters(),
+                        mutation=False,
+                    ),
                 ).props('outlined dense')
-            ui.button('Применить', icon='filter_list', on_click=self._apply_filters) \
-                .props('unelevated')
+            ui.button(
+                'Применить',
+                icon='filter_list',
+                on_click=authorized_callback(self._apply_filters, mutation=False),
+            ).props('unelevated')
 
         # Таблица сервисов
         await self._render_table()
@@ -139,16 +149,31 @@ class ServicesPage:
 
     def _add_table_events(self):
         """Добавление обработчиков событий таблицы."""
-        self.table.on('view', lambda e: ui.navigate.to(f'/services/{e.args["service_name"]}'))
-        self.table.on('restart', lambda e: self._handle_action(e.args["service_name"], 'restart'))
-        self.table.on('toggle', lambda e: self._handle_toggle(e.args))
+        self.table.on(
+            'view',
+            authorized_callback(
+                lambda e: ui.navigate.to(f'/services/{e.args["service_name"]}'),
+                mutation=False,
+            ),
+        )
+        self.table.on(
+            'restart',
+            authorized_callback(
+                lambda e: self._handle_action(e.args["service_name"], 'restart'),
+                mutation=True,
+            ),
+        )
+        self.table.on(
+            'toggle',
+            authorized_callback(lambda e: self._handle_toggle(e.args), mutation=True),
+        )
 
-    def _handle_toggle(self, args: dict):
+    async def _handle_toggle(self, args: dict):
         """Обработка кнопки запуска/остановки."""
         service_name = args["service_name"]
         status = args.get("status", "unknown")
         action = 'deploy' if status != 'running' else 'stop'
-        self._handle_action(service_name, action)
+        await self._handle_action(service_name, action)
 
     def _apply_filters(self):
         """Применение фильтров."""
@@ -182,32 +207,46 @@ class ServicesPage:
             self.table.update()
 
     async def _handle_action(self, service_name: str, action: str):
-        """Обработка действий с сервисом."""
-        from app.main import app
-
-        service = app.state.discovery.get_service(service_name)
-        if not service:
-            ui.notify(f'Сервис {service_name} не найден', type='negative')
+        """Обработка действий с сервисом через прикладной фасад."""
+        operations = get_service_operations()
+        if operations is None:
+            ui.notify('Сервисный фасад недоступен', type='negative')
             return
 
-        actions = {
-            'deploy': ('Запуск', app.state.docker.deploy_service),
-            'restart': ('Перезапуск', app.state.docker.restart_service),
-            'stop': ('Остановка', app.state.docker.stop_service),
+        action_labels = {
+            'deploy': 'Запуск',
+            'restart': 'Перезапуск',
+            'stop': 'Остановка',
         }
-
-        action_label, action_func = actions.get(action, ('Действие', None))
-        if not action_func:
+        action_label = action_labels.get(action)
+        if action_label is None:
             return
 
         ui.notify(f'{action_label} {service_name}...', type='info')
-        result = await action_func(service)
+        principal = get_current_principal()
+        if action == 'deploy':
+            result = await operations.deploy(service_name, principal=principal, build=True, pull=False)
+        elif action == 'restart':
+            result = await operations.restart(service_name, principal=principal)
+        else:
+            result = await operations.stop(service_name, principal=principal)
 
-        if result.get('success'):
+        payload = result.ok if result.is_ok else None
+        success = (
+        bool(payload.get('success')) or bool(payload.get('partial_success'))
+        if isinstance(payload, dict)
+        else False
+    )
+        if success:
             ui.notify(f'{service_name}: {action_label.lower()} успешно', type='positive')
             ui.navigate.reload()
         else:
-            msg = result.get('message', 'Неизвестная ошибка')
+            if result.error is not None and result.error.reason:
+                msg = result.error.reason
+            elif isinstance(payload, dict):
+                msg = payload.get('message', 'Неизвестная ошибка')
+            else:
+                msg = 'Неизвестная ошибка'
             ui.notify(f'Ошибка: {msg}', type='negative')
 
 

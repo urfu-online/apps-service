@@ -5,7 +5,7 @@
     import common_headers
     import logging {{ service.name }} port
 
-    {% if service.visibility == 'internal' %}
+    {% if service.visibility != 'public' %}
     import internal_only
     {% endif %}
     

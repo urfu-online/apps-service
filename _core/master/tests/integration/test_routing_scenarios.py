@@ -16,6 +16,49 @@ from unittest.mock import AsyncMock, patch
 from app.services.discovery import ServiceDiscovery
 from app.services.caddy_manager import CaddyManager
 
+#: Пути шаблонов/фикстур — от файла теста (без абсолютных путей, M11).
+_CORE_TEMPLATES_DIR = Path(__file__).resolve().parents[3] / "caddy" / "templates"
+_SERVICES_FIXTURES_DIR = Path(__file__).resolve().parents[2] / "test-fixtures" / "services"
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _require_integration_inputs() -> None:
+    """Fail fast: без шаблонов Caddy и фикстур сервисов сценарии не выполнимы."""
+    for path, label in (
+        (_CORE_TEMPLATES_DIR, "Шаблоны Caddy"),
+        (_SERVICES_FIXTURES_DIR, "Фикстуры сервисов"),
+    ):
+        if not path.is_dir():
+            pytest.fail(f"{label} не найдены: {path}")
+
+
+class _MockCaddyResponse:
+    """Async-контекст ответа Caddy Admin API /load (без unawaited coroutine)."""
+
+    status = 200
+
+    async def text(self):
+        return '{"result":"ok"}'
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return False
+
+
+class _MockCaddySession:
+    """Async-контекст aiohttp.ClientSession без RuntimeWarning."""
+
+    def post(self, *args, **kwargs):
+        return _MockCaddyResponse()
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return False
+
 
 @pytest.mark.asyncio
 class TestRoutingScenarios:
@@ -93,15 +136,8 @@ class TestRoutingScenarios:
                 discovery = ServiceDiscovery(str(temp_services_dir))
                 services = await discovery.scan_all()
                 
-                # Мокаем Caddy API
-                with patch("aiohttp.ClientSession") as mock_session_class:
-                    mock_session = AsyncMock()
-                    mock_response = AsyncMock()
-                    mock_response.status = 200
-                    mock_response.text = AsyncMock(return_value='{"result":"ok"}')
-                    mock_session.post.return_value.__aenter__ = AsyncMock(return_value=mock_response)
-                    mock_session.post.return_value.__aexit__ = AsyncMock(return_value=None)
-                    mock_session_class.return_value = mock_session
+                # Мокаем Caddy API корректным async-контекстом (без RuntimeWarning)
+                with patch("aiohttp.ClientSession", return_value=_MockCaddySession()):
                     
                     # Создаём директорию для конфигов Caddy
                     config_dir = temp_services_dir / "caddy_configs"
@@ -109,17 +145,8 @@ class TestRoutingScenarios:
                     (config_dir / "conf.d").mkdir(exist_ok=True)
                     (config_dir / "templates").mkdir(exist_ok=True)
                     
-                    # Копируем шаблоны из реальных шаблонов Caddy (гарантированно все есть)
-                    core_templates = Path("/projects/apps-service-opus/_core/caddy/templates")
-                    if core_templates.exists():
-                        import shutil
-                        shutil.copytree(core_templates, config_dir / "templates", dirs_exist_ok=True)
-                    else:
-                        # Fallback: копируем из фикстур
-                        src_templates = Path(__file__).parent.parent / "test-fixtures" / "caddy" / "templates"
-                        if src_templates.exists():
-                            import shutil
-                            shutil.copytree(src_templates, config_dir / "templates", dirs_exist_ok=True)
+                    # Копируем шаблоны Caddy (путь от файла теста; отсутствие — fail fast выше)
+                    shutil.copytree(_CORE_TEMPLATES_DIR, config_dir / "templates", dirs_exist_ok=True)
                     
                     caddy = CaddyManager(str(config_dir))
                     

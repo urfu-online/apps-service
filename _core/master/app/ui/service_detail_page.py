@@ -1,8 +1,8 @@
 """Страница деталей сервиса Platform Manager."""
-import asyncio
-
 from nicegui import ui
 
+from app.application.service_operations import get_service_operations
+from app.core.access import authorized_callback, get_current_principal
 from app.ui.components.base import (
     create_header,
     create_status_chip,
@@ -12,17 +12,19 @@ from app.ui.components.base import (
 
 async def render_service_detail_page(service_name: str):
     """Рендер страницы деталей сервиса."""
-    from app.main import app
-
-    service = app.state.discovery.get_service(service_name)
+    operations = get_service_operations()
+    service = operations.get_service(service_name) if operations is not None else None
 
     create_header(title=f'📦 {service_name}')
 
     if not service:
         with ui.column().classes('w-full px-6 mt-12 items-center'):
             ui.label(f'Сервис {service_name} не найден').classes('text-h6 text-negative')
-            ui.button('К списку', icon='arrow_back', on_click=lambda: ui.navigate.to('/services')) \
-                .props('unelevated').classes('mt-4')
+            ui.button(
+                'К списку',
+                icon='arrow_back',
+                on_click=authorized_callback(lambda: ui.navigate.to('/services'), mutation=False),
+            ).props('unelevated').classes('mt-4')
         return
 
     # Статус + действия
@@ -31,12 +33,30 @@ async def render_service_detail_page(service_name: str):
             create_status_chip(service.status)
             ui.label(service.display_name or service.name).classes('text-h6')
             ui.space()
-            ui.button('Запустить', icon='play_arrow', on_click=lambda: _run_action(service.name, 'deploy')) \
-                .props('outline color=positive')
-            ui.button('Перезапустить', icon='refresh', on_click=lambda: _run_action(service.name, 'restart')) \
-                .props('outline')
-            ui.button('Остановить', icon='stop', on_click=lambda: _run_action(service.name, 'stop')) \
-                .props('outline color=negative')
+            ui.button(
+                'Запустить',
+                icon='play_arrow',
+                on_click=authorized_callback(
+                    lambda: _run_action(service.name, 'deploy'),
+                    mutation=True,
+                ),
+            ).props('outline color=positive')
+            ui.button(
+                'Перезапустить',
+                icon='refresh',
+                on_click=authorized_callback(
+                    lambda: _run_action(service.name, 'restart'),
+                    mutation=True,
+                ),
+            ).props('outline')
+            ui.button(
+                'Остановить',
+                icon='stop',
+                on_click=authorized_callback(
+                    lambda: _run_action(service.name, 'stop'),
+                    mutation=True,
+                ),
+            ).props('outline color=negative')
 
     # Информация о сервисе
     with ui.card().classes('w-full px-6 mt-4').props('flat bordered'):
@@ -68,10 +88,16 @@ async def render_service_detail_page(service_name: str):
 
     # Быстрые переходы
     with ui.row().classes('w-full px-6 mt-4 gap-2'):
-        ui.button('Логи сервиса', icon='description', on_click=lambda: ui.navigate.to('/logs')) \
-            .props('flat dense')
-        ui.button('Бэкапы', icon='backup', on_click=lambda: ui.navigate.to('/backups')) \
-            .props('flat dense')
+        ui.button(
+            'Логи сервиса',
+            icon='description',
+            on_click=authorized_callback(lambda: ui.navigate.to('/logs'), mutation=False),
+        ).props('flat dense')
+        ui.button(
+            'Бэкапы',
+            icon='backup',
+            on_click=authorized_callback(lambda: ui.navigate.to('/backups'), mutation=False),
+        ).props('flat dense')
 
 
 def _info_row(label: str, value: str) -> None:
@@ -82,29 +108,44 @@ def _info_row(label: str, value: str) -> None:
 
 
 async def _run_action(service_name: str, action: str):
-    """Выполнение действия с сервисом (аналогично действиям в таблицах)."""
-    from app.main import app
-
-    service = app.state.discovery.get_service(service_name)
-    if not service:
-        ui.notify(f'Сервис {service_name} не найден', type='negative')
+    """Выполнение действия с сервисом через прикладной фасад."""
+    operations = get_service_operations()
+    if operations is None:
+        ui.notify('Сервисный фасад недоступен', type='negative')
         return
 
-    actions = {
-        'deploy': ('Запуск', app.state.docker.deploy_service),
-        'restart': ('Перезапуск', app.state.docker.restart_service),
-        'stop': ('Остановка', app.state.docker.stop_service),
+    action_labels = {
+        'deploy': 'Запуск',
+        'restart': 'Перезапуск',
+        'stop': 'Остановка',
     }
-
-    action_label, action_func = actions.get(action, ('Действие', None))
-    if not action_func:
+    action_label = action_labels.get(action)
+    if action_label is None:
         return
 
     ui.notify(f'{action_label} {service_name}...', type='info')
-    result = await action_func(service)
+    principal = get_current_principal()
+    if action == 'deploy':
+        result = await operations.deploy(service_name, principal=principal, build=True, pull=False)
+    elif action == 'restart':
+        result = await operations.restart(service_name, principal=principal)
+    else:
+        result = await operations.stop(service_name, principal=principal)
 
-    if result.get('success'):
+    payload = result.ok if result.is_ok else None
+    success = (
+        bool(payload.get('success')) or bool(payload.get('partial_success'))
+        if isinstance(payload, dict)
+        else False
+    )
+    if success:
         ui.notify(f'{service_name}: {action_label.lower()} успешно', type='positive')
         ui.navigate.reload()
     else:
-        ui.notify(f'Ошибка: {result.get("message", "Неизвестная ошибка")}', type='negative')
+        if result.error is not None and result.error.reason:
+            msg = result.error.reason
+        elif isinstance(payload, dict):
+            msg = payload.get('message', 'Неизвестная ошибка')
+        else:
+            msg = 'Неизвестная ошибка'
+        ui.notify(f'Ошибка: {msg}', type='negative')

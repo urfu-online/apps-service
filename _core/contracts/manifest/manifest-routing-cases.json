@@ -1,0 +1,831 @@
+{
+  "schema_version": 1,
+  "schema": "manifest-routing.schema.json",
+  "cases": [
+    {
+      "id": "valid-domain",
+      "category": "valid",
+      "layout_visibility": "public",
+      "service_name": "support",
+      "yaml": "name: support\nvisibility: public\nrouting:\n  - type: domain\n    domain: help.example.com\n    internal_port: 3000\n    container_name: support-web\n",
+      "expected": {
+        "visibility": "public",
+        "routing_none": false,
+        "routing_present": true,
+        "routing": [
+          {
+            "type": "domain",
+            "domain": "help.example.com",
+            "base_domain": null,
+            "path": null,
+            "port": null,
+            "strip_prefix": true,
+            "internal_port": 3000,
+            "container_name": "support-web"
+          }
+        ],
+        "diagnostic_codes": []
+      }
+    },
+    {
+      "id": "valid-all-types",
+      "category": "valid",
+      "layout_visibility": "public",
+      "service_name": "portal",
+      "yaml": "name: portal\nvisibility: public\nrouting:\n  - type: subfolder\n    base_domain: apps.example.com\n    path: /portal\n    internal_port: 8080\n    container_name: portal-web\n  - type: port\n    port: 9090\n  - type: auto_subdomain\n    base_domain: apps.example.com\n    internal_port: 8000\n    container_name: portal-auto\n  - type: domain\n    domain: portal.example.com\n    container_name: portal-web\n  - type: path\n    domain: portal.example.com\n    path: /api\n    internal_port: 8081\n    container_name: portal-api\n",
+      "expected": {
+        "visibility": "public",
+        "routing_none": false,
+        "routing_present": true,
+        "routing": [
+          {
+            "type": "subfolder",
+            "domain": null,
+            "base_domain": "apps.example.com",
+            "path": "/portal",
+            "port": null,
+            "strip_prefix": true,
+            "internal_port": 8080,
+            "container_name": "portal-web"
+          },
+          {
+            "type": "port",
+            "domain": null,
+            "base_domain": null,
+            "path": null,
+            "port": 9090,
+            "strip_prefix": true,
+            "internal_port": 8000,
+            "container_name": null
+          },
+          {
+            "type": "auto_subdomain",
+            "domain": null,
+            "base_domain": "apps.example.com",
+            "path": null,
+            "port": null,
+            "strip_prefix": true,
+            "internal_port": 8000,
+            "container_name": "portal-auto"
+          },
+          {
+            "type": "domain",
+            "domain": "portal.example.com",
+            "base_domain": null,
+            "path": null,
+            "port": null,
+            "strip_prefix": true,
+            "internal_port": 8000,
+            "container_name": "portal-web"
+          },
+          {
+            "type": "path",
+            "domain": "portal.example.com",
+            "base_domain": null,
+            "path": "/api",
+            "port": null,
+            "strip_prefix": true,
+            "internal_port": 8081,
+            "container_name": "portal-api"
+          }
+        ],
+        "diagnostic_codes": []
+      }
+    },
+    {
+      "id": "valid-env-placeholder",
+      "category": "valid",
+      "layout_visibility": "public",
+      "service_name": "envsvc",
+      "yaml": "name: envsvc\nvisibility: public\nrouting:\n  - type: subfolder\n    base_domain: ${APPS_DOMAIN:-apps.example.com}\n    path: /envsvc\n    container_name: envsvc-web\n",
+      "expected": {
+        "visibility": "public",
+        "routing_none": false,
+        "routing_present": true,
+        "routing": [
+          {
+            "type": "subfolder",
+            "domain": null,
+            "base_domain": "${APPS_DOMAIN:-apps.example.com}",
+            "path": "/envsvc",
+            "port": null,
+            "strip_prefix": true,
+            "internal_port": 8000,
+            "container_name": "envsvc-web"
+          }
+        ],
+        "diagnostic_codes": []
+      }
+    },
+    {
+      "id": "invalid-path-no-domain",
+      "category": "invalid",
+      "layout_visibility": "public",
+      "service_name": "badpath",
+      "yaml": "name: badpath\nvisibility: public\nrouting:\n  - type: domain\n    domain: bad.example.com\n    container_name: bad-web\n  - type: path\n    path: /p\n    container_name: bad-p\n",
+      "expected": {
+        "visibility": "public",
+        "routing_none": false,
+        "routing_present": true,
+        "routing": [
+          {
+            "type": "domain",
+            "domain": "bad.example.com",
+            "base_domain": null,
+            "path": null,
+            "port": null,
+            "strip_prefix": true,
+            "internal_port": 8000,
+            "container_name": "bad-web"
+          }
+        ],
+        "diagnostic_codes": [
+          "manifest/routing-entry"
+        ]
+      }
+    },
+    {
+      "id": "invalid-path-orphan-domain",
+      "category": "invalid",
+      "layout_visibility": "public",
+      "service_name": "badpath",
+      "yaml": "name: badpath\nvisibility: public\nrouting:\n  - type: domain\n    domain: a.example.com\n    container_name: a-web\n  - type: path\n    domain: b.example.com\n    path: /p\n    container_name: b-p\n",
+      "expected": {
+        "visibility": "public",
+        "routing_none": false,
+        "routing_present": true,
+        "routing": [
+          {
+            "type": "domain",
+            "domain": "a.example.com",
+            "base_domain": null,
+            "path": null,
+            "port": null,
+            "strip_prefix": true,
+            "internal_port": 8000,
+            "container_name": "a-web"
+          }
+        ],
+        "diagnostic_codes": [
+          "manifest/routing-entry"
+        ]
+      }
+    },
+    {
+      "id": "invalid-path-bad-format",
+      "category": "invalid",
+      "layout_visibility": "public",
+      "service_name": "badpath",
+      "yaml": "name: badpath\nvisibility: public\nrouting:\n  - type: domain\n    domain: x.example.com\n    container_name: x-web\n  - type: path\n    domain: x.example.com\n    path: /p/\n    container_name: x-p\n",
+      "expected": {
+        "visibility": "public",
+        "routing_none": false,
+        "routing_present": true,
+        "routing": [
+          {
+            "type": "domain",
+            "domain": "x.example.com",
+            "base_domain": null,
+            "path": null,
+            "port": null,
+            "strip_prefix": true,
+            "internal_port": 8000,
+            "container_name": "x-web"
+          }
+        ],
+        "diagnostic_codes": [
+          "manifest/routing-entry"
+        ]
+      }
+    },
+    {
+      "id": "invalid-duplicates",
+      "category": "invalid",
+      "layout_visibility": "public",
+      "service_name": "dups",
+      "yaml": "name: dups\nvisibility: public\nrouting:\n  - type: domain\n    domain: d.example.com\n    container_name: d-web\n  - type: domain\n    domain: d.example.com\n    container_name: d-web-2\n  - type: subfolder\n    base_domain: apps.example.com\n    path: /dups\n    container_name: dups-web\n  - type: subfolder\n    base_domain: apps.example.com\n    path: /dups\n    container_name: dups-web-2\n  - type: path\n    domain: d.example.com\n    path: /x\n    container_name: d-x\n  - type: path\n    domain: d.example.com\n    path: /x\n    container_name: d-x2\n",
+      "expected": {
+        "visibility": "public",
+        "routing_none": false,
+        "routing_present": true,
+        "routing": [
+          {
+            "type": "domain",
+            "domain": "d.example.com",
+            "base_domain": null,
+            "path": null,
+            "port": null,
+            "strip_prefix": true,
+            "internal_port": 8000,
+            "container_name": "d-web"
+          },
+          {
+            "type": "subfolder",
+            "domain": null,
+            "base_domain": "apps.example.com",
+            "path": "/dups",
+            "port": null,
+            "strip_prefix": true,
+            "internal_port": 8000,
+            "container_name": "dups-web"
+          },
+          {
+            "type": "path",
+            "domain": "d.example.com",
+            "base_domain": null,
+            "path": "/x",
+            "port": null,
+            "strip_prefix": true,
+            "internal_port": 8000,
+            "container_name": "d-x"
+          }
+        ],
+        "diagnostic_codes": [
+          "manifest/routing-entry",
+          "manifest/routing-entry",
+          "manifest/routing-entry"
+        ]
+      }
+    },
+    {
+      "id": "invalid-missing-required",
+      "category": "invalid",
+      "layout_visibility": "public",
+      "service_name": "missing",
+      "yaml": "name: missing\nvisibility: public\nrouting:\n  - type: domain\n    container_name: m-web\n  - type: subfolder\n    path: /m\n    container_name: m-sub\n  - type: port\n    container_name: m-port\n",
+      "expected": {
+        "visibility": "public",
+        "routing_none": false,
+        "routing_present": true,
+        "routing": [],
+        "diagnostic_codes": [
+          "manifest/routing-entry",
+          "manifest/routing-entry",
+          "manifest/routing-entry"
+        ]
+      }
+    },
+    {
+      "id": "invalid-field-types",
+      "category": "invalid",
+      "layout_visibility": "public",
+      "service_name": "badtypes",
+      "yaml": "name: badtypes\nvisibility: public\nrouting:\n  - type: domain\n    domain: ok.example.com\n    container_name: ok-web\n  - type: port\n    port: abc\n  - type: domain\n    domain: 7\n",
+      "expected": {
+        "visibility": "public",
+        "routing_none": false,
+        "routing_present": true,
+        "routing": [
+          {
+            "type": "domain",
+            "domain": "ok.example.com",
+            "base_domain": null,
+            "path": null,
+            "port": null,
+            "strip_prefix": true,
+            "internal_port": 8000,
+            "container_name": "ok-web"
+          }
+        ],
+        "diagnostic_codes": [
+          "manifest/routing-entry",
+          "manifest/routing-entry"
+        ]
+      }
+    },
+    {
+      "id": "legacy-auto-subdomain-true",
+      "category": "legacy",
+      "layout_visibility": "public",
+      "service_name": "legacy-auto",
+      "yaml": "name: legacy-auto\nvisibility: public\nrouting:\n  - auto_subdomain: true\n    auto_subdomain_base: legacy.example.com\n    container_name: legacy-auto\n",
+      "expected": {
+        "visibility": "public",
+        "routing_none": false,
+        "routing_present": true,
+        "routing": [
+          {
+            "type": "auto_subdomain",
+            "domain": null,
+            "base_domain": "legacy.example.com",
+            "path": null,
+            "port": null,
+            "strip_prefix": true,
+            "internal_port": 8000,
+            "container_name": "legacy-auto"
+          }
+        ],
+        "diagnostic_codes": []
+      }
+    },
+    {
+      "id": "legacy-auto-subdomain-false",
+      "category": "legacy",
+      "layout_visibility": "public",
+      "service_name": "legacy-false",
+      "yaml": "name: legacy-false\nvisibility: public\nrouting:\n  - auto_subdomain: false\n    base_domain: ignored.example.com\n  - type: domain\n    domain: ok.example.com\n    container_name: ok-web\n",
+      "expected": {
+        "visibility": "public",
+        "routing_none": false,
+        "routing_present": true,
+        "routing": [
+          {
+            "type": "domain",
+            "domain": "ok.example.com",
+            "base_domain": null,
+            "path": null,
+            "port": null,
+            "strip_prefix": true,
+            "internal_port": 8000,
+            "container_name": "ok-web"
+          }
+        ],
+        "diagnostic_codes": [
+          "manifest/legacy-auto-subdomain-false"
+        ]
+      }
+    },
+    {
+      "id": "legacy-explicit-type-ignored",
+      "category": "legacy",
+      "layout_visibility": "public",
+      "service_name": "legacy-explicit",
+      "yaml": "name: legacy-explicit\nvisibility: public\nrouting:\n  - type: domain\n    domain: explicit.example.com\n    auto_subdomain: true\n    auto_subdomain_base: ignored.example.com\n    container_name: explicit-web\n",
+      "expected": {
+        "visibility": "public",
+        "routing_none": false,
+        "routing_present": true,
+        "routing": [
+          {
+            "type": "domain",
+            "domain": "explicit.example.com",
+            "base_domain": null,
+            "path": null,
+            "port": null,
+            "strip_prefix": true,
+            "internal_port": 8000,
+            "container_name": "explicit-web"
+          }
+        ],
+        "diagnostic_codes": [
+          "manifest/legacy-field-ignored"
+        ]
+      }
+    },
+    {
+      "id": "legacy-auto-equals-canonical",
+      "category": "legacy",
+      "layout_visibility": "public",
+      "service_name": "canonical-auto",
+      "yaml": "name: canonical-auto\nvisibility: public\nrouting:\n  - type: auto_subdomain\n    auto_subdomain: true\n    base_domain: canonical.example.com\n    container_name: canonical-auto\n",
+      "expected": {
+        "visibility": "public",
+        "routing_none": false,
+        "routing_present": true,
+        "routing": [
+          {
+            "type": "auto_subdomain",
+            "domain": null,
+            "base_domain": "canonical.example.com",
+            "path": null,
+            "port": null,
+            "strip_prefix": true,
+            "internal_port": 8000,
+            "container_name": "canonical-auto"
+          }
+        ],
+        "diagnostic_codes": []
+      }
+    },
+    {
+      "id": "legacy-auto-base-alias",
+      "category": "legacy",
+      "layout_visibility": "public",
+      "service_name": "alias-auto",
+      "yaml": "name: alias-auto\nvisibility: public\nrouting:\n  - type: auto_subdomain\n    auto_subdomain_base: alias.example.com\n    container_name: alias-auto\n",
+      "expected": {
+        "visibility": "public",
+        "routing_none": false,
+        "routing_present": true,
+        "routing": [
+          {
+            "type": "auto_subdomain",
+            "domain": null,
+            "base_domain": "alias.example.com",
+            "path": null,
+            "port": null,
+            "strip_prefix": true,
+            "internal_port": 8000,
+            "container_name": "alias-auto"
+          }
+        ],
+        "diagnostic_codes": []
+      }
+    },
+    {
+      "id": "unknown-type-future-legacy-flag",
+      "category": "unknown-type",
+      "layout_visibility": "public",
+      "service_name": "future-svc",
+      "yaml": "name: future-svc\nvisibility: public\nrouting:\n  - type: domain\n    domain: future.example.com\n    container_name: future-web\n  - type: future\n    auto_subdomain: true\n    base_domain: apps.urfu.online\n",
+      "expected": {
+        "visibility": "public",
+        "routing_none": false,
+        "routing_present": true,
+        "routing": [
+          {
+            "type": "domain",
+            "domain": "future.example.com",
+            "base_domain": null,
+            "path": null,
+            "port": null,
+            "strip_prefix": true,
+            "internal_port": 8000,
+            "container_name": "future-web"
+          }
+        ],
+        "diagnostic_codes": [
+          "manifest/unknown-route-type"
+        ]
+      }
+    },
+    {
+      "id": "unknown-type-no-type",
+      "category": "unknown-type",
+      "layout_visibility": "public",
+      "service_name": "no-type-svc",
+      "yaml": "name: no-type-svc\nvisibility: public\nrouting:\n  - domain: x.example.com\n    container_name: x-web\n",
+      "expected": {
+        "visibility": "public",
+        "routing_none": false,
+        "routing_present": true,
+        "routing": [],
+        "diagnostic_codes": [
+          "manifest/unknown-route-type"
+        ]
+      }
+    },
+    {
+      "id": "internal-path-layout-internal",
+      "category": "internal+path",
+      "layout_visibility": "internal",
+      "service_name": "bridge-svc",
+      "yaml": "name: bridge-svc\nvisibility: public\nrouting:\n  - type: domain\n    domain: internal.example.com\n    internal_port: 3000\n    container_name: internal-web\n  - type: path\n    domain: internal.example.com\n    path: /bridge\n    internal_port: 8080\n    container_name: internal-bridge\n",
+      "expected": {
+        "visibility": "internal",
+        "routing_none": false,
+        "routing_present": true,
+        "routing": [
+          {
+            "type": "domain",
+            "domain": "internal.example.com",
+            "base_domain": null,
+            "path": null,
+            "port": null,
+            "strip_prefix": true,
+            "internal_port": 3000,
+            "container_name": "internal-web"
+          }
+        ],
+        "diagnostic_codes": [
+          "manifest/path-for-internal",
+          "manifest/visibility-dir"
+        ]
+      }
+    },
+    {
+      "id": "internal-path-layout-core",
+      "category": "internal+path",
+      "layout_visibility": "core",
+      "service_name": "core-svc",
+      "yaml": "name: core-svc\nvisibility: internal\nrouting:\n  - type: domain\n    domain: core.example.com\n    internal_port: 3000\n    container_name: core-web\n  - type: path\n    domain: core.example.com\n    path: /bridge\n    internal_port: 8080\n    container_name: core-bridge\n",
+      "expected": {
+        "visibility": "core",
+        "routing_none": false,
+        "routing_present": true,
+        "routing": [
+          {
+            "type": "domain",
+            "domain": "core.example.com",
+            "base_domain": null,
+            "path": null,
+            "port": null,
+            "strip_prefix": true,
+            "internal_port": 3000,
+            "container_name": "core-web"
+          }
+        ],
+        "diagnostic_codes": [
+          "manifest/path-for-internal"
+        ]
+      }
+    },
+    {
+      "id": "visibility-mismatch-public-layout-internal-yaml",
+      "category": "visibility-mismatch",
+      "layout_visibility": "public",
+      "service_name": "bridge-svc",
+      "yaml": "name: bridge-svc\nvisibility: internal\nrouting:\n  - type: domain\n    domain: public.example.com\n    internal_port: 3000\n    container_name: public-web\n  - type: path\n    domain: public.example.com\n    path: /bridge\n    internal_port: 8080\n    container_name: public-bridge\n",
+      "expected": {
+        "visibility": "public",
+        "routing_none": false,
+        "routing_present": true,
+        "routing": [
+          {
+            "type": "domain",
+            "domain": "public.example.com",
+            "base_domain": null,
+            "path": null,
+            "port": null,
+            "strip_prefix": true,
+            "internal_port": 3000,
+            "container_name": "public-web"
+          },
+          {
+            "type": "path",
+            "domain": "public.example.com",
+            "base_domain": null,
+            "path": "/bridge",
+            "port": null,
+            "strip_prefix": true,
+            "internal_port": 8080,
+            "container_name": "public-bridge"
+          }
+        ],
+        "diagnostic_codes": [
+          "manifest/visibility-dir"
+        ]
+      }
+    },
+    {
+      "id": "routing-none",
+      "category": "routing-none",
+      "layout_visibility": "internal",
+      "service_name": "imap-proxy",
+      "yaml": "name: imap-proxy\nvisibility: internal\nrouting: none\n",
+      "expected": {
+        "visibility": "internal",
+        "routing_none": true,
+        "routing_present": true,
+        "routing": [],
+        "diagnostic_codes": [
+          "manifest/routing"
+        ]
+      }
+    },
+    {
+      "id": "routing-forgotten",
+      "category": "routing-none",
+      "layout_visibility": "public",
+      "service_name": "legacy",
+      "yaml": "name: legacy\nvisibility: public\n",
+      "expected": {
+        "visibility": "public",
+        "routing_none": false,
+        "routing_present": false,
+        "routing": [],
+        "diagnostic_codes": [
+          "manifest/routing"
+        ]
+      }
+    },
+    {
+      "id": "routing-empty-list",
+      "category": "routing-none",
+      "layout_visibility": "public",
+      "service_name": "empty-routing",
+      "yaml": "name: empty-routing\nvisibility: public\nrouting: []\n",
+      "expected": {
+        "visibility": "public",
+        "routing_none": false,
+        "routing_present": true,
+        "routing": [],
+        "diagnostic_codes": [
+          "manifest/routing"
+        ]
+      }
+    },
+    {
+      "id": "path-shadow",
+      "category": "path-shadow",
+      "layout_visibility": "public",
+      "service_name": "shadow",
+      "yaml": "name: shadow\nvisibility: public\nrouting:\n  - type: domain\n    domain: shadow.example.com\n    container_name: shadow-web\n  - type: path\n    domain: shadow.example.com\n    path: /api\n    container_name: shadow-web-api\n  - type: path\n    domain: shadow.example.com\n    path: /api/v2\n    container_name: shadow-web-api-v2\n",
+      "expected": {
+        "visibility": "public",
+        "routing_none": false,
+        "routing_present": true,
+        "routing": [
+          {
+            "type": "domain",
+            "domain": "shadow.example.com",
+            "base_domain": null,
+            "path": null,
+            "port": null,
+            "strip_prefix": true,
+            "internal_port": 8000,
+            "container_name": "shadow-web"
+          },
+          {
+            "type": "path",
+            "domain": "shadow.example.com",
+            "base_domain": null,
+            "path": "/api",
+            "port": null,
+            "strip_prefix": true,
+            "internal_port": 8000,
+            "container_name": "shadow-web-api"
+          },
+          {
+            "type": "path",
+            "domain": "shadow.example.com",
+            "base_domain": null,
+            "path": "/api/v2",
+            "port": null,
+            "strip_prefix": true,
+            "internal_port": 8000,
+            "container_name": "shadow-web-api-v2"
+          }
+        ],
+        "diagnostic_codes": [
+          "manifest/path-shadow"
+        ]
+      }
+    },
+    {
+      "id": "auto-subdomain-unused-fields",
+      "category": "valid",
+      "layout_visibility": "public",
+      "service_name": "auto-fields",
+      "yaml": "name: auto-fields\nvisibility: public\nrouting:\n  - type: auto_subdomain\n    base_domain: apps.example.com\n    domain: ignored.example.com\n    path: /ignored\n    container_name: auto-fields-web\n",
+      "expected": {
+        "visibility": "public",
+        "routing_none": false,
+        "routing_present": true,
+        "routing": [
+          {
+            "type": "auto_subdomain",
+            "domain": null,
+            "base_domain": "apps.example.com",
+            "path": null,
+            "port": null,
+            "strip_prefix": true,
+            "internal_port": 8000,
+            "container_name": "auto-fields-web"
+          }
+        ],
+        "diagnostic_codes": [
+          "manifest/routing-entry"
+        ]
+      }
+    },
+    {
+      "id": "invalid-name-regex",
+      "category": "invalid-name",
+      "layout_visibility": "public",
+      "service_name": "bad-name",
+      "yaml": "name: Bad/Name..x\nvisibility: public\n",
+      "expected": {
+        "visibility": "public",
+        "routing_none": false,
+        "routing_present": false,
+        "routing": [],
+        "diagnostic_codes": [
+          "manifest/invalid-name"
+        ],
+        "issue_code": "invalid-name"
+      }
+    },
+    {
+      "id": "missing-visibility",
+      "category": "missing-visibility",
+      "layout_visibility": "public",
+      "service_name": "svc",
+      "yaml": "name: svc\n",
+      "expected": {
+        "visibility": "public",
+        "routing_none": false,
+        "routing_present": false,
+        "routing": [],
+        "diagnostic_codes": [
+          "manifest/invalid-visibility"
+        ],
+        "issue_code": "invalid-visibility"
+      }
+    },
+    {
+      "id": "invalid-visibility-value",
+      "category": "invalid-visibility",
+      "layout_visibility": "internal",
+      "service_name": "svc",
+      "yaml": "name: svc\nvisibility: everywhere\n",
+      "expected": {
+        "visibility": "internal",
+        "routing_none": false,
+        "routing_present": false,
+        "routing": [],
+        "diagnostic_codes": [
+          "manifest/invalid-visibility"
+        ],
+        "issue_code": "invalid-visibility"
+      }
+    },
+    {
+      "id": "container-name-missing-non-port",
+      "category": "container-name",
+      "layout_visibility": "public",
+      "service_name": "svc",
+      "yaml": "name: svc\nvisibility: public\nrouting:\n  - type: domain\n    domain: d.example.com\n  - type: subfolder\n    base_domain: apps.example.com\n    path: /svc\n  - type: auto_subdomain\n    base_domain: apps.example.com\n  - type: path\n    domain: d.example.com\n    path: /p\n  - type: port\n    port: 9090\n",
+      "expected": {
+        "visibility": "public",
+        "routing_none": false,
+        "routing_present": true,
+        "routing": [
+          {
+            "type": "domain",
+            "domain": "d.example.com",
+            "base_domain": null,
+            "path": null,
+            "port": null,
+            "strip_prefix": true,
+            "internal_port": 8000,
+            "container_name": null
+          },
+          {
+            "type": "subfolder",
+            "domain": null,
+            "base_domain": "apps.example.com",
+            "path": "/svc",
+            "port": null,
+            "strip_prefix": true,
+            "internal_port": 8000,
+            "container_name": null
+          },
+          {
+            "type": "auto_subdomain",
+            "domain": null,
+            "base_domain": "apps.example.com",
+            "path": null,
+            "port": null,
+            "strip_prefix": true,
+            "internal_port": 8000,
+            "container_name": null
+          },
+          {
+            "type": "path",
+            "domain": "d.example.com",
+            "base_domain": null,
+            "path": "/p",
+            "port": null,
+            "strip_prefix": true,
+            "internal_port": 8000,
+            "container_name": null
+          },
+          {
+            "type": "port",
+            "domain": null,
+            "base_domain": null,
+            "path": null,
+            "port": 9090,
+            "strip_prefix": true,
+            "internal_port": 8000,
+            "container_name": null
+          }
+        ],
+        "diagnostic_codes": [
+          "manifest/routing-entry",
+          "manifest/routing-entry",
+          "manifest/routing-entry",
+          "manifest/routing-entry"
+        ]
+      }
+    },
+    {
+      "id": "health-endpoint-not-path",
+      "category": "health-endpoint",
+      "layout_visibility": "public",
+      "service_name": "svc",
+      "yaml": "name: svc\nvisibility: public\nrouting:\n  - type: domain\n    domain: d.example.com\n    container_name: d-web\nhealth:\n  endpoint: health\n",
+      "expected": {
+        "visibility": "public",
+        "routing_none": false,
+        "routing_present": true,
+        "routing": [
+          {
+            "type": "domain",
+            "domain": "d.example.com",
+            "base_domain": null,
+            "path": null,
+            "port": null,
+            "strip_prefix": true,
+            "internal_port": 8000,
+            "container_name": "d-web"
+          }
+        ],
+        "diagnostic_codes": [
+          "manifest/health-endpoint"
+        ]
+      }
+    }
+  ]
+}

@@ -1,0 +1,167 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://apps-service-opus/contracts/manifest/manifest-routing.schema.json",
+  "title": "service.yml — канонический manifest/routing контракт (ADR-008 §1–§4)",
+  "description": "Нормативная схема service.yml и routing-записей, общая для Master (_core/master/app/services/routing_contract.py) и platform-cli (_core/platform-cli/apps_platform/core/manifest_contract.py). Изменение закрытого enum типов, cross-field правил или диагностических кодов требует одновременного обновления schema, manifest-routing-cases.json, Приложения B спеки и ADR-008 (spec-gate).",
+  "type": "object",
+  "required": ["name", "visibility"],
+  "properties": {
+    "name": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,62}$",
+      "description": "Имя сервиса; должно совпадать с именем каталога (расхождение — finding manifest/name-mismatch / invalid-name)."
+    },
+    "display_name": {"type": ["string", "null"]},
+    "version": {"type": "string", "default": "1.0.0"},
+    "description": {"type": "string", "default": ""},
+    "type": {"type": "string", "default": "docker-compose"},
+    "visibility": {
+      "enum": ["public", "internal", "core"],
+      "description": "Декларация видимости; effective visibility определяется раскладкой каталога (services/public|internal, _core). Для _core internal — internal-эквивалент. Расхождение — diagnostic manifest/visibility-dir."
+    },
+    "tags": {"type": "array", "items": {"type": "string"}},
+    "health": {
+      "type": "object",
+      "properties": {
+        "enabled": {"type": "boolean", "default": true},
+        "endpoint": {"type": "string", "pattern": "^/"},
+        "interval": {"type": "string"},
+        "timeout": {"type": "string"},
+        "retries": {"type": "integer"}
+      }
+    },
+    "backup": {
+      "type": "object",
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "schedule": {"type": "string"},
+        "retention_days": {"type": "integer", "minimum": 1, "maximum": 3650},
+        "paths": {"type": "array", "items": {"type": "string"}},
+        "databases": {"type": "array", "items": {"type": "string"}},
+        "storage_type": {"type": "string"},
+        "s3_endpoint": {"type": "string"},
+        "s3_bucket": {"type": "string"}
+      }
+    },
+    "routing": {
+      "description": "Три состояния: поле отсутствует/пусто → warning manifest/routing (забытое поле); строка 'none' → валидный порт-сервис (note manifest/routing); список записей routing.",
+      "oneOf": [
+        {"const": "none"},
+        {
+          "type": "array",
+          "items": {"$ref": "#/$defs/routingEntry"}
+        }
+      ]
+    }
+  },
+  "$defs": {
+    "routingEntry": {
+      "type": "object",
+      "required": ["type"],
+      "properties": {
+        "type": {
+          "enum": ["domain", "subfolder", "port", "path", "auto_subdomain"],
+          "description": "Закрытый enum типов маршрута (каноническая форма auto_subdomain — отдельный тип)."
+        },
+        "domain": {
+          "type": ["string", "null"],
+          "description": "Для domain/path: непустой домен; допускается ${VAR}/${VAR:-default}. Для auto_subdomain не используется (warning)."
+        },
+        "base_domain": {
+          "type": ["string", "null"],
+          "description": "Для subfolder/auto_subdomain: непустой/placeholder домен; для auto_subdomain default apps.urfu.online."
+        },
+        "path": {
+          "type": ["string", "null"],
+          "description": "Для subfolder/path: начинается с '/', не заканчивается '/'; subfolder default /<name>; для auto_subdomain не используется (warning)."
+        },
+        "port": {
+          "type": ["integer", "null"],
+          "minimum": 1,
+          "maximum": 65535,
+          "description": "Для port: внешний порт 1..65535."
+        },
+        "strip_prefix": {"type": "boolean", "default": true},
+        "internal_port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535,
+          "default": 8000,
+          "description": "Порт контейнера, на который проксирует Caddy."
+        },
+        "container_name": {
+          "type": ["string", "null"],
+          "description": "Имя контейнера-бэкенда; для domain/subfolder/path/auto_subdomain обязателен в манифесте (finding manifest/routing-entry), для port опционален (fallback host.docker.internal)."
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "x-contract": {
+    "schema_version": 1,
+    "name_pattern": "^[a-z0-9][a-z0-9_-]{0,62}$",
+    "visibility_values": ["public", "internal", "core"],
+    "route_types": ["domain", "subfolder", "port", "path", "auto_subdomain"],
+    "defaults": {
+      "auto_subdomain_base_domain": "apps.urfu.online",
+      "internal_port": 8000,
+      "strip_prefix": true,
+      "subfolder_path": "/<service.name>"
+    },
+    "effective_visibility": {
+      "services/public/<name>": "public",
+      "services/internal/<name>": "internal",
+      "_core/<name>": "core (internal-эквивалент)"
+    },
+    "legacy_normalization": [
+      {
+        "input": "запись без type + auto_subdomain: true",
+        "result": "каноническая type: auto_subdomain; auto_subdomain_base → base_domain (если base_domain не задан)"
+      },
+      {
+        "input": "запись без type + auto_subdomain: false",
+        "result": "запись отбрасывается, warning manifest/legacy-auto-subdomain-false"
+      },
+      {
+        "input": "явный type + legacy-поля auto_subdomain/auto_subdomain_base",
+        "result": "тип не меняется; legacy-поля игнорируются, warning manifest/legacy-field-ignored; для type: auto_subdomain без base_domain auto_subdomain_base — допустимый alias"
+      },
+      {
+        "input": "type: future + auto_subdomain: true",
+        "result": "неизвестный type → warning manifest/unknown-route-type + skip записи, манифест не падает"
+      },
+      {
+        "input": "type: auto_subdomain + auto_subdomain: true",
+        "result": "валидная каноническая запись, legacy-флаг игнорируется молча"
+      }
+    ],
+    "cross_field_rules": [
+      "domain: непустой domain; дубли domain в манифесте запрещены",
+      "subfolder: непустой base_domain; path начинается с '/' и не заканчивается '/'; дубли (base_domain, path) запрещены",
+      "port: port 1..65535; дубли port запрещены; container_name опционален",
+      "path: только при наличии domain-маршрута на тот же домен в этом же манифесте; path '/prefix' без хвостового '/'; дубли (domain, path) запрещены; запрещён при effective visibility internal/core; вложенные/перекрывающиеся префиксы → warning manifest/path-shadow (не отбрасывает запись)",
+      "auto_subdomain: base_domain default apps.urfu.online; domain/path не используются (warning manifest/routing-entry); дубли base_domain запрещены",
+      "container_name обязателен для domain/subfolder/path/auto_subdomain (отсутствие — diagnostic manifest/routing-entry, запись сохраняется); для port опционален (fallback host.docker.internal)",
+      "health.endpoint при наличии должен начинаться с / (иначе warning manifest/health-endpoint)",
+      "name обязан проходить regex ^[a-z0-9][a-z0-9_-]{0,62}$, visibility обязательна из public|internal|core; нарушение — фатальный issue invalid-name/invalid-visibility (манифест не публикуется)",
+      "name должен совпадать с именем каталога сервиса (расхождение — diagnostic manifest/name-mismatch)",
+      "невалидная cross-field запись отбрасывается с диагностикой; остальные записи и сервис сохраняются"
+    ],
+    "diagnostic_codes": {
+      "manifest/routing": "warning при отсутствии/пустом routing; note при routing: none",
+      "manifest/routing-entry": "error/warning структурной или cross-field невалидной записи (запись отбрасывается)",
+      "manifest/path-for-internal": "error: path-запись при effective visibility internal/core отбрасывается",
+      "manifest/path-shadow": "warning: вложенные/перекрывающиеся path-префиксы (first-match-wins), запись сохраняется",
+      "manifest/unknown-route-type": "warning: неизвестный type — запись отбрасывается",
+      "manifest/legacy-auto-subdomain-false": "warning: запись без type с auto_subdomain: false отбрасывается",
+      "manifest/legacy-field-ignored": "warning: legacy-поля при явном type игнорируются",
+      "manifest/visibility-dir": "warning/error: visibility из YAML расходится с effective visibility раскладки",
+      "manifest/unresolved-env": "warning: env-placeholder не разрешён — URL None, сырой placeholder не выводится",
+      "manifest/invalid-yaml": "error: манифест не является объектом (not-mapping) — issue invalid-yaml",
+      "manifest/invalid-name": "error: name отсутствует/не проходит regex — фатальный issue invalid-name, манифест не публикуется",
+      "manifest/invalid-visibility": "error: visibility отсутствует/вне public|internal|core — фатальный issue invalid-visibility, манифест не публикуется",
+      "manifest/name-mismatch": "error/warning: name манифеста не совпадает с именем каталога сервиса",
+      "manifest/health-endpoint": "warning: health.endpoint не начинается с /"
+    }
+  }
+}
