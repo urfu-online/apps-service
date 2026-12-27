@@ -15,6 +15,12 @@ docker живут в ``core/docker_parse.py`` (§10.5: перенос логик
   ``SourceOutcome[list[ResourceRow]]``;
 - ``engine_info()`` — ``DependencyStatus`` (отчёт ``info``, всегда exit 0).
 
+Формат JSON-вывода (находка приёмки yoga): ``--format json`` понимают свежие
+Docker CLI, а CLI 20.10 печатает литерал ``json`` — для ``ps`` и ``version``
+есть fallback на универсальный ``--format '{{json .}}'`` (поддерживается и
+старым, и новым CLI); ``stats`` изначально вызывает ``{{json .}}``. Fallback
+только при неразобранном выводе; транспортные отказы не повторяются.
+
 Деградация §11.2 (матрица): для ``status``/``info`` docker — опциональный
 источник. Недоступность docker (нет бинаря/прав/демона/timeout/испорченный
 вывод) в outcome-методах → ``SourceOutcome.unavailable`` с причиной и
@@ -35,7 +41,7 @@ import os
 import subprocess
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
-from typing import Any, Final
+from typing import Any, Final, TypeVar
 
 from apps_platform.config import AppConfig
 from apps_platform.core import docker_parse
@@ -63,6 +69,14 @@ _REASON_PERMISSION_DENIED: Final[str] = "Docker недоступен: permission
 
 #: Подменяемая граница subprocess: тесты передают fake-runner через конструктор.
 Runner = Callable[..., subprocess.CompletedProcess[str]]
+
+#: Результат разбора JSON-вывода docker (``_docker_json``).
+_ParseResult = TypeVar("_ParseResult")
+
+#: Кандидаты ``--format`` по порядку: ``json`` (новый Docker CLI) и универсальный
+#: ``{{json .}}`` (поддерживается и старым CLI 20.10, печатающим литерал ``json``,
+#: и новым). Fallback — только при неразобранном выводе, не при отказе транспорта.
+_JSON_FORMAT_CANDIDATES: Final[tuple[str, ...]] = ("json", "{{json .}}")
 
 
 def _run_docker_cli(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
@@ -185,7 +199,7 @@ class DockerAdapter:
                 observed_at=now,
             )
         try:
-            entries = parse_ps_safe(self._docker(["ps", "-a", "--format", "json"], ctx=ctx))
+            entries = self._docker_json(["ps", "-a"], docker_parse.parse_ps, label="ps", ctx=ctx)
             if not entries:
                 return SourceOutcome.empty(data=[], observed_at=now)
             inspect_text = self._docker(["inspect", *(entry.id for entry in entries)], ctx=ctx)
@@ -276,8 +290,7 @@ class DockerAdapter:
         всегда exit 0).
         """
         try:
-            out = self._docker(["version", "--format", "json"], check=False)
-            version = docker_parse.parse_server_version(out)
+            version = self._docker_json(["version"], docker_parse.parse_server_version, label="version", check=False)
         except (PlatformError, PermissionError, ValueError) as exc:
             kind = _failure_kind(exc) if isinstance(exc, (PlatformError, PermissionError)) else FailureKind.UNKNOWN
             return DependencyStatus(name="docker", available=False, note=_reason(exc), failure_kind=kind)
@@ -340,6 +353,44 @@ class DockerAdapter:
                 cause=exc,
             ) from exc
         return proc.stdout or ""
+
+    def _docker_json(
+        self,
+        base_args: list[str],
+        parse: Callable[[str], _ParseResult],
+        *,
+        label: str,
+        check: bool = True,
+        ctx: ExecutionContext | None = None,
+    ) -> _ParseResult:
+        """Docker-вызов с JSON-разбором и fallback-форматом для старого CLI.
+
+        ``--format json`` понимают свежие Docker CLI; CLI 20.10 печатает литерал
+        ``json`` вместо разбора — при неразобранном выводе повтор с универсальным
+        ``--format '{{json .}}'`` (поддерживается и старым, и новым CLI). Fallback
+        срабатывает только на испорченном выводе: транспортный отказ
+        (бинарь/права/deadline/timeout/non-zero) повтору не подлежит. Бюджет
+        ``ctx`` уважается на каждой попытке (см. ``_docker``); при истечении
+        бюджета между попытками отказ типизирован (``timeout``).
+
+        Raises:
+            PlatformError: ``docker_unavailable`` — транспортный отказ любой
+                попытки; ``internal_error`` — вывод не разобран ни в primary-,
+                ни в fallback-формате.
+        """
+        last_error: ValueError | None = None
+        for fmt in _JSON_FORMAT_CANDIDATES:
+            text = self._docker([*base_args, "--format", fmt], ctx=ctx, check=check)
+            try:
+                return parse(text)
+            except ValueError as exc:
+                last_error = exc
+        raise PlatformError(
+            code="internal_error",
+            message=f"Не удалось разобрать вывод docker {label}: {last_error}",
+            object="docker",
+            cause=last_error,
+        ) from last_error
 
 
 def _resource_rows_without_stats(matches: list[ServiceMatch]) -> list[ResourceRow]:

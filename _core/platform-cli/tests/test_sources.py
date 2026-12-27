@@ -212,11 +212,16 @@ def test_fake_ctx_assembles_all_eight_adapters() -> None:
 
 
 def _make_project(root: Path) -> None:
-    """tmp-структура проекта: core + public + internal сервисы с compose-файлами."""
+    """tmp-структура проекта: core + public + internal сервисы.
+
+    Признак сервиса: core — ``service.yml`` (паритет Master discovery),
+    public/internal — ``docker-compose.yml`` (правило v1).
+    """
     for rel in ("services/public/svc1", "services/internal/svc2", "_core/master"):
         svc_dir = root / rel
         svc_dir.mkdir(parents=True)
         (svc_dir / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
+    (root / "_core" / "master" / "service.yml").write_text("name: master\nvisibility: core\n", encoding="utf-8")
 
 
 @pytest.fixture
@@ -608,9 +613,12 @@ def _write_service(root: Path, rel: str, manifest: str | None = None) -> Path:
 
 
 def _make_prod_project(root: Path) -> None:
-    """tmp-проект по инвентарю Прил. F + мусорные строки caddy."""
+    """tmp-проект по инвентарю Прил. F + мусорные строки caddy + core-каталоги без манифеста."""
     _write_service(root, "_core/caddy", PROD_MANIFESTS["caddy"])
     _write_service(root, "_core/master", PROD_MANIFESTS["master"])
+    # Core-раскладка без service.yml (находка приёмки yoga): не сервисы.
+    for junk in ("_core/backup", "_core/kopia", "_core/caddy.backup"):
+        _write_service(root, junk)
     _write_service(root, "services/public/support", PROD_MANIFESTS["support"])
     _write_service(root, "services/public/urfu-forms", PROD_MANIFESTS["urfu-forms"])
     _write_service(root, "services/public/course-archive-explorer", PROD_MANIFESTS["course-archive-explorer"])
@@ -1068,6 +1076,62 @@ def test_services_root_env_switches_scan_root(tmp_path: Path, monkeypatch: pytes
     names = [entry.name for entry in FilesystemDiscovery(config).catalog().entries]
     assert names == ["master", "newsvc", "hidden"]
     assert "legacy" not in names
+
+
+def test_core_dirs_without_manifest_are_not_services(tmp_path: Path) -> None:
+    """Core-раскладка: сервисом считается каталог только с ``service.yml`` (паритет Master discovery).
+
+    ``_core/backup``, ``_core/caddy`` без манифеста, ``_core/kopia`` и
+    ``caddy.backup.*`` с одним ``docker-compose.yml`` не попадают ни в сервисы,
+    ни в Problems/manifest issues.
+    """
+    _write_service(tmp_path, "_core/master", "name: master\nvisibility: core\nrouting: none\n")
+    for junk in ("_core/backup", "_core/caddy", "_core/kopia", "_core/caddy.backup"):
+        _write_service(tmp_path, junk)
+    (tmp_path / "services").mkdir()  # H8: services_root существует (пустой)
+
+    discovery = FilesystemDiscovery(_config(tmp_path))
+
+    assert [ref.name for ref in discovery.list_services(_ctx())] == ["master"]
+    assert [entry.name for entry in discovery.catalog(_ctx()).entries] == ["master"]
+    assert discovery.manifest_issues() == []
+
+
+def test_core_dir_with_manifest_without_compose_is_service(tmp_path: Path) -> None:
+    """Core: ``service.yml`` — достаточный признак сервиса; ``docker-compose.yml`` не обязателен."""
+    svc_dir = tmp_path / "_core" / "contracts"
+    svc_dir.mkdir(parents=True)
+    (svc_dir / "service.yml").write_text("name: contracts\nvisibility: core\nrouting: none\n", encoding="utf-8")
+    (tmp_path / "services").mkdir()  # H8: services_root существует (пустой)
+
+    discovery = FilesystemDiscovery(_config(tmp_path))
+
+    refs = discovery.list_services(_ctx())
+    assert [(ref.name, ref.visibility) for ref in refs] == [("contracts", Visibility.CORE)]
+    assert discovery.manifest_issues() == []
+
+
+def test_public_internal_keep_compose_only_marker(tmp_path: Path) -> None:
+    """Public/internal не меняются: docker-compose-only каталог остаётся сервисом (минимальный манифест)."""
+    _write_service(tmp_path, "services/public/compose-only")
+
+    discovery = FilesystemDiscovery(_config(tmp_path))
+
+    refs = discovery.list_services(_ctx())
+    assert [ref.name for ref in refs] == ["compose-only"]
+    assert [(issue.ref.name, issue.code) for issue in discovery.manifest_issues()] == [("compose-only", ISSUE_MISSING)]
+
+
+def test_missing_core_root_does_not_break_scan(tmp_path: Path) -> None:
+    """Отсутствующий ``_core`` — не ошибка: H8 обязателен только для ``services_root``."""
+    _write_service(tmp_path, "services/public/web", "name: web\nvisibility: public\nrouting: none\n")
+
+    discovery = FilesystemDiscovery(_config(tmp_path))
+    assert not (tmp_path / "_core").exists()
+
+    assert [ref.name for ref in discovery.list_services(_ctx())] == ["web"]
+    assert [entry.name for entry in discovery.catalog(_ctx()).entries] == ["web"]
+    assert discovery.manifest_issues() == []
 
 
 # --- T4: DockerReader (facts, stats, engine-инфо) -------------------------------------------
@@ -1575,6 +1639,136 @@ def test_corrupt_docker_output_is_unavailable_outcome() -> None:
     assert outcome.data is None
     assert outcome.failure_kind is FailureKind.UNKNOWN
     assert outcome.reason and "разобрать" in outcome.reason
+
+
+class _FormatRunner:
+    """FakeRunner по ключу «(подкоманда, ``--format``)» — сценарии legacy Docker CLI 20.10.
+
+    CLI 20.10 на ``--format json`` печатает литерал ``json``; универсальный
+    ``--format '{{json .}}'`` понимают и старый, и новый CLI.
+    """
+
+    def __init__(
+        self,
+        outputs: Mapping[tuple[str, str], str],
+        *,
+        errors: Mapping[tuple[str, str], BaseException] | None = None,
+    ) -> None:
+        self._outputs = dict(outputs)
+        self._errors = dict(errors or {})
+        self.calls: list[list[str]] = []
+
+    def __call__(self, argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        self.calls.append(list(argv))
+        subcommand = argv[1] if len(argv) > 1 else ""
+        fmt = argv[argv.index("--format") + 1] if "--format" in argv else ""
+        key = (subcommand, fmt)
+        if key in self._errors:
+            raise self._errors[key]
+        return subprocess.CompletedProcess(argv, 0, stdout=self._outputs.get(key, ""), stderr="")
+
+
+#: Вывод Docker CLI 20.10 на ``--format json``: литерал вместо разбора.
+_LEGACY_JSON_LITERAL = "json\n"
+
+
+def test_container_facts_legacy_cli_falls_back_to_universal_format() -> None:
+    """Приёмка yoga: CLI 20.10 печатает ``json`` → повтор с ``{{json .}}``, факты собраны."""
+    runner = _FormatRunner(
+        {
+            ("ps", "json"): _LEGACY_JSON_LITERAL,
+            ("ps", "{{json .}}"): _fixture(PROD_PS),
+            ("inspect", ""): _fixture(PROD_INSPECT),
+        }
+    )
+    outcome = DockerAdapter(_DUMMY_CONFIG, runner=runner).container_facts(_ctx())
+
+    assert outcome.kind is OutcomeKind.SUCCESS
+    facts = outcome.data
+    assert facts is not None and len(facts) == 14
+    assert [call[1] for call in runner.calls] == ["ps", "ps", "inspect"]
+    assert runner.calls[0][-1] == "json"
+    assert runner.calls[1][-1] == "{{json .}}"
+
+
+def test_engine_info_legacy_cli_falls_back_to_universal_format() -> None:
+    """``docker version`` на CLI 20.10 печатает ``json`` → fallback, версия сервера получена."""
+    runner = _FormatRunner(
+        {
+            ("version", "json"): _LEGACY_JSON_LITERAL,
+            ("version", "{{json .}}"): '{"Server": {"Version": "26.1.4"}}\n',
+        }
+    )
+    status = DockerAdapter(_DUMMY_CONFIG, runner=runner).engine_info()
+
+    assert status == DependencyStatus(name="docker", available=True, version="26.1.4", note=None)
+    assert [call[-1] for call in runner.calls] == ["json", "{{json .}}"]
+
+
+def test_container_facts_both_formats_invalid_is_typed_unavailable() -> None:
+    """Оба формата невалидны → typed ``unavailable`` (не сырой ``ValueError``), вызовы видны."""
+    runner = _FormatRunner({("ps", "json"): _LEGACY_JSON_LITERAL, ("ps", "{{json .}}"): "oops\n"})
+    outcome = DockerAdapter(_DUMMY_CONFIG, runner=runner).container_facts(_ctx())
+
+    assert outcome.kind is OutcomeKind.UNAVAILABLE
+    assert outcome.data is None
+    assert outcome.failure_kind is FailureKind.UNKNOWN
+    assert outcome.reason and "разобрать" in outcome.reason
+    assert [call[-1] for call in runner.calls] == ["json", "{{json .}}"]
+
+
+def test_engine_info_both_formats_invalid_is_report_not_exception() -> None:
+    """``engine_info()`` при невалидном выводе обоих форматов — отчёт, не исключение."""
+    runner = _FormatRunner(
+        {
+            ("version", "json"): _LEGACY_JSON_LITERAL,
+            ("version", "{{json .}}"): _LEGACY_JSON_LITERAL,
+        }
+    )
+    status = DockerAdapter(_DUMMY_CONFIG, runner=runner).engine_info()
+
+    assert status.available is False
+    assert status.version is None
+    assert status.failure_kind is FailureKind.UNKNOWN
+    assert status.note and "разобрать" in status.note
+
+
+def test_container_facts_fallback_timeout_is_typed_unavailable() -> None:
+    """Испорченный primary-вывод + timeout на fallback-попытке → typed ``unavailable(timeout)``."""
+    runner = _FormatRunner(
+        {("ps", "json"): _LEGACY_JSON_LITERAL},
+        errors={("ps", "{{json .}}"): subprocess.TimeoutExpired(["docker", "ps"], 10.0)},
+    )
+    outcome = DockerAdapter(_DUMMY_CONFIG, runner=runner).container_facts(_ctx())
+
+    assert outcome.kind is OutcomeKind.UNAVAILABLE
+    assert outcome.data is None
+    assert outcome.failure_kind is FailureKind.TIMEOUT
+    assert outcome.reason and "таймаут" in outcome.reason
+    assert [call[-1] for call in runner.calls] == ["json", "{{json .}}"]
+
+
+def test_container_facts_fallback_respects_context_budget() -> None:
+    """Fallback уважает ``ctx``: нулевой остаток — ни одного вызова subprocess, typed timeout."""
+    runner = _FormatRunner({("ps", "json"): _LEGACY_JSON_LITERAL, ("ps", "{{json .}}"): _fixture(PROD_PS)})
+
+    expired = DockerAdapter(_DUMMY_CONFIG, runner=runner).container_facts(_expired_ctx())
+
+    assert runner.calls == []
+    assert expired.kind is OutcomeKind.UNAVAILABLE
+    assert expired.failure_kind is FailureKind.TIMEOUT
+    assert expired.reason == "deadline expired"
+
+
+def test_service_stats_keeps_universal_format_call() -> None:
+    """Регрессия: ``docker stats`` остаётся на ``{{json .}}`` — один вызов, без fallback-цикла."""
+    match = _support_match(_prod_facts())
+    runner = FakeRunner({"stats": _fixture(PROD_STATS)})
+
+    outcome = DockerAdapter(_DUMMY_CONFIG, runner=runner).service_stats([match], _ctx())
+
+    assert outcome.kind is OutcomeKind.SUCCESS
+    assert runner.calls == [["docker", "stats", "--no-stream", "--format", "{{json .}}"]]
 
 
 def test_zero_remaining_context_skips_docker_io() -> None:

@@ -9,8 +9,12 @@ tech spec P2. Caddy/Docker в вычислении URL не участвуют �
 (порядок v1: core, public, internal; внутри группы — по имени, детерминизм
 каталога). Корни ``services_root``/``core_root`` приходят готовыми из
 ``AppConfig`` (резолвит composition root, ADR-007 §1); ``SERVICES_ROOT``
-читается только в config-слое, адаптер env не читает. Признак сервиса — как
-в v1: каталог с ``docker-compose.yml``.
+читается только в config-слое, адаптер env не читает. Признак сервиса зависит
+от раскладки: core-каталоги — только каталоги с ``service.yml`` (паритет
+Master discovery: ``_core/backup``, ``_core/caddy`` без манифеста,
+``_core/kopia``, ``caddy.backup.*`` сервисами не являются); public/internal —
+как в v1: каталог с ``docker-compose.yml`` (там допустим docker-compose-only
+минимальный манифест).
 
 Нормализация/валидация routing — :mod:`apps_platform.core.manifest_contract`
 (ADR-008 §1–§4, T3.2): effective visibility берётся из раскладки каталога до
@@ -219,7 +223,13 @@ def _iter_service_dirs(
     visibility: Visibility,
     ctx: ExecutionContext | None = None,
 ) -> list[tuple[Path, Visibility]]:
-    """Сервисы одного корня: каталоги с ``docker-compose.yml`` (правило v1), по имени.
+    """Сервисы одного корня: каталоги-сервисы по имени (признак зависит от раскладки).
+
+    Core-раскладка (``Visibility.CORE``) — только каталоги с ``service.yml``
+    (паритет Master discovery: ``_core/backup``, ``_core/caddy`` без манифеста,
+    ``_core/kopia`` и т.п. сервисами не считаются). Public/internal — как в v1:
+    каталоги с ``docker-compose.yml`` (там допустим docker-compose-only
+    минимальный манифест).
 
     Бюджет ``ctx`` проверяется между чтениями каталогов: при истечении
     дальнейшие чтения не выполняются (возвращается уже прочитанная часть).
@@ -238,11 +248,12 @@ def _iter_service_dirs(
             object=str(root),
             cause=exc,
         ) from exc
+    marker = "service.yml" if visibility is Visibility.CORE else "docker-compose.yml"
     found: list[tuple[Path, Visibility]] = []
     for svc_dir in entries:
         if ctx is not None and ctx.expired():
             break
-        if svc_dir.is_dir() and (svc_dir / "docker-compose.yml").exists():
+        if svc_dir.is_dir() and (svc_dir / marker).exists():
             found.append((svc_dir, visibility))
     return found
 

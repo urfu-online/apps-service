@@ -171,13 +171,16 @@ def _write_service(root: Path, rel: str, manifest: str | None = None) -> Path:
 
 
 def _make_prod_project(root: Path) -> None:
-    """tmp-проект по инвентарю Прил. F + мусорные строки caddy в conf.d."""
+    """tmp-проект по инвентарю Прил. F + мусор caddy в conf.d + core-каталоги без манифеста."""
     _write_service(root, "_core/caddy", PROD_MANIFESTS["caddy"])
     _write_service(root, "_core/master", PROD_MANIFESTS["master"])
     _write_service(root, "services/public/support", PROD_MANIFESTS["support"])
     _write_service(root, "services/public/urfu-forms", PROD_MANIFESTS["urfu-forms"])
     _write_service(root, "services/public/course-archive-explorer", PROD_MANIFESTS["course-archive-explorer"])
     _write_service(root, "services/internal/imap-proxy", PROD_MANIFESTS["imap-proxy"])
+    # Core-раскладка без service.yml (находка приёмки yoga): не сервисы.
+    for junk in ("_core/backup", "_core/kopia", "_core/caddy.backup"):
+        _write_service(root, junk)
     junk_dir = root / "_core" / "caddy" / "conf.d"
     junk_dir.mkdir()
     (junk_dir / "garbage.caddy").write_text(_CADDY_JUNK, encoding="utf-8")
@@ -244,6 +247,28 @@ class TestListUseCase:
         assert entries["support"].path == Path("services/public/support")
         assert entries["support"].manifest_path == Path("services/public/support/service.yml")
         assert entries["caddy"].path == Path("_core/caddy")
+
+    def test_core_layout_ignores_dirs_without_manifest(self, prod_project: Path) -> None:
+        """Приёмка yoga: ``_core/*`` только с ``docker-compose.yml`` (backup/kopia/caddy.backup) — не сервисы."""
+        extra = prod_project / "_core" / "extra"
+        extra.mkdir()
+        (extra / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
+
+        result = ListServicesUseCase(FilesystemDiscovery(_config(prod_project)), root=prod_project).run()
+
+        # Фикстура уже содержит core-каталоги без манифеста — порядок не меняется.
+        assert [entry.name for entry in result.entries] == PROD_ORDER
+
+    def test_core_service_with_manifest_without_compose_is_listed(self, prod_project: Path) -> None:
+        """Core: каталог только с ``service.yml`` (без ``docker-compose.yml``) — сервис (паритет Master)."""
+        contracts = prod_project / "_core" / "contracts"
+        contracts.mkdir()
+        (contracts / "service.yml").write_text("name: contracts\nvisibility: core\nrouting: none\n", encoding="utf-8")
+
+        result = ListServicesUseCase(FilesystemDiscovery(_config(prod_project)), root=prod_project).run()
+
+        # Core-группа сортируется по имени: caddy < contracts < master.
+        assert [entry.name for entry in result.entries] == ["caddy", "contracts", *PROD_ORDER[1:]]
 
     def test_without_root_paths_stay_absolute(self, prod_project: Path) -> None:
         result = ListServicesUseCase(FilesystemDiscovery(_config(prod_project))).run()
