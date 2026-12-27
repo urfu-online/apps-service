@@ -1,291 +1,256 @@
 # Тестирование платформы
 
-Трёхуровневая система тестирования для безопасного обновления без риска для production.
+Актуальное состояние — декабрь 2026 (ветка `platform-cli-v2`, remediation Фаз
+T0–T3). Тесты живут в двух независимых Python-проектах: `_core/master`
+(Poetry) и `_core/platform-cli` (uv/hatchling); общие golden-кейсы
+manifest/routing — в `_core/contracts/manifest/`. В корне репозитория тестов
+нет.
 
-## [UPDATED] Текущий статус тестов (апрель 2026)
+## Актуальные статусы и гейты
 
-### Level 0: Unit-тесты
-- **Статус**: 104 passed, 9 failed (67% coverage)
-- **Проблемы**: 
-  - Тесты BuiltInAuthProvider падают из-за проблем с моками БД
-  - Некоторые SharedModelTests требуют дополнительных фикстур
-- **Команда**: `pytest tests/unit -v --cov`
+| Контур | Команда (из директории проекта) | Статус / gate |
+|---|---|---|
+| Master unit | `cd _core/master && poetry run pytest tests/unit -W error::RuntimeWarning` | 649 passed / 5 baseline failed (`test_apprise_notifier.py` ×4, `test_service_endpoints.py::TestSharedModelTests::test_backup_response_model_shared`); baseline — `.github/ci/master-test-baseline.txt` (не расширять) |
+| Master contract (Kopia) | `cd _core/master && poetry run pytest tests/contract` | 19 passed: реальные bash-скрипты + fake `kopia` в PATH (T2.7) |
+| Master parity | `cd _core/master && poetry run pytest tests/unit/test_manifest_parity.py` | 3 passed: общие golden `_core/contracts/manifest/` (T3.2) |
+| Master integration | `cd _core/master && poetry run pytest tests/integration` | 30 тестов в 5 файлах (routing scenarios, full deploy cycle, api integration, config sync backfill, scheduled); `test_full_deploy_cycle.py` требует Docker-сокет |
+| Staging (живая Kopia) | `cd _core/master/tests/staging && python run_e2e.py smoke\|fresh-db\|existing-db\|scheduled` | PASS: smoke, fresh-db, existing-db, scheduled (2026-12-27); см. `tests/staging/README.md`, результаты — `tests/staging/ACCEPTANCE.md` |
+| CLI lint/format | `cd _core/platform-cli && uv run --frozen --extra dev ruff check apps_platform/ tests/ && uv run --frozen --extra dev ruff format --check apps_platform/ tests/` | green |
+| CLI tests | `cd _core/platform-cli && uv run --frozen --extra dev pytest --cov=apps_platform --cov-fail-under=60` | 1213 passed, coverage 88.48% при gate 60% |
+| CLI audit | см. «CI/CD» ниже | strict `pip-audit --strict` по non-editable зависимостям из `uv.lock` |
 
-### Level 1: Интеграционные тесты
-- **Статус**: 10 passed, 1 error, 1 skipped
-- **Проблемы**:
-  - `test_nicegui_ui.py` требует playwright (не установлен)
-  - `test_user_crud_integration` использует устаревший AsyncClient API
-- **Команда**: `pytest tests/integration -k "not nicegui" -v`
+> **Устаревшее:** разделы про Playwright/`test_nicegui_ui.py`, апрельские
+> цифры покрытия и статусы `104 passed / 9 failed` больше не актуальны.
+> Отдельного браузерного Playwright-набора в репозитории нет; NiceGUI
+> покрывается unit-тестами (`test_ui_auth.py`, `test_socket_auth.py`,
+> `test_access_boundary.py`). DinD-стенд `infra/test-env/` — исторический
+> legacy, не текущий гейт (актуальная приёмка — staging-харнесс ниже).
 
-### Level 2: DinD (Docker-in-Docker)
-- **Статус**: Требует настройки
-- **Проблемы**:
-  - Каталоги `services/public` и `services/internal` пусты
-  - Требуется копирование тестовых сервисов из `infra/test-env/test-services/`
-- **Команда**: См. инструкции ниже
+## Master: unit и baseline-политика
 
-## Уровни тестирования
+CI-гейт Master/Caddy — `.github/workflows/master-ci.yml` (push/PR в `main`):
+`pytest tests/unit -W error::RuntimeWarning` плюс сверка упавших node ID с
+`.github/ci/master-test-baseline.txt` скриптом
+`.github/scripts/compare_master_baseline.py`.
 
-### Level 0: Unit-тесты (~5 сек)
-
-Изолированные тесты компонентов с моками. Покрывают модели, auth providers, endpoints.
+- Baseline сейчас содержит 5 записей: 4 падения
+  `tests/unit/test_apprise_notifier.py` и
+  `tests/unit/test_service_endpoints.py::TestSharedModelTests::test_backup_response_model_shared`
+  (pre-existing, не регресс). Фактический прогон: 649 passed, 5 failed —
+  новых падений нет.
+- Baseline **не расширяется**: новое падение, `skipped`/collection error или
+  исправленное падение (ID остался в baseline) валит job; исправленный ID
+  удаляется из файла.
+- `-W error::RuntimeWarning` — незавершённые корутины (например, неверный
+  `AsyncMock` в тесте) становятся ошибками. В unit-сьюте таких предупреждений
+  нет; Caddy reload-тесты проверяют реальный `POST /load` через корректный
+  async-контекст (`tests/unit/test_caddy_path_routes.py`).
 
 ```bash
-# Локально (нужны зависимости)
 cd _core/master
-pytest tests/unit -v
-
-# С покрытием
-pytest tests/unit -v --cov=app --cov-report=term-missing
+poetry run pytest tests/unit -W error::RuntimeWarning
+poetry run pytest tests/unit --junitxml=/tmp/master-junit.xml
+python ../../.github/scripts/compare_master_baseline.py \
+  --junit-xml /tmp/master-junit.xml \
+  --baseline ../../.github/ci/master-test-baseline.txt \
+  --rootdir .
 ```
 
-**Что проверяет:**
-- Модели: User, Role, Service, Deployment, Backup
-- Auth providers: BuiltInAuthProvider, KeycloakAuthProvider
-- Endpoints: /api/users/*, /services/*, /logs/*, /backups/*, /deployments/*, /tls/*
+Покрытие в CI Master сейчас не является отдельным gate (в `Makefile` есть
+`make test-cov` для локального отчёта).
 
-### Level 1: Интеграционные тесты (~10 сек)
+## Master: contract, parity и integration
 
-Тестируют ключевые компоненты с моками: ServiceDiscovery, CaddyManager, DockerManager (dry-run).
+### Contract-тесты Kopia (T2.7, ADR-006 §8)
 
 ```bash
-# Локально
 cd _core/master
-pytest tests/integration -v
+poetry run pytest tests/contract
+```
 
-# Через Docker Compose (полная изоляция)
+Запускают **реальные** `_core/backup/scripts/kopia_backup.sh`,
+`kopia_restore.sh` и `KopiaCliGateway` с фейковым `kopia` впереди `PATH`
+(патча `subprocess` нет; fake пишет argv/env в JSONL). Проверяют env/argv,
+секреты, manifest ID, exit/timeout/connection, cleanup и отсутствие
+`kopia_policy.sh` (скрипт deprecated и вне runtime). В CI — отдельный шаг
+`Run contract tests`, в baseline-файл contract-тесты не входят. Подробности —
+`tests/contract/README.md`.
+
+### Parity Master↔CLI (T3.2)
+
+```bash
 cd _core/master
-docker compose -f docker-compose.yml -f docker-compose.test.yml up --build
+poetry run pytest tests/unit/test_manifest_parity.py
 ```
 
-**Что проверяет:**
-- Обнаружение сервисов (public/internal)
-- Local override (`service.local.yml`) — merge и обработка ошибок
-- Fallback на docker-compose.yml без service.yml
-- Генерация Caddy конфигов (domain, subfolder, port routing)
-- DockerManager dry-run режим (без реального Docker)
+Общие golden-кейсы и JSON-схема нормализации routing — `_core/contracts/manifest/`.
+Их же проверяет CLI-тест `_core/platform-cli/tests/test_manifest_contract.py`.
+Изменение enum/правил routing требует обновления контракта и обеих сторон.
 
-### Level 2: Dry-run режим (~30 сек)
-
-Полный цикл деплоя без реального выполнения — только валидация команд.
+### Integration (Master)
 
 ```bash
-# Через pytest (рекомендуется)
 cd _core/master
-pytest tests/integration/test_full_deploy_cycle.py::TestDockerManagerDryRun -v
-
-# Или через Python API (для отладки)
-python3 -c "
-import asyncio
-from app.services.docker_manager import DockerManager
-from unittest.mock import AsyncMock
-
-async def test():
-    manager = DockerManager(AsyncMock())
-    result = await manager.deploy_service(manifest, dry_run=True)
-    print(result['logs'])
-
-asyncio.run(test())
-"
+poetry run pytest tests/integration/test_routing_scenarios.py
+pytest tests/integration/test_full_deploy_cycle.py -v --asyncio-mode=auto  # нужен Docker-сокет
 ```
 
-### Level 3: DinD VM (~30 сек)
+- `test_routing_scenarios.py` не требует Docker: discovery и Caddy Admin API
+  замоканы; пути к шаблонам/фикстурам вычисляются от `Path(__file__)` и
+  падают fail-fast при их отсутствии (без абсолютных путей).
+- `test_full_deploy_cycle.py` требует доступный Docker-сокет.
+- `test_api_integration.py`, `test_config_sync_backfill.py` и
+  `test_scheduled_backups.py` — API-интеграция, свежая/существующая
+  SQLite-БД, config sync и scheduled path через фасады. Всего в integration —
+  30 тестов в 5 файлах (`test_example.py` — демо-заглушка, в набор не входит).
 
-Полноценная изолированная среда через Docker-in-Docker. Симулирует production сервер (`/apps`).
+## Staging-приёмка (живая Kopia, T2.8)
 
-**[UPDATED] Предварительная настройка:**
-```bash
-# Копирование тестовых сервисов (требуется один раз)
-cp -r infra/test-env/test-services/public/* services/public/ 2>/dev/null || true
-cp -r infra/test-env/test-services/internal/* services/internal/ 2>/dev/null || true
-
-# Проверка структуры
-ls -la services/public/
-ls -la services/internal/
-```
+Харнесс `_core/master/tests/staging/` поднимает реальный Kopia 0.23.1 (TLS) +
+текущий Master на `platform_network` + фикстурный сервис и прогоняет
+fresh/existing DB и scheduled-сценарии. Секреты задаются только через
+`.env`/env: `STAGING_KOPIA_SERVER_PASSWORD` и
+`STAGING_KOPIA_REPOSITORY_PASSWORD` обязательны.
 
 ```bash
-# Запуск DinD окружения
-cd infra/test-env
-docker compose up -d
-
-# Запуск полного цикла тестов
-docker compose exec test-env ./test_full_cycle.sh
-
-# Очистка
-docker compose down -v
+cd _core/master/tests/staging
+cp .env.example .env   # заполнить пароли Kopia
+python run_e2e.py smoke         # стек + /readyz + kopia server status (TLS)
+python run_e2e.py fresh-db      # свежая master.db: create→list→restore→delete→retention→export
+python run_e2e.py existing-db   # backfill существующей БД (FS wins) + полный цикл
+python run_e2e.py scheduled     # live-планировщик + controlled-time driver
+python run_e2e.py down          # явный teardown
 ```
 
-**Что проверяет:**
-- Структуру проекта и конфиги
-- Реальный деплой docker compose
-- Caddy шаблоны
-- Local override механизмы
-- Cleanup ресурсов
+Полезные флаги: `--keep` (оставить стек/тома для разбора), `--no-build`,
+`--timeout N`. Каждый режим destructive только для staging-томов и в `finally`
+делает teardown; фикстуры в репозитории не изменяются. Полное описание
+сценариев и переменных — `tests/staging/README.md`; фактические результаты
+прогонов — `tests/staging/ACCEPTANCE.md`.
 
-## Структура файлов
+## CLI: команды и контур тестов
+
+```bash
+cd _core/platform-cli
+uv sync --locked --extra dev
+uv run --frozen --extra dev ruff check apps_platform/ tests/
+uv run --frozen --extra dev ruff format --check apps_platform/ tests/
+uv run --frozen --extra dev pytest --cov=apps_platform --cov-fail-under=60
+```
+
+Локально без uv: `python -m pip install -e ".[dev]"` и `python -m pytest
+tests/ -q` (entry point `platform2` должен быть в `PATH`; при запуске из
+venv добавьте его `bin/` в `PATH`). `pytest-asyncio` в CLI **STRICT** —
+async-тесты требуют явного `@pytest.mark.asyncio`.
+
+- Subprocess-тесты (`test_cli_v2.py`, `test_tty.py`,
+  `test_regressions_v1.py`, `test_env_isolation.py`) запускают реальный
+  `platform2` отдельным процессом; окружение изолировано `make_env`
+  (`SERVICES_ROOT`, `OPS_*`/`PLATFORM_*`, proxy сняты; `HOME`/XDG — в
+  `tmp_path`). Подробности — `_core/platform-cli/tests/README.md`.
+- Entrypoints и exit-коды (ADR-009 §3): `platform` (v1,
+  `legacy_cli.py`) — `0/1/2/130` (compat-адаптер `legacy_exit_code`),
+  `platform2` (v2, `cli.py`) — `0/1/2/3/4/130` и `--json`.
+- `test_manifest_contract.py` — parity с Master; `_core/contracts/manifest/` —
+  общие golden-кейсы.
+- `CaddyReader`: отсутствующий/нечитаемый `conf.d` → `SourceOutcome.unavailable`,
+  существующий пустой → `empty`, ошибка чтения файла → `partial` (ADR-008 §7).
+
+## CI/CD
+
+- `.github/workflows/platform-cli-ci.yml` (push/PR в `main`; пути
+  `_core/platform-cli/**`, `_core/contracts/**`, workflow):
+  - `uv sync --locked --extra dev` (расхождение `pyproject.toml`/`uv.lock`
+    валит job), далее всё через `uv run --frozen --extra dev`;
+  - lint: `ruff check` + `ruff format --check`; test: pytest с
+    `--cov-fail-under=60`;
+  - audit: `uv export --locked --no-emit-project --no-hashes --extra dev
+    --output-file ...` (non-editable зависимости из lock, сам проект не
+    входит) → `pip-audit --strict --requirement ...` (без `--skip-editable`).
+- `.github/workflows/master-ci.yml` (push/PR в `main`; пути
+  `_core/master/**`, `_core/caddy/**`, `_core/backup/scripts/**`,
+  `_core/contracts/**`, workflow, scripts/baseline): unit-тесты с
+  `-W error::RuntimeWarning`, сверка с baseline, затем contract-тесты Kopia.
+- `.github/workflows/check-docs.yml` / `deploy-docs.yml` — ветка `master`.
+
+## Структура тестов
 
 ```
 _core/master/
   tests/
-    conftest.py                          # Фикстуры (mocks, fixtures)
-    unit/
-      test_user_models.py                # Level 0: модели пользователей
-      test_service_model.py              # Level 0: модели сервисов
-      test_deployment_model.py           # Level 0: модели деплоев
-      test_auth_endpoints.py             # Level 0: auth provider тесты
-      test_auth_switching.py             # Level 0: переключение провайдеров
-      test_user_endpoints.py             # Level 0: /api/users/*
-      test_service_endpoints.py          # Level 0: /services/*
-      test_log_endpoints.py              # Level 0: /logs/*
-      test_backup_endpoints.py           # Level 0: /backups/*
-      test_deployment_endpoints.py       # Level 0: /deployments/*
-      test_tls_endpoints.py              # Level 0: /tls/*
-    integration/
-      test_full_deploy_cycle.py          # Level 1: интеграционные тесты
-  test-fixtures/                         # Тестовые данные
-    services/public/test-web-app/        #   сервисы с service.yml
-    services/internal/test-api/
-    caddy/templates/                     #   Caddy шаблоны
-
-infra/test-env/
-  Dockerfile                             # DinD образ
-  docker-compose.yml                     #   DinD compose
-  test-services/                         #   тестовые сервисы для DinD
-  test_full_cycle.sh                     #   скрипт полного цикла
+    conftest.py                       # общие фикстуры Master (auto asyncio)
+    unit/                             # Level 0: модели, endpoints, сервисы
+      test_caddy_path_routes.py       # path-маршруты Caddy + reload /load
+      test_routing_path.py            # path routing в discovery
+      test_manifest_parity.py         # parity с _core/contracts
+      test_backup_operations.py       # фасад BackupOperations
+      test_kopia_gateway.py / test_kopia_retention.py / test_kopia_connection.py
+      test_access_boundary.py / test_ui_auth.py / test_socket_auth.py
+    contract/                         # реальные Kopia-скрипты + fake_kopia
+    integration/                      # routing scenarios, full deploy cycle, config sync, scheduled
+    staging/                          # живая Kopia: docker-compose, run_e2e.py, fixtures, ACCEPTANCE.md
+  test-fixtures/
+    services/{public,internal}/        # сервисы с service.yml
+    caddy/templates/                  # Caddy шаблоны (fallback)
+_core/contracts/manifest/             # общие golden-кейсы/схема Master↔CLI
+_core/platform-cli/
+  tests/
+    test_cli_v2.py / test_tty.py      # subprocess-контур platform2
+    test_regressions_v1.py            # прод-срез 2026-10-06 + JSON-схемы
+    test_env_isolation.py             # sentinel-изоляция окружения (M10)
+    test_manifest_contract.py         # parity/контракт manifest (T3.2)
+    fixtures/                         # support.py, golden/, prod-2026-10-06/, caddy-conf.d/
+infra/test-env/                       # исторический DinD (legacy, не гейт)
 ```
 
-## Фикстуры (conftest.py)
+## Фикстуры Master (`tests/conftest.py`)
 
 | Фикстура | Назначение |
 |----------|------------|
-| `test_fixtures_path` | Пути к тестовым данным |
+| `test_fixtures_path` | Путь к `test-fixtures/` |
+| `temp_services_dir` | Копия фикстурных сервисов в `tmp_path` |
 | `mock_docker_client` | Мок Docker SDK |
-| `mock_docker_compose` | Мок docker compose команды |
-| `mock_notifier` | Мок Telegram нотификатора |
+| `mock_docker_compose` | Мок команды `docker compose` |
+| `mock_notifier` | Мок Telegram-нотификатора |
 | `mock_aiohttp_session` | Мок aiohttp для Caddy API |
-| `sample_service_manifest` | Типичный ServiceManifest |
-| `mock_discovery` | Преднастроенный ServiceDiscovery |
+| `sample_service_manifest` / `mock_service_manifest` | Типичный `ServiceManifest` |
+| `mock_discovery` | Преднастроенный `ServiceDiscovery` |
 | `app_with_mock_discovery` | FastAPI app с моками |
+| `sample_datetime`, `base_*_response_data` | Базовые модели ответов API |
 
 ## Стратегия тестирования
 
 | Сценарий | Минимальный уровень | Обязательные тесты |
 |----------|---------------------|-------------------|
-| Bug fix | Unit | Затронутый модуль |
-| New feature | Unit + Integration | Все новые функции |
-| Breaking change | All levels | Full suite + DinD |
-| Release candidate | All levels + manual | 100% на critical paths |
+| Bug fix | Unit | Затронутый модуль + регрессия на баг |
+| New feature | Unit + Integration/Contract | Новые функции и границы |
+| Изменение routing/manifest | Unit + parity | `_core/contracts` + обе стороны + Caddy golden |
+| Изменение Kopia/runtime | Unit + contract | `tests/contract` + fake `kopia` |
+| Release candidate | Все гейты + staging | CI gates + `run_e2e.py` smoke/fresh/existing/scheduled |
 
-## [UPDATED] Целевое покрытие
+## API и авторизация
 
-| Компонент | Целевое | Текущее (апрель 2026) |
-|-----------|---------|----------------------|
-| Critical paths (deploy, discovery, caddy) | 90% | ~35% |
-| Models | 80% | ~95% |
-| Endpoints | 70% | ~50% |
-| **Overall** | **60%** | **67%** |
-
-**Текущее покрытие (pytest --cov):**
-- `app/core/security.py`: 83% ✓
-- `app/models/`: 90-98% ✓
-- `app/services/discovery.py`: 35% ⚠️
-- `app/services/docker_manager.py`: 17% ⚠️
-- `app/services/backup_manager.py`: 14% ⚠️
-
-## [TODO: требует проверки] Известные проблемы
-
-1. **Тесты BuiltInAuthProvider** - моки БД не работают правильно, требуется рефакторинг тестов
-2. **Playwright зависимости** - `test_nicegui_ui.py` требует установки playwright
-3. **Устаревший AsyncClient API** - `test_user_crud_integration` использует старый API
-4. **Пустые каталоги сервисов** - для DinD тестов нужно скопировать тестовые сервисы
-5. **Фикстуры в conftest.py** - некоторые фикстуры дублируются между файлами
-
-## API Endpoints
-
-### Публичные (без аутентификации)
-- `GET /healthz` — health check
-- `GET /tls/validate?domain=...` — валидация домена для TLS
-
-### Защищённые (требуют Bearer token)
-- `GET/POST /api/users/` — управление пользователями
-- `GET/PUT/DELETE /api/users/{id}` — операции с пользователем
-- `GET /services/` — список сервисов
-- `GET /services/{name}` — детали сервиса
-- `POST /services/{name}/deploy` — деплой
-- `POST /services/{name}/stop` — остановка
-- `POST /services/{name}/restart` — перезапуск
-- `GET /logs/service/{name}` — логи сервиса
-- `GET /backups/service/{name}` — бэкапы сервиса
-- `GET /deployments/service/{id}` — деплои сервиса
-
-## CI/CD интеграция
-
-```yaml
-# .github/workflows/test.yml
-jobs:
-  test:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      # Level 0 & 1: Unit + Integration tests
-      - name: Run pytest
-        working-directory: _core/master
-        run: |
-          pip install poetry
-          poetry install --with dev
-          poetry run pytest tests/ -v --cov=app --cov-report=xml
-
-      # Level 3: Full cycle (DinD)
-      - name: Full cycle test
-        working-directory: infra/test-env
-        run: |
-          docker compose up -d
-          docker compose exec test-env ./test_full_cycle.sh
-          docker compose down -v
-```
+Актуальный перечень HTTP endpoints — `docs/api.md`. Тесты негативной
+авторизации/доступа: `tests/unit/test_access_boundary.py`,
+`test_ui_auth.py`, `test_socket_auth.py`.
 
 ## Добавление новых тестов
 
-1. **Unit-тесты** → `tests/unit/test_<component>.py`
-2. **Интеграционные тесты** → `tests/integration/test_<feature>.py`
-3. **Тестовые данные** → `test-fixtures/`
-4. **E2E тесты** → `infra/test-env/test-services/`
+1. **Unit-тесты Master** → `_core/master/tests/unit/test_<component>.py`
+2. **Contract Kopia** → `_core/master/tests/contract/` (fake `kopia`, без патча `subprocess`)
+3. **Интеграционные Master** → `_core/master/tests/integration/test_<feature>.py`
+4. **Staging-сценарии** → `_core/master/tests/staging/` (`run_e2e.py` + fixtures)
+5. **CLI** → `_core/platform-cli/tests/` (subprocess через `platform2`/`make_env`;
+   патчи внутренних имён v2 запрещены)
 
-### Пример unit-теста для endpoint
-
-```python
-def test_get_service_success():
-    """Тест успешного получения сервиса."""
-    from app.main import app
-    from app.core.security import get_current_user
-    
-    # Настраиваем моки
-    app.state.discovery = mock_discovery
-    app.state.docker = mock_docker
-    app.dependency_overrides[get_current_user] = lambda: mock_current_user
-    
-    try:
-        client = TestClient(app)
-        response = client.get("/services/test-service")
-        assert response.status_code == 200
-    finally:
-        app.dependency_overrides.clear()
-```
-
-## [UPDATED] Troubleshooting
+## Troubleshooting
 
 | Проблема | Решение |
 |----------|---------|
-| `ModuleNotFoundError: croniter` | `poetry install` или `pip install croniter` |
-| `asyncio mode=STRICT` | Нужен `pytest-asyncio>=0.23` |
-| DinD не стартует | Проверить `--privileged` флаг |
-| Тесты падают на CI | Добавить `--no-cov` для ускорения |
-| `404 Not Found` в тестах | Проверить что endpoint существует (см. API Endpoints) |
-| Mock возвращает Mock | Добавить `.return_value = ...` |
-| **`ModuleNotFoundError: playwright`** | **Установить: `pip install playwright` или пропустить тест: `-k "not nicegui"`** |
-| **`sqlite3.OperationalError: unable to open database file`** | **Моки БД не работают. Проверить патчи `SessionLocal` в тестах BuiltInAuthProvider** |
-| **`AsyncClient.__init__() got unexpected keyword argument 'app'`** | **Обновить тест: использовать `AsyncClient(app=app)` → `AsyncClient(app=app, base_url="http://test")`** |
-| **Пустые каталоги `services/public/` и `services/internal/`** | **Скопировать тестовые сервисы: `cp -r infra/test-env/test-services/* services/`** |
+| `platform2 не найден в PATH` | `uv sync --locked --extra dev` и запуск через `uv run`, либо `pip install -e ".[dev]"` (venv `bin/` в `PATH`) |
+| `asyncio_mode=STRICT` в CLI | Добавить `@pytest.mark.asyncio` (в Master `--asyncio-mode=auto`) |
+| `RuntimeWarning: coroutine ... never awaited` | Неверный `AsyncMock`/корутина; в CI unit-прогон идёт с `-W error::RuntimeWarning` |
+| Новое/исправленное падение в baseline | Сравнить JUnit с `.github/ci/master-test-baseline.txt` (`compare_master_baseline.py`); baseline не расширять, исправленный ID удалить |
+| `docker_unavailable` / PermissionError | Проверить доступ к `/var/run/docker.sock`; для integration/full-deploy нужен Docker |
+| Staging не стартует | Проверить `.env` (`STAGING_KOPIA_SERVER_PASSWORD`, `STAGING_KOPIA_REPOSITORY_PASSWORD`) и Docker Compose; см. `tests/staging/README.md` |
+| `ModuleNotFoundError: playwright` | Устаревшая инструкция: Playwright-набора нет, зависимость не требуется |

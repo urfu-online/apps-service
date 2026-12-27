@@ -25,10 +25,17 @@ cd _core/platform-cli && ./install.sh
 
 ## Веб-интерфейс (NiceGUI)
 
-Master Service запускает UI на порту **8001** (маппинг `8001:8000`):
+Master Service запускает UI внутри контейнера на порту **8000**; в production порт на хост не публикуется.
 
-```
-http://localhost:8001
+- **Production:** UI доступен только через Caddy — `https://<PLATFORM_DOMAIN>/admin` (логин обязателен).
+- **Dev-профиль** (`docker-compose.dev.yml`): порт проброшен только на loopback — `http://127.0.0.1:8001`.
+
+```bash
+# production (через Caddy)
+https://<PLATFORM_DOMAIN>/admin
+
+# локальная разработка (dev compose)
+http://127.0.0.1:8001
 ```
 
 ### Страницы
@@ -51,7 +58,7 @@ http://localhost:8001
 
 ## API
 
-FastAPI API доступно на `http://localhost:8000`:
+FastAPI API слушает порт **8000** внутри контейнера Master (в production напрямую на хосте не публикуется — доступ через Caddy `/admin` или `docker exec platform-master curl ...`; в dev-профиле — `http://127.0.0.1:8001`):
 
 - **Swagger UI** → `/docs`
 - **ReDoc** → `/redoc`

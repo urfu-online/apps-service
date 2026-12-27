@@ -51,7 +51,11 @@ PLATFORM_API_TOKEN="${PLATFORM_API_TOKEN:-${API_TOKEN:-}}"  # для /api/servic
 CADDY_CONTAINER="${CADDY_CONTAINER:-caddy}"
 MASTER_CONTAINER="${MASTER_CONTAINER:-platform-master}"
 PLATFORM_NETWORK="${PLATFORM_NETWORK:-platform_network}"
-MASTER_API_URL="${MASTER_API_URL:-http://localhost:8001}"
+# Production не публикует порт Master на хост (expose 8000): по умолчанию
+# API опрашивается изнутри контейнера через docker exec. MASTER_API_URL —
+# опциональный override (например, dev loopback http://127.0.0.1:8001).
+MASTER_INTERNAL_URL="${MASTER_INTERNAL_URL:-http://127.0.0.1:8000}"
+MASTER_API_URL="${MASTER_API_URL:-}"
 CADDY_ADMIN_URL="${CADDY_ADMIN_URL:-http://localhost:2019}"
 LOG_SINCE="${LOG_SINCE:-24h}"
 
@@ -85,7 +89,8 @@ caddy_admin_get() {
   return 1
 }
 
-# Запрос к master API: с хоста, затем изнутри контейнера master (curl/python3).
+# Запрос к master API: с хоста (только если задан MASTER_API_URL), затем
+# изнутри контейнера master (curl/python3) — в prod порт 8001 не публикуется.
 # Результат: M_CODE, M_BODY. 0 — получили ответ.
 M_CODE=""; M_BODY=""
 master_api() {
@@ -93,23 +98,28 @@ master_api() {
   M_CODE=""; M_BODY=""
   local auth_args=()
   [ -n "$PLATFORM_API_TOKEN" ] && auth_args=(-H "Authorization: Bearer $PLATFORM_API_TOKEN")
-  if command -v curl >/dev/null 2>&1; then
+  if [ -n "$MASTER_API_URL" ] && command -v curl >/dev/null 2>&1; then
     out=$(curl -s --noproxy '*' -m 5 "${auth_args[@]}" -w $'\n%{http_code}' "$MASTER_API_URL$path" 2>/dev/null || true)
     if [ -n "$out" ] && [ "${out##*$'\n'}" != "$out" ]; then
       M_CODE="${out##*$'\n'}"; M_BODY="${out%$'\n'*}"; return 0
     fi
   fi
   if docker exec "$MASTER_CONTAINER" sh -c 'command -v curl' >/dev/null 2>&1; then
-    out=$(docker exec "$MASTER_CONTAINER" curl -s -m 5 -w $'\n%{http_code}' "http://localhost:8000$path" 2>/dev/null || true)
+    out=$(docker exec "$MASTER_CONTAINER" curl -s --noproxy '*' -m 5 "${auth_args[@]}" \
+      -w $'\n%{http_code}' "${MASTER_INTERNAL_URL}$path" 2>/dev/null || true)
     if [ -n "$out" ] && [ "${out##*$'\n'}" != "$out" ]; then
       M_CODE="${out##*$'\n'}"; M_BODY="${out%$'\n'*}"; return 0
     fi
   fi
   if docker exec "$MASTER_CONTAINER" sh -c 'command -v python3' >/dev/null 2>&1; then
-    out=$(docker exec "$MASTER_CONTAINER" python3 - "$path" <<'PY' 2>/dev/null || true
-import sys, http.client
+    out=$(docker exec -e "SMOKE_PLATFORM_TOKEN=$PLATFORM_API_TOKEN" "$MASTER_CONTAINER" python3 - "$path" <<'PY' 2>/dev/null || true
+import os, sys, http.client
 c = http.client.HTTPConnection("127.0.0.1", 8000, timeout=5)
-c.request("GET", sys.argv[1])
+headers = {}
+token = os.environ.get("SMOKE_PLATFORM_TOKEN", "")
+if token:
+    headers["Authorization"] = f"Bearer {token}"
+c.request("GET", sys.argv[1], headers=headers)
 r = c.getresponse()
 print(r.status)
 print(r.read().decode(errors="replace"))
@@ -445,8 +455,8 @@ else
       *)   warn "неожиданный ответ master: HTTP $M_CODE — $(printf '%s' "$M_BODY" | head -c 120)" ;;
     esac
   else
-    warn "master API недоступен (host: $MASTER_API_URL, и изнутри контейнера $MASTER_CONTAINER)"
-    hint "Проверьте, что master запущен и порт 8001 проброшен на хост."
+    warn "master API недоступен (host: ${MASTER_API_URL:-<не задан>}, и изнутри контейнера $MASTER_CONTAINER)"
+    hint "Проверьте, что контейнер $MASTER_CONTAINER запущен; в prod порт 8001 не публикуется — диагностика идёт через docker exec."
   fi
   if master_api "/api/tls/allowed"; then
     if printf '%s' "$M_BODY" | grep -q "$SERVICE_DOMAIN"; then

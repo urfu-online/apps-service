@@ -44,13 +44,13 @@
 | `health.interval` | `HealthConfigModel` | ✅ | По умолчанию `"30s"` (формат Go duration) |
 | `health.timeout` | `HealthConfigModel` | ✅ | По умолчанию `"10s"` |
 | `health.retries` | `HealthConfigModel` | ✅ | По умолчанию `3` |
-| `backup` | `BackupConfig` | ✅ | По умолчанию отключён. Модель `extra="forbid"` — лишние поля вызывают ошибку |
-| `backup.enabled` | `BackupConfig` | ✅ | По умолчанию `false`. Если `true`, требует env `KOPIA_REPOSITORY` и `KOPIA_REPOSITORY_PASSWORD` |
+| `backup` | `BackupConfig` | ✅ | По умолчанию отключён. Модель `extra="ignore"` — лишние поля игнорируются |
+| `backup.enabled` | `BackupConfig` | ✅ | По умолчанию `false`. Env не читает; при отсутствии Kopia-конфига операция возвращает `not_configured` |
 | `backup.schedule` | `BackupConfig` | ✅ | Cron-выражение, по умолчанию `"0 2 * * *"`. Валидируется через `croniter` |
 | `backup.retention_days` | `BackupConfig` | ✅ | По умолчанию `7`, диапазон `1..3650`. **Важно:** поле называется `retention_days`, не `retention` |
 | `backup.paths` | `BackupConfig` | ✅ | `List[str]`, по умолчанию `[]` |
 | `backup.databases` | `BackupConfig` | ✅ | `List[str]` — **строки подключения** (например `"postgresql://user:pass@host:5432/db"`), не объекты |
-| `backup.kopia_policy` | `BackupConfig` | ✅ | Dict с ключами `keep-daily`, `keep-weekly`, `keep-monthly`, `keep-annual` |
+| `backup.kopia_policy` | — | ❌ deprecated | Принимается без ошибки, но игнорируется с warning `backup.kopia_policy is deprecated and ignored`; используйте `retention_days` |
 | `backup.storage_type` | `BackupConfig` | ✅ | `"filesystem"` (по умолчанию) или `"s3"` |
 | `backup.s3_endpoint` | `BackupConfig` | ✅ | Обязателен при `storage_type: "s3"` |
 | `backup.s3_bucket` | `BackupConfig` | ✅ | Обязателен при `storage_type: "s3"` |
@@ -142,7 +142,7 @@
 4. **Срок хранения** — в днях, по умолчанию `7`.
 5. **Тип хранилища** — `filesystem` (по умолчанию) или `s3` (требует `s3_endpoint` и `s3_bucket`).
 
-> **Важно:** Если `backup.enabled: true`, в окружении master-сервиса должны быть установлены переменные `KOPIA_REPOSITORY` и `KOPIA_REPOSITORY_PASSWORD`. ИИ должен предупредить об этом.
+> **Важно:** `backup.enabled: true` не требует env для валидности манифеста (`BackupConfig` не читает окружение), но для реальных операций Kopia в окружении master-сервиса должен быть настроен доступ (`KOPIA_REPOSITORY_PASSWORD`; для Kopia 0.23 — `KOPIA_CONFIG_PATH`/client config и `KOPIA_HOST`/`KOPIA_PORT`). Без этого операция вернёт типизированную ошибку `not_configured`. ИИ должен предупредить об этом.
 
 ### 1.6. Теги
 
@@ -163,7 +163,7 @@
 4. **`type`** всегда `docker-compose` (единственный реализованный тип).
 5. **`backup.databases`** — список строк подключения (например `"postgresql://user:pass@host:5432/db"`), не объектов с полями `type`/`container`/`database`.
 6. **`backup.retention_days`** — поле называется `retention_days`, не `retention`.
-7. **`backup`** — модель `extra="forbid"`: нельзя добавлять поля, не предусмотренные моделью (например `storage_type: sftp` вызовет ошибку — допустимы только `filesystem` и `s3`).
+7. **`backup`** — модель `extra="ignore"`: лишние поля игнорируются; `storage_type` допускает только `filesystem` и `s3` (иначе ошибка валидации).
 8. **`visibility`** — указывается в манифесте, но фактически определяется расположением директории (`services/public/` или `services/internal/`).
 9. **Имя сервиса** — kebab-case, соответствует имени директории.
 10. **Несколько маршрутов** — можно указать несколько объектов в `routing` (например, `auto_subdomain` + `domain`).
@@ -477,12 +477,12 @@ docker exec <frontend-container> getent hosts backend <container_name_бэкен
 
 Если `backup.enabled: true`:
 
-1. **Переменные окружения** `KOPIA_REPOSITORY` и `KOPIA_REPOSITORY_PASSWORD` должны быть установлены в окружении master-сервиса (не в `.env` сервиса).
+1. **Kopia-доступ** должен быть настроен в окружении master-сервиса (не в `.env` сервиса): `KOPIA_REPOSITORY_PASSWORD`, для Kopia 0.23 — client config (`KOPIA_CONFIG_PATH`), `KOPIA_HOST`/`KOPIA_PORT`. Манифест от env не зависит: при отсутствии конфига операция возвращает `not_configured`.
 2. **`backup.paths`** — пути внутри контейнера сервиса (например `/app/data`).
 3. **`backup.databases`** — строки подключения к БД для дампа (например `"postgresql://user:pass@host:5432/dbname"`).
 4. **`backup.schedule`** — валидное cron-выражение (проверяется через `croniter`).
 5. **`backup.storage_type: s3`** — требует `s3_endpoint` и `s3_bucket`.
-6. **Модель `extra="forbid"`** — нельзя добавлять неизвестные поля (например `storage_type: sftp` вызовет ошибку валидации).
+6. **`storage_type`** — допустимы только `filesystem` и `s3` (иначе ошибка валидации); лишние поля в `backup:` игнорируются (`extra="ignore"`).
 
 ### 3.6. Локальные переопределения
 
@@ -530,7 +530,7 @@ routing:
   □ [Если subfolder] base_domain резолвится на IP сервера платформы
 
 □ Бэкапы (если включены)
-  □ Установлены KOPIA_REPOSITORY и KOPIA_REPOSITORY_PASSWORD в окружении master-сервиса
+  □ Настроен Kopia-доступ в окружении master-сервиса (`KOPIA_REPOSITORY_PASSWORD`; для Kopia 0.23 — `KOPIA_CONFIG_PATH`)
   □ [Если s3] Указаны s3_endpoint и s3_bucket
   □ [Если databases] Строки подключения валидны и доступны из master-контейнера
 
@@ -565,7 +565,7 @@ routing:
 | `health.interval` | Caddy templates | `health_interval` в Caddy reverse_proxy |
 | `health.timeout` | Health checker | Таймаут HTTP-запроса (парсится через `_parse_timeout`) |
 | `health.retries` | Health checker | Количество попыток перед пометкой unhealthy |
-| `backup.*` | BackupConfig (Kopia) | Валидация cron, env-переменных, storage_type |
+| `backup.*` | BackupConfig (Kopia) | Валидация cron, storage_type/s3-полей; env не читает (Kopia-конфиг проверяется операцией → `not_configured`) |
 | `tags` | UI | Фильтрация и категоризация |
 
 ---
@@ -577,11 +577,11 @@ routing:
 1. **Только `docker-compose`** — типы `docker`, `static`, `external` объявлены в моделях, но обработчики не реализованы.
 2. **Health check для `auto_subdomain`** — health checker не строит URL для `auto_subdomain` маршрутов. Если нужен health check, добавьте маршрут `domain`/`subfolder`/`port` или отключите проверку.
 3. **Health check цикл** — интервал цикла `health_check_loop()` захардкожен в `main.py` (30 секунд), не настраивается через `service.yml`. Поле `health.interval` влияет только на Caddy `health_interval`, не на периодичность проверок master-сервисом.
-4. **Бэкапы требуют env** — `KOPIA_REPOSITORY` и `KOPIA_REPOSITORY_PASSWORD` должны быть в окружении master-контейнера, а не в `.env` сервиса.
+4. **Бэкапы требуют Kopia-доступа** — `KOPIA_REPOSITORY_PASSWORD` (и для Kopia 0.23 — `KOPIA_CONFIG_PATH`/client config) должны быть в окружении master-контейнера, а не в `.env` сервиса; без них операция возвращает `not_configured`, манифест остаётся валидным.
 5. **Нет миграций БД** — схема создаётся через `create_all()` при старте, Alembic не настроен.
 6. **Telegram-уведомления** — работают автономно (через `TelegramNotifier` в `main.py`), настройки в `service.yml` игнорируются. Для работы требуются `TELEGRAM_BOT_TOKEN` и `TELEGRAM_CHAT_IDS` в окружении master-сервиса.
 7. **Лейбл `platform.service`** — DockerManager использует его для поиска контейнеров при `stop`/`restart`/`logs`/`stats`. Генерируемый `docker-compose.yml` не добавляет его автоматически — добавите вручную.
-8. **`backup` модель `extra="forbid"`** — нельзя добавлять неизвестные поля (например `storage_type: sftp`). Допустимы только `filesystem` и `s3`.
+8. **`backup` storage_type** — допустимы только `filesystem` и `s3` (иначе ошибка валидации); неизвестные поля в `backup:` игнорируются (`extra="ignore"`).
 9. **Docker socket** — master-сервис монтирует `/var/run/docker.sock`, управляет контейнерами на хосте. Сервисы должны быть в той же Docker-сети `platform_network`.
 10. **Коллизии DNS-алиасов на `platform_network`** — общая сеть разделяется всеми сервисами платформы; generic-имена compose-сервисов (`backend`, `frontend`, `db`, `api`) могут совпадать с чужими. Docker DNS вернёт случайный из совпавших IP, nginx кеширует его при старте → стабильные `502 Connection refused` на чужой IP. Используйте `container_name` в прокси-конфигах (см. §3.2).
 
@@ -612,7 +612,7 @@ routing:
 
 5. Выдать чек-лист требований (Шаг 3.7).
 
-6. Если backup.enabled — предупредить про KOPIA_REPOSITORY / KOPIA_REPOSITORY_PASSWORD.
+6. Если backup.enabled — предупредить, что для операций Kopia нужен Kopia-доступ в окружении master-сервиса (`KOPIA_REPOSITORY_PASSWORD`, для Kopia 0.23 — `KOPIA_CONFIG_PATH`); манифест от env не зависит.
 
 7. Если routing только auto_subdomain и health.enabled — предупредить про ограничение health checker.
 ```

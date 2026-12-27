@@ -82,7 +82,7 @@ platform list
 ```
 
 Сервис появится:
-- ✅ В UI Master Service (`http://localhost:8001`)
+- ✅ В UI Master Service (`https://<PLATFORM_DOMAIN>/admin`; в dev-профиле — `http://127.0.0.1:8001`)
 - ✅ В роутинге Caddy с автоподдоменом `https://my-app.apps.urfu.online`
 - ✅ С автоматическим SSL-сертификатом (выпускается при первом запросе)
 - ✅ В health check мониторинге (каждые 30s)

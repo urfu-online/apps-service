@@ -9,10 +9,15 @@ _core/master/
 ├── app/
 │   ├── api/                # REST API endpoints
 │   │   └── routes/         # services, deployments, logs, backups, health, users
+│   ├── application/        # Прикладные фасады для UI/API
+│   │   └── log_operations.py # LogOperations: чтение/поиск/экспорт логов + аудит
 │   ├── core/               # Ядро: БД, события, безопасность
 │   │   ├── database.py     # SQLAlchemy, создание таблиц
 │   │   ├── events.py       # EventBus (pub/sub)
-│   │   └── security.py     # Keycloak + Builtin auth
+│   │   ├── security.py     # Keycloak + Builtin auth
+│   │   ├── access.py       # Principal, AuthMode, AccessGuard, authorized_page/callback, Socket.IO auth
+│   │   ├── audit.py        # AuditEvent/AuditSink → логгер master.audit
+│   │   └── middleware.py   # MasterAccessMiddleware (allowlist, 401 на /api/*, read_only 403, socket handshake)
 │   ├── models/             # SQLAlchemy модели
 │   ├── services/           # Бизнес-логика
 │   │   ├── discovery.py    # ServiceDiscovery (сканирование сервисов)
@@ -20,9 +25,10 @@ _core/master/
 │   │   ├── docker_manager.py# Deploy/stop/restart
 │   │   ├── health_checker.py# HTTP health checks
 │   │   ├── backup_manager.py# Бэкапы (rsync, pg_dump)
-│   │   ├── log_manager.py  # Логи (заглушка)
+│   │   ├── log_manager.py  # Логи Docker (кэш/экспорт; UI/API — через LogOperations)
 │   │   └── notifier.py     # Telegram уведомления
 │   ├── ui/                 # NiceGUI интерфейс
+│   │   └── login_page.py   # Форма /login, подписанная сессия, logout
 │   ├── config.py           # Настройки (pydantic-settings)
 │   └── main.py             # Точка входа, lifespan, background tasks
 ├── tests/
@@ -101,7 +107,15 @@ make test-html  # pytest --cov + открыть HTML-отчёт
 - Swagger → `http://localhost:8000/docs`
 - ReDoc → `http://localhost:8000/redoc`
 
-Порт 8000 маппится на 8001 контейнера (`8001:8000`).
+### Доступ и сетевая политика
+
+- В production (`docker-compose.yml`) порт Master не публикуется на хост: только `expose: ["8000"]` внутри `platform_network`, наружу — через Caddy (subfolder `/admin`). Прямой доступ к `http://localhost:8001` в production отсутствует; для отладки используйте `docker compose exec`/port-forward.
+- В dev-профиле (`docker-compose.dev.yml`) порт публикуется только на loopback: `127.0.0.1:8001:8000` (было `8001:8000` на всех интерфейсах).
+- **UI-логин и сессия**: публичный `GET/POST /login` проверяет credentials через `AuthProvider.authenticate()` и сохраняет `Principal` в подписанной сессии `app.storage.user` (`storage_secret=SECRET_KEY`) и подписанной Starlette session-cookie. `POST /login/logout` (и кнопка «Выход») очищает сессию. Все `@ui.page` обёрнуты `authorized_page` (без сессии в `required` — форма логина), все `on_click`/`on_change`/`table.on`/`ui.on` — `authorized_callback` (мутации требуют `require_mutation`). Socket.IO handshake анонимного соединения отклоняется; principal соединения сохраняется, каждое мутирующее событие повторно проверяет `require_mutation(principal)`/актуальность сессии.
+- `MASTER_UI_AUTH_MODE` (`required` по умолчанию | `read_only`): в `read_only` страницы рендерятся без логина, но все мутации (UI/event/Socket.IO и мутирующие HTTP API) отклоняются (`403`); `/login` в `read_only` сессию не открывает. Если auth-провайдер не сконфигурирован/недоступен — фактический режим `read_only` (fail-closed).
+- HTTP API сохраняет Bearer-контракт: не-allowlist `/api/*` без валидного `Authorization: Bearer <token>` получают `401` до обработчика. Публичный allowlist: `/healthz`, `/readyz`, `/metrics`, `/api/tls/validate`, маршруты входа/статики логина (`/login`, `/login/logout`, статика).
+- **Логи**: `api/routes/logs.py` и `ui/logs_page.py` работают через `LogOperations` (`app.state.log_operations`) — чтение/поиск/статистика/экспорт; экспорт пишет `AuditEvent(logs.export)` с `Principal` и в `read_only` отклоняется (`403`). Прямой доступ UI/API к `app.state.log_manager` не используется. `TailSpec` — T2.5.
+- События аудита пишутся структурным JSON в логгер `master.audit` (без секретов, best-effort).
 
 ## БД
 

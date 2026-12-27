@@ -299,7 +299,7 @@
    ```bash
    docker exec _core-master-1 env | grep KOPIA
    ```
-   Убедитесь, что установлены `KOPIA_REPOSITORY` и `KOPIA_REPOSITORY_PASSWORD`.
+   Убедитесь, что в окружении Master настроен Kopia-доступ: `KOPIA_REPOSITORY_PASSWORD` (и для Kopia 0.23 — `KOPIA_CONFIG_PATH`/client config, `KOPIA_HOST`/`KOPIA_PORT`); `KOPIA_REPOSITORY` — инфо/диагностика.
 
 3. **Проверьте статус Kopia репозитория:**
    ```bash

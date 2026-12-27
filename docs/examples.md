@@ -39,10 +39,6 @@ backup:
   retention_days: 30
   paths:
     - ./public
-  kopia_policy:
-    keep-daily: 7
-    keep-weekly: 4
-    keep-monthly: 6
   storage_type: filesystem
 
 ```
@@ -93,10 +89,6 @@ backup:
     - type: postgres
       container: db
       database: users
-  kopia_policy:
-    keep-daily: 7
-    keep-weekly: 4
-    keep-monthly: 6
   storage_type: filesystem
 
 dependencies:
