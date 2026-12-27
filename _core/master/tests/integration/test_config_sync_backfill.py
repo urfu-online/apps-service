@@ -431,7 +431,7 @@ async def test_watch_trigger_sync_with_caddy_regeneration(
     changed_file = services_root / "public" / "demo" / "service.yml"
     _write_service(services_root, "public", "demo", retention_days=21)
 
-    async def fake_awatch(path):
+    async def fake_awatch(path, watch_filter=None):
         yield {("modified", str(changed_file))}
 
     monkeypatch.setattr(watchfiles, "awatch", fake_awatch)

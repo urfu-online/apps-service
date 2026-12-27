@@ -22,6 +22,7 @@ from app.core.security import KeycloakAuthProvider, BuiltInAuthProvider, set_aut
 from app.core.database import get_async_db, AsyncSessionLocal
 from app.services.backup_scheduler import ScheduledBackupRunner, backup_scheduler
 from app.services import ServiceDiscovery
+from app.services.discovery import _is_service_config_file
 from app.services.config_catalog import ServiceConfigCatalog
 from app.repositories.config_projection import ConfigProjection
 from app.services.health_checker import HealthChecker
@@ -626,17 +627,50 @@ async def health_check_loop(app: FastAPI):
         await asyncio.sleep(30)
 
 
+def _silence_watchfiles_loggers() -> None:
+    """Приглушить INFO-спам watchfiles (``N change detected`` каждые ~100 мс
+    от записи сервисов в data/logs): WARNING+ (полезные ошибки) сохраняются.
+    """
+    logging.getLogger("watchfiles").setLevel(logging.WARNING)
+    logging.getLogger("watchfiles.main").setLevel(logging.WARNING)
+
+
+def _make_service_config_watch_filter():
+    """``watch_filter`` для ``awatch``: только конфиги сервисов.
+
+    Пропускает лишь ``service.yml``/``service.local.yml``/``docker-compose.yml``
+    (общий предикат discovery ``_is_service_config_file``), не реагирует на
+    data/logs и прочие файлы под SERVICES_PATH. Композиция с ``DefaultFilter``
+    watchfiles сохраняет его штатные игноры (.git, .venv, кэши и т.п.).
+    """
+
+    from watchfiles import DefaultFilter
+
+    default_filter = DefaultFilter()
+
+    def watch_filter(change, path) -> bool:
+        return _is_service_config_file(str(path)) and bool(
+            default_filter(change, str(path))
+        )
+
+    return watch_filter
+
+
 async def watch_services_changes(app: FastAPI):
     """Отслеживание изменений в конфигурации сервисов.
 
-    ``awatch`` debounce'ит пачку событий; после каждого ``scan_all()`` хук
-    discovery синхронно синхронизирует SQL-проекцию (``catalog.sync``) до
-    перегенерации Caddy.
+    ``awatch`` с ``watch_filter`` пропускает только конфиги сервисов и
+    debounce'ит пачку событий; после каждого ``scan_all()`` хук discovery
+    синхронно синхронизирует SQL-проекцию (``catalog.sync``) до перегенерации
+    Caddy. Внутренняя ``any()``-проверка — защита в глубину на случай
+    событий вне фильтра.
     """
+    _silence_watchfiles_loggers()
     from watchfiles import awatch
 
-    async for changes in awatch(settings.SERVICES_PATH):
-        if any("service.yml" in path or "docker-compose.yml" in path for _, path in changes):
+    watch_filter = _make_service_config_watch_filter()
+    async for changes in awatch(settings.SERVICES_PATH, watch_filter=watch_filter):
+        if any(_is_service_config_file(str(path)) for _, path in changes):
             await app.state.discovery.scan_all()
             await app.state.caddy.regenerate_all(app.state.discovery.services)
             await app.state.telegram_notifier.send("🔄 Services configuration updated")
