@@ -14,11 +14,15 @@
   поля записи routing;
 - ``status``: ``{schema_version, scope, complete, sources, elapsed_s, sections,
   summary}``; секция — ``{state, data?, observations?, findings?}``; у
-  observation ровно ``{source, stale, note}``; findings — в ValidationReport-виде
-  §10.4 плюс ``cost`` из реестра проверок рядом с ``check`` (§3.4);
+  observation ``{source, stale, note}`` + аддитивный ``failure_kind``
+  (§3.3.6, schema_version=1); findings — в ValidationReport-виде §10.4 плюс
+  ``cost`` из реестра проверок рядом с ``check`` (§3.4); новые поля
+  ``ServiceStatusRow.reason``, ``HealthResult.failure_kind/history_*`` —
+  аддитивны;
 - ``info``: ``{schema_version, cli_version, project_root, project_root_source,
   paths, dependencies, environment}`` (§7: ``version: null`` допустим,
-  отсутствующий ``note`` не изобретается).
+  отсутствующий ``note`` не изобретается; ``paths`` содержит резолвленные
+  ``AppConfig``-пути, у зависимостей аддитивно ``failure_kind``/``http_status``).
 
 Timestamps — ISO-8601 UTC со ``Z``; длительности — секунды числом (§7.6).
 Печати нет — результат возвращается в ``RenderedOut`` (ADR-003).
@@ -34,6 +38,7 @@ from apps_platform.core.models import (
     BackupRow,
     CatalogEntry,
     ContainerRef,
+    DependencyStatus,
     Finding,
     FixSuggestion,
     HealthRow,
@@ -64,11 +69,12 @@ def _iso(dt: datetime) -> str:
 
 
 def _observation_json(observation: Observation) -> dict[str, object]:
-    """Observation по §7: ровно ``{source, stale, note}`` (note — null без причины)."""
+    """Observation по §7 + аддитивный ``failure_kind`` (§3.3.6, schema_version=1)."""
     return {
         "source": str(observation.source.value),
         "stale": observation.stale,
         "note": observation.note,
+        "failure_kind": observation.failure_kind.value if observation.failure_kind is not None else None,
     }
 
 
@@ -111,6 +117,7 @@ def _service_row_json(row: ServiceStatusRow) -> dict[str, object]:
         "state": row.state.value,
         "routing": row.service.routing.value if row.service.routing is not None else None,
         "url": row.url,
+        "reason": row.reason,
         "containers": [_container_json(container) for container in row.containers],
     }
 
@@ -125,6 +132,10 @@ def _health_row_json(row: HealthRow) -> dict[str, object]:
         "reason": result.reason,
         "stale": result.stale,
         "history": result.history,
+        "failure_kind": result.failure_kind.value if result.failure_kind is not None else None,
+        "history_source": result.history_source.value if result.history_source is not None else None,
+        "history_observed_at": _iso(result.history_observed_at) if result.history_observed_at is not None else None,
+        "history_stale": result.history_stale,
     }
 
 
@@ -222,6 +233,8 @@ def _route_json(route: RoutingEntry) -> dict[str, object]:
         value = getattr(route, field)
         if value is not None:
             payload[field] = value
+    if route.strip_prefix is False:
+        payload["strip_prefix"] = False
     if route.auto_subdomain:
         payload["auto_subdomain"] = True
     return payload
@@ -251,6 +264,22 @@ def render_catalog(result: object) -> RenderedOut:
     return RenderedOut(stdout=json.dumps(payload, ensure_ascii=False) + "\n")
 
 
+def _dependency_json(dependency: DependencyStatus) -> dict[str, object]:
+    """Зависимость info: базовые ключи + аддитивные ``failure_kind``/``http_status`` (§3.3.6)."""
+    payload: dict[str, object] = {
+        "name": dependency.name,
+        "version": dependency.version,
+        "available": dependency.available,
+    }
+    if dependency.note is not None:
+        payload["note"] = dependency.note
+    if dependency.failure_kind is not None:
+        payload["failure_kind"] = dependency.failure_kind.value
+    if dependency.http_status is not None:
+        payload["http_status"] = dependency.http_status
+    return payload
+
+
 def render_info(result: object) -> RenderedOut:
     """``InfoReport`` → JSON-объект §7 в stdout (фиксированные ключи, ``null`` — нет значения)."""
     if not isinstance(result, InfoReport):
@@ -265,16 +294,11 @@ def render_info(result: object) -> RenderedOut:
             "user_config": str(result.paths.user_config) if result.paths.user_config is not None else None,
             "cache_dir": str(result.paths.cache_dir) if result.paths.cache_dir is not None else None,
             "locks_dir": str(result.paths.locks_dir) if result.paths.locks_dir is not None else None,
+            "services_root": str(result.paths.services_root) if result.paths.services_root is not None else None,
+            "core_root": str(result.paths.core_root) if result.paths.core_root is not None else None,
+            "caddy_conf_d": str(result.paths.caddy_conf_d) if result.paths.caddy_conf_d is not None else None,
         },
-        "dependencies": [
-            {
-                "name": dependency.name,
-                "version": dependency.version,
-                "available": dependency.available,
-                **({"note": dependency.note} if dependency.note is not None else {}),
-            }
-            for dependency in result.dependencies
-        ],
+        "dependencies": [_dependency_json(dependency) for dependency in result.dependencies],
         "environment": {
             "no_color": result.environment.no_color,
             "term": result.environment.term,

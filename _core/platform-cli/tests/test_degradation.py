@@ -81,7 +81,72 @@ def test_status_caddy_missing_partial_exit0(prod: Path) -> None:
     data = json.loads(result.stdout)
     assert data["complete"] is False
     observations = [obs for section in data["sections"].values() for obs in section.get("observations", [])]
-    assert any(obs.get("source") == "caddy" for obs in observations)
+    caddy_obs = [obs for obs in observations if obs.get("source") == "caddy"]
+    assert caddy_obs and any("conf.d" in (obs.get("note") or "") for obs in caddy_obs)
+    assert data["sections"]["problems"]["state"] == "partial"
+
+
+def test_status_caddy_empty_conf_d_is_complete(prod: Path) -> None:
+    """H8/X13: существующий пустой conf.d → ``empty`` (complete + note «маршрутов нет»)."""
+    conf_d = prod / "_core" / "caddy" / "conf.d"
+    for caddy_file in conf_d.glob("*.caddy"):
+        caddy_file.unlink()
+    result = _run(prod, "status", "--sections", "problems", "--json")
+    assert result.returncode == 0
+    data = json.loads(result.stdout)
+    problems = data["sections"]["problems"]
+    assert problems["state"] == "complete"
+    assert data["complete"] is True
+    caddy_obs = [obs for obs in problems.get("observations", []) if obs.get("source") == "caddy"]
+    assert caddy_obs and any(obs.get("note") == "маршрутов нет" for obs in caddy_obs)
+
+
+def test_status_caddy_unreadable_file_is_partial(prod: Path) -> None:
+    """H8: нечитаемый отдельный файл conf.d при читаемом каталоге → ``partial``."""
+    conf_d = prod / "_core" / "caddy" / "conf.d"
+    (conf_d / "broken.caddy").write_bytes(b"\xff\xfe\x00")
+    result = _run(prod, "status", "--sections", "problems", "--json")
+    assert result.returncode == 0
+    data = json.loads(result.stdout)
+    problems = data["sections"]["problems"]
+    assert problems["state"] == "partial"
+    assert data["complete"] is False
+    caddy_obs = [obs for obs in problems.get("observations", []) if obs.get("source") == "caddy"]
+    assert caddy_obs and any("broken.caddy" in (obs.get("note") or "") for obs in caddy_obs)
+
+
+# --- Файловая система (обязательный источник, H8) ---------------------------------------------
+
+
+def test_status_missing_services_root_is_config_not_found_exit3(prod: Path) -> None:
+    """H8: отсутствие обязательного ``services_root`` → ``config_not_found`` / exit 3."""
+    shutil.rmtree(prod / "services")
+    result = _run(prod, "status", "--json")
+    assert result.returncode == 3
+    assert result.stderr == ""
+    payload = json.loads(result.stdout)
+    assert payload["error"]["code"] == "config_not_found"
+
+
+def test_service_list_missing_services_root_is_config_not_found_exit3(prod: Path) -> None:
+    """H8: ``service list`` при отсутствующем ``services_root`` → exit 3, не пустой каталог."""
+    shutil.rmtree(prod / "services")
+    result = _run(prod, "service", "list", "--json")
+    assert result.returncode == 3
+    assert result.stderr == ""
+    payload = json.loads(result.stdout)
+    assert payload["error"]["code"] == "config_not_found"
+
+
+def test_info_missing_services_root_stays_exit0(prod: Path) -> None:
+    """H8: ``info`` остаётся lenient (exit 0) при отсутствующем ``services_root``."""
+    shutil.rmtree(prod / "services")
+    result = _run(prod, "info", "--json")
+    assert result.returncode == 0
+    assert result.stderr == ""
+    payload = json.loads(result.stdout)
+    assert payload["schema_version"] == 1
+    assert "sources" not in payload  # info не выдаёт успешный пустой источник
 
 
 # --- Master (опциональный) --------------------------------------------------------------------

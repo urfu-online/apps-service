@@ -6,6 +6,7 @@ import ast
 import dataclasses
 import inspect
 import json
+import threading
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -16,13 +17,19 @@ from apps_platform.core import models
 from apps_platform.core.models import (
     BackupRow,
     CaddyRoute,
+    CaddyRouteKind,
+    CaddyRouteOrigin,
     CatalogEntry,
     ContainerFact,
     ContainerRef,
     Deadline,
     DeadlinePolicy,
     DependencyStatus,
+    Diagnostic,
     EnvironmentFacts,
+    ExecutionContext,
+    FailedItem,
+    FailureKind,
     Finding,
     FindingLevel,
     FixSuggestion,
@@ -32,15 +39,18 @@ from apps_platform.core.models import (
     HealthState,
     InfoPaths,
     InfoReport,
+    ManifestIssue,
     MasterInfo,
     Observation,
     ObservationSource,
+    OutcomeKind,
     ProbeKind,
     ProbeTarget,
     ProjectRootSource,
     ResourceRow,
     Routing,
     RoutingEntry,
+    ScopeSelection,
     SectionResult,
     SectionState,
     ServiceCatalog,
@@ -49,6 +59,7 @@ from apps_platform.core.models import (
     ServiceRef,
     ServiceState,
     ServiceStatusRow,
+    SourceOutcome,
     StatusReport,
     StatusSummary,
     ValidationReport,
@@ -111,9 +122,16 @@ def test_observation_frozen() -> None:
     obs = Observation(source=ObservationSource.MASTER, observed_at=datetime.now(UTC))
     with pytest.raises(dataclasses.FrozenInstanceError):
         obs.stale = True  # type: ignore[misc]
-    assert {f.name for f in dataclasses.fields(Observation)} == {"source", "observed_at", "stale", "note"}
+    assert {f.name for f in dataclasses.fields(Observation)} == {
+        "source",
+        "observed_at",
+        "stale",
+        "note",
+        "failure_kind",
+    }
     assert obs.stale is False
     assert obs.note is None
+    assert obs.failure_kind is None
 
 
 def test_fixsuggestion_frozen() -> None:
@@ -168,7 +186,7 @@ def test_deadline_policy_frozen() -> None:
     ("enum_cls", "expected"),
     [
         (Visibility, {"public", "internal", "core"}),
-        (Routing, {"domain", "subfolder", "port", "path", "none"}),
+        (Routing, {"domain", "subfolder", "port", "path", "auto_subdomain", "none"}),
         (SectionState, {"complete", "partial", "unavailable"}),
         (FindingLevel, {"error", "warning", "note"}),
         (ObservationSource, {"filesystem", "docker", "caddy", "master", "direct_probe"}),
@@ -188,6 +206,7 @@ def test_enum_members_by_name() -> None:
     assert Routing.SUBFOLDER.value == "subfolder"
     assert Routing.PORT.value == "port"
     assert Routing.PATH.value == "path"
+    assert Routing.AUTO_SUBDOMAIN.value == "auto_subdomain"
     assert Routing.NONE.value == "none"
     assert SectionState.COMPLETE.value == "complete"
     assert SectionState.PARTIAL.value == "partial"
@@ -335,6 +354,7 @@ def test_routingentry_frozen_and_defaults() -> None:
         "internal_port",
         "container_name",
         "auto_subdomain",
+        "strip_prefix",
     }
 
 
@@ -425,7 +445,45 @@ def test_healthresult_unknown_allows_reason() -> None:
         "reason",
         "stale",
         "history",
+        "failure_kind",
+        "history_source",
+        "history_observed_at",
+        "history_stale",
     }
+    assert result.failure_kind is None
+    assert result.history_source is None
+    assert result.history_observed_at is None
+    assert result.history_stale is False
+
+
+def test_healthresult_history_provenance_does_not_change_source() -> None:
+    """M6: история Master несёт отдельные provenance-поля, source остаётся direct_probe."""
+    observed = datetime.now(UTC)
+    result = HealthResult(
+        state=HealthState.OK,
+        source=ObservationSource.DIRECT_PROBE,
+        observed_at=observed,
+        history="падает 12 мин",
+        history_source=ObservationSource.MASTER,
+        history_observed_at=observed,
+        history_stale=True,
+    )
+    assert result.source is ObservationSource.DIRECT_PROBE
+    assert result.history_source is ObservationSource.MASTER
+    assert result.history_observed_at == observed
+    assert result.history_stale is True
+
+
+def test_scope_selection_explicit_service_flag() -> None:
+    """M5: ScopeSelection хранит факт явного service, а не len(scope) == 1."""
+    ref = ServiceRef(name="api", path=Path("services/public/api"), visibility=Visibility.PUBLIC)
+    implicit = ScopeSelection(services=(ref,))
+    explicit = ScopeSelection(services=(ref,), explicit_service=True)
+    assert implicit.explicit_service is False
+    assert explicit.explicit_service is True
+    assert {f.name for f in dataclasses.fields(ScopeSelection)} == {"services", "explicit_service"}
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        explicit.explicit_service = False  # type: ignore[misc]
 
 
 def test_servicematch_frozen() -> None:
@@ -519,6 +577,15 @@ def test_service_status_row_and_health_row_frozen() -> None:
     with pytest.raises(dataclasses.FrozenInstanceError):
         row.state = ServiceState.EXITED  # type: ignore[misc]
     assert row.containers[0].name == "api-web-1"
+    assert row.reason is None
+    unknown_row = ServiceStatusRow(
+        service=ref,
+        visibility=Visibility.PUBLIC,
+        state=ServiceState.UNKNOWN,
+        routing_label="URL отсутствует",
+        reason="Docker недоступен",
+    )
+    assert unknown_row.reason == "Docker недоступен"
     health_row = HealthRow(
         service=ref,
         result=HealthResult(
@@ -567,6 +634,16 @@ def test_dependency_info_and_environment_frozen() -> None:
     with pytest.raises(dataclasses.FrozenInstanceError):
         dependency.available = False  # type: ignore[misc]
     assert dependency.note is None
+    assert dependency.failure_kind is None
+    assert dependency.http_status is None
+    failed_dep = DependencyStatus(
+        name="master",
+        available=False,
+        failure_kind=FailureKind.HTTP_NON_2XX,
+        http_status=503,
+    )
+    assert failed_dep.failure_kind is FailureKind.HTTP_NON_2XX
+    assert failed_dep.http_status == 503
     report = InfoReport(
         cli_version="2.0.0.dev",
         project_root=Path("/apps"),
@@ -579,7 +656,17 @@ def test_dependency_info_and_environment_frozen() -> None:
         report.cli_version = "9.9.9"  # type: ignore[misc]
     assert report.project_root_source is ProjectRootSource.MARKER
     assert report.paths.user_config is None
+    assert report.paths.services_root is None
+    assert report.paths.core_root is None
+    assert report.paths.caddy_conf_d is None
     assert report.environment.ssl_verify is True
+    rich_paths = InfoPaths(
+        services_root=Path("/apps/services"),
+        core_root=Path("/apps/_core"),
+        caddy_conf_d=Path("/apps/_core/caddy/conf.d"),
+    )
+    assert rich_paths.services_root == Path("/apps/services")
+    assert rich_paths.caddy_conf_d == Path("/apps/_core/caddy/conf.d")
 
 
 def test_adapter_models_frozen() -> None:
@@ -591,10 +678,132 @@ def test_adapter_models_frozen() -> None:
     with pytest.raises(dataclasses.FrozenInstanceError):
         info.available = True  # type: ignore[misc]
     assert info.compatible is None
+    assert info.http_status is None
+    assert info.failure_kind is None
+    failed_info = MasterInfo(
+        available=False,
+        note="HTTP 503",
+        http_status=503,
+        failure_kind=FailureKind.HTTP_NON_2XX,
+    )
+    assert failed_info.http_status == 503
+    assert failed_info.failure_kind is FailureKind.HTTP_NON_2XX
     snapshot = HealthSnapshot(state=HealthState.OK, history="падает 12 мин", probe_match=True)
     with pytest.raises(dataclasses.FrozenInstanceError):
         snapshot.history = "other"  # type: ignore[misc]
     assert snapshot.observed_at is None
+
+
+def test_manifest_issue_diagnostic_and_caddy_origin_models() -> None:
+    ref = ServiceRef(name="api", path=Path("services/public/api"), visibility=Visibility.PUBLIC)
+    issue = ManifestIssue(ref=ref, code="invalid-yaml", detail="YAML syntax: bad")
+    assert issue.ref == ref and issue.code == "invalid-yaml"
+    diagnostic = Diagnostic(code="manifest/path-shadow", detail="x", index=1)
+    assert diagnostic.level is FindingLevel.WARNING
+    assert diagnostic.index == 1
+    route = CaddyRoute(domain="api.example.test", path="", upstream="")
+    assert route.origin is CaddyRouteOrigin.MANUAL
+    assert route.kind is CaddyRouteKind.PROXY_ROUTE
+    assert CaddyRouteOrigin.GENERATED.value == "generated"
+    assert CaddyRouteKind.SYNTHETIC_SITE.value == "synthetic_site"
+
+
+@pytest.mark.parametrize(
+    ("enum_cls", "expected"),
+    [
+        (OutcomeKind, {"not_queried", "success", "empty", "partial", "unavailable"}),
+        (
+            FailureKind,
+            {"transport_unreachable", "timeout", "http_non_2xx", "not_configured", "unknown"},
+        ),
+    ],
+)
+def test_outcome_and_failure_kind_closed_value_set(enum_cls, expected) -> None:
+    assert {member.value for member in enum_cls} == expected
+    for value in expected:
+        assert enum_cls(value).value == value
+
+
+def test_failed_item_and_source_outcome_frozen() -> None:
+    item = FailedItem(item_id="api", reason="HTTP 404", failure_kind=FailureKind.HTTP_NON_2XX)
+    assert item.item_id == "api"
+    assert item.failure_kind is FailureKind.HTTP_NON_2XX
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        item.reason = "other"  # type: ignore[misc]
+
+    outcome = SourceOutcome.success(["a"], observed_at=datetime.now(UTC))
+    assert outcome.kind is OutcomeKind.SUCCESS
+    assert outcome.data == ["a"]
+    assert outcome.failure_kind is None
+    assert outcome.stale is False
+    assert outcome.failed_items == ()
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        outcome.kind = OutcomeKind.EMPTY  # type: ignore[misc]
+    assert {f.name for f in dataclasses.fields(SourceOutcome)} == {
+        "kind",
+        "data",
+        "reason",
+        "failure_kind",
+        "observed_at",
+        "stale",
+        "failed_items",
+    }
+
+
+def test_source_outcome_factories_preserve_kind_and_reason() -> None:
+    observed = datetime.now(UTC)
+    empty = SourceOutcome.empty(data=[], observed_at=observed)
+    assert empty.kind is OutcomeKind.EMPTY
+    assert empty.data == []
+    assert empty.observed_at == observed
+
+    failed = FailedItem(item_id="svc", reason="HTTP 500", failure_kind=FailureKind.HTTP_NON_2XX)
+    partial = SourceOutcome.partial(
+        data=["good"],
+        reason="частичный отказ",
+        failure_kind=FailureKind.HTTP_NON_2XX,
+        failed_items=(failed,),
+        observed_at=observed,
+    )
+    assert partial.kind is OutcomeKind.PARTIAL
+    assert partial.data == ["good"]
+    assert partial.failed_items == (failed,)
+
+    unavailable = SourceOutcome.unavailable(
+        reason="deadline expired",
+        failure_kind=FailureKind.TIMEOUT,
+        observed_at=observed,
+    )
+    assert unavailable.kind is OutcomeKind.UNAVAILABLE
+    assert unavailable.data is None
+    assert unavailable.reason == "deadline expired"
+    assert unavailable.failure_kind is FailureKind.TIMEOUT
+
+    not_queried = SourceOutcome.not_queried(observed_at=observed)
+    assert not_queried.kind is OutcomeKind.NOT_QUERIED
+    assert not_queried.data is None
+
+    typed: SourceOutcome[list[int]] = SourceOutcome.success([1, 2], observed_at=observed)
+    assert typed.data == [1, 2]
+
+
+def test_execution_context_remaining_and_expired_with_cancel() -> None:
+    ctx = ExecutionContext(deadline=Deadline.after(5.0))
+    assert not ctx.expired()
+    assert 0.0 < ctx.remaining() <= 5.0
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        ctx.deadline = Deadline.after(1.0)  # type: ignore[misc]
+
+    ctx.cancel_event.set()
+    assert ctx.expired() is True
+    assert ctx.remaining() == 0.0
+
+
+def test_execution_context_expired_deadline() -> None:
+    expired = ExecutionContext(deadline=Deadline(1.0, now=time.monotonic() - 10.0))
+    assert expired.expired() is True
+    assert expired.remaining() == 0.0
+    assert isinstance(expired.cancel_event, threading.Event)
 
 
 def test_domain_module_imports_are_clean() -> None:

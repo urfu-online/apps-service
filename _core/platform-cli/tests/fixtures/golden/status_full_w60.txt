@@ -1,8 +1,8 @@
 Платформа: 2 из 4 сервисов работают, 2 требуют внимания   [fs+docker+caddy+probe, 1.4s]
 
-  NAME        VIS       STATUS     HEALTH                           AGE
-  api         public    ● running  health ✘ failing, падает 12 мин  10s назад
-  web         public    ● running  health ✔ ok                      10s назад
+  NAME        VIS       STATUS     HEALTH                                    AGE
+  api         public    ● running  health ✘ failing, падает 12 мин (master)  10s назад
+  web         public    ● running  health ✔ ok                               10s назад
   imap-proxy  internal  ● running  health не настроен
   legacy      public    ○ exited
 

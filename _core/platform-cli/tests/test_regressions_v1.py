@@ -24,7 +24,7 @@ from subprocess import CompletedProcess
 import pytest
 
 from apps_platform.sources.filesystem import NO_HTTP_LABEL
-from tests.fixtures.support import build_prod_project, prod_env, run_platform2
+from tests.fixtures.support import build_prod_project, make_ops_project, prod_env, run_platform2
 
 #: Корень пакета этой рабочей копии — ``PYTHONPATH`` subprocess-прогонов.
 PKG_ROOT: Path = Path(__file__).resolve().parent.parent
@@ -141,7 +141,62 @@ class TestJsonSchemas:
             assert {"name", "visibility", "url", "path", "routes"} <= set(entry)
             assert set(entry) <= known  # неизвестных полей нет
             if "routing" in entry:  # «routing забыт» → поля нет (§5.8)
-                assert entry["routing"] in {"domain", "subfolder", "port", "none"}
+                assert entry["routing"] in {"domain", "subfolder", "port", "path", "none"}
+
+    def test_service_list_domain_with_path_schema(self, tmp_path: Path) -> None:
+        """``domain + path``: JSON содержит routing-запись ``path`` и её поля."""
+        root = make_ops_project(tmp_path / "proj")
+        (root / "services" / "public" / "demo" / "service.yml").write_text(
+            "name: demo\n"
+            "visibility: public\n"
+            "routing:\n"
+            "  - type: domain\n"
+            "    domain: help.example.test\n"
+            "    internal_port: 3000\n"
+            "    container_name: demo-web\n"
+            "  - type: path\n"
+            "    domain: help.example.test\n"
+            "    path: /bridges/vk\n"
+            "    internal_port: 8080\n"
+            "    container_name: demo-vk\n",
+            encoding="utf-8",
+        )
+        result = _run(root, "service", "list", "--json")
+        assert result.returncode == 0, result.stderr
+        payload = json.loads(result.stdout)
+        entry = next(item for item in payload["services"] if item["name"] == "demo")
+        assert entry["routing"] == "domain"
+        assert entry["url"] == "https://help.example.test"
+        routes = entry["routes"]
+        by_type = {route["type"]: route for route in routes}
+        assert set(by_type) == {"domain", "path"}
+        assert by_type["domain"] == {
+            "type": "domain",
+            "domain": "help.example.test",
+            "internal_port": 3000,
+            "container_name": "demo-web",
+        }
+        assert by_type["path"] == {
+            "type": "path",
+            "domain": "help.example.test",
+            "path": "/bridges/vk",
+            "internal_port": 8080,
+            "container_name": "demo-vk",
+        }
+        known_route_keys = {
+            "type",
+            "domain",
+            "base_domain",
+            "path",
+            "port",
+            "internal_port",
+            "container_name",
+            "strip_prefix",
+            "auto_subdomain",
+        }
+        for route in routes:
+            assert {"type"} <= set(route)
+            assert set(route) <= known_route_keys  # неизвестных полей нет
 
     def test_status_schema(self, prod: Path) -> None:
         payload = _status_json(prod)

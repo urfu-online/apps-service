@@ -16,22 +16,37 @@ from __future__ import annotations
 
 import threading
 import time
-from collections.abc import Sequence
-from datetime import UTC, datetime
+from collections.abc import Callable, Sequence
+from concurrent.futures import Future
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from apps_platform.cli import Ctx, GlobalOpts, build_ctx
-from apps_platform.commands.status import CANONICAL_SECTIONS, StatusUseCase, exit_code
+from apps_platform.commands.status import (
+    CANONICAL_SECTIONS,
+    StatusUseCase,
+    _await_one,
+    exit_code,
+)
 from apps_platform.core.errors import PlatformError
 from apps_platform.core.models import (
     BackupRow,
+    CaddyRoute,
+    CaddyRouteKind,
+    CaddyRouteOrigin,
     CatalogEntry,
     ContainerFact,
+    Deadline,
+    ExecutionContext,
+    FailedItem,
+    FailureKind,
     HealthResult,
+    HealthSnapshot,
     HealthState,
+    ManifestIssue,
     ObservationSource,
     ProbeKind,
     ProbeTarget,
@@ -42,6 +57,7 @@ from apps_platform.core.models import (
     ServiceManifest,
     ServiceRef,
     ServiceState,
+    SourceOutcome,
     Visibility,
 )
 
@@ -83,6 +99,9 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 # --- fake-порты (реализуют Protocols core/ports.py; сбои — через конструктор) ---
 
 
+_DEFAULT_SNAPSHOT_NOTE = "health-snapshot недоступен, обогащения нет"
+
+
 class FakeDiscovery:
     """Файловый источник каталога: набор сервисов/манифестов/маркеров/URL."""
 
@@ -91,34 +110,45 @@ class FakeDiscovery:
         services: Sequence[ServiceRef],
         *,
         manifests: Sequence[tuple[ServiceRef, ServiceManifest]] | None = None,
-        issues: Sequence[tuple[ServiceRef, str]] | None = None,
+        issues: Sequence[ManifestIssue] | None = None,
         catalog: Sequence[CatalogEntry] | None = None,
         error: BaseException | None = None,
+        on_list_services: Callable[[ExecutionContext], None] | None = None,
     ) -> None:
         self._services = list(services)
         self._manifests = list(manifests or [])
         self._issues = list(issues or [])
         self._catalog = list(catalog or [])
         self._error = error
+        self._on_list_services = on_list_services
+        self.ctxs: list[ExecutionContext] = []
 
     def _maybe_fail(self) -> None:
         if self._error is not None:
             raise self._error
 
-    def list_services(self) -> list[ServiceRef]:
+    def list_services(self, ctx: ExecutionContext | None = None) -> list[ServiceRef]:
         self._maybe_fail()
+        if ctx is not None:
+            self.ctxs.append(ctx)
+            if self._on_list_services is not None:
+                self._on_list_services(ctx)
         return list(self._services)
 
-    def list_manifests(self) -> list[tuple[ServiceRef, ServiceManifest]]:
+    def list_manifests(self, ctx: ExecutionContext | None = None) -> list[tuple[ServiceRef, ServiceManifest]]:
         self._maybe_fail()
+        if ctx is not None:
+            self.ctxs.append(ctx)
         return list(self._manifests)
 
-    def manifest_issues(self) -> list[tuple[ServiceRef, str]]:
+    def manifest_issues(self) -> list[ManifestIssue]:
         self._maybe_fail()
         return list(self._issues)
 
-    def catalog(self) -> ServiceCatalog:
+    def catalog(self, ctx: ExecutionContext | None = None) -> ServiceCatalog:
         self._maybe_fail()
+        if ctx is not None:
+            self.ctxs.append(ctx)
         return ServiceCatalog(observed_at=NOW, entries=list(self._catalog))
 
 
@@ -132,25 +162,44 @@ class FakeDocker:
         error: BaseException | None = None,
         stats: Sequence[ResourceRow] | None = None,
         stats_error: BaseException | None = None,
+        facts_outcome: SourceOutcome[list[ContainerFact]] | None = None,
+        stats_outcome: SourceOutcome[list[ResourceRow]] | None = None,
     ) -> None:
         self._facts = list(facts or [])
         self._error = error
         self._stats = list(stats or [])
         self._stats_error = stats_error
+        self._facts_outcome = facts_outcome
+        self._stats_outcome = stats_outcome
         self.facts_calls = 0
         self.stats_calls = 0
+        self.ctxs: list[ExecutionContext | None] = []
 
-    def container_facts(self) -> list[Any]:
+    def container_facts(self, ctx: ExecutionContext | None = None) -> SourceOutcome[list[ContainerFact]]:
         self.facts_calls += 1
+        self.ctxs.append(ctx)
         if self._error is not None:
             raise self._error
-        return list(self._facts)
+        if self._facts_outcome is not None:
+            return self._facts_outcome
+        if self._facts:
+            return SourceOutcome.success(list(self._facts), observed_at=NOW)
+        return SourceOutcome.empty(data=[], observed_at=NOW)
 
-    def service_stats(self, matches: Sequence[Any]) -> list[ResourceRow]:
+    def service_stats(
+        self,
+        matches: Sequence[Any],
+        ctx: ExecutionContext | None = None,
+    ) -> SourceOutcome[list[ResourceRow]]:
         self.stats_calls += 1
+        self.ctxs.append(ctx)
         if self._stats_error is not None:
             raise self._stats_error
-        return list(self._stats)
+        if self._stats_outcome is not None:
+            return self._stats_outcome
+        if self._stats:
+            return SourceOutcome.success(list(self._stats), observed_at=NOW)
+        return SourceOutcome.empty(data=[], observed_at=NOW)
 
     def engine_info(self) -> Any:
         raise AssertionError("engine_info в status не используется")
@@ -159,16 +208,27 @@ class FakeDocker:
 class FakeCaddy:
     """Caddy-источник: маршруты conf.d с управляемым сбоем."""
 
-    def __init__(self, routes: Sequence[Any] | None = None, *, error: BaseException | None = None) -> None:
+    def __init__(
+        self,
+        routes: Sequence[Any] | None = None,
+        *,
+        error: BaseException | None = None,
+        outcome: SourceOutcome[list[Any]] | None = None,
+    ) -> None:
         self._routes = list(routes or [])
         self._error = error
+        self._outcome = outcome
         self.calls = 0
 
-    def routes(self) -> list[Any]:
+    def routes(self, ctx: ExecutionContext | None = None) -> SourceOutcome[list[Any]]:
         self.calls += 1
         if self._error is not None:
             raise self._error
-        return list(self._routes)
+        if self._outcome is not None:
+            return self._outcome
+        if self._routes:
+            return SourceOutcome.success(list(self._routes), observed_at=NOW)
+        return SourceOutcome.empty(data=[], observed_at=NOW)
 
 
 class FakeMaster:
@@ -179,30 +239,50 @@ class FakeMaster:
         *,
         snapshot: Any = None,
         snapshot_error: BaseException | None = None,
+        snapshot_outcome: SourceOutcome[Any] | None = None,
         backups: Sequence[BackupRow] | None = None,
         backups_error: BaseException | None = None,
+        backups_outcome: SourceOutcome[list[BackupRow]] | None = None,
     ) -> None:
         self._snapshot = snapshot
         self._snapshot_error = snapshot_error
+        self._snapshot_outcome = snapshot_outcome
         self._backups = list(backups or [])
         self._backups_error = backups_error
+        self._backups_outcome = backups_outcome
         self.snapshot_calls = 0
         self.backups_calls = 0
+        self.snapshot_ctxs: list[ExecutionContext | None] = []
+        self.backups_ctxs: list[ExecutionContext | None] = []
 
-    def info(self) -> Any:
+    def info(self, ctx: ExecutionContext | None = None) -> Any:
         raise AssertionError("info в status не используется")
 
-    def health_snapshot(self) -> Any:
+    def health_snapshot(self, ctx: ExecutionContext | None = None) -> SourceOutcome[Any]:
         self.snapshot_calls += 1
+        self.snapshot_ctxs.append(ctx)
         if self._snapshot_error is not None:
             raise self._snapshot_error
-        return self._snapshot
+        if self._snapshot_outcome is not None:
+            return self._snapshot_outcome
+        if self._snapshot is not None:
+            return SourceOutcome.success(self._snapshot, observed_at=NOW)
+        return SourceOutcome.unavailable(
+            reason=_DEFAULT_SNAPSHOT_NOTE,
+            failure_kind=FailureKind.UNKNOWN,
+            observed_at=NOW,
+        )
 
-    def last_backups(self) -> list[BackupRow]:
+    def last_backups(self, ctx: ExecutionContext | None = None) -> SourceOutcome[list[BackupRow]]:
         self.backups_calls += 1
+        self.backups_ctxs.append(ctx)
         if self._backups_error is not None:
             raise self._backups_error
-        return list(self._backups)
+        if self._backups_outcome is not None:
+            return self._backups_outcome
+        if self._backups:
+            return SourceOutcome.success(list(self._backups), observed_at=NOW)
+        return SourceOutcome.empty(data=[], observed_at=NOW)
 
 
 class FakeProber:
@@ -212,23 +292,37 @@ class FakeProber:
         self,
         *,
         state: HealthState = HealthState.OK,
+        failure_kind: FailureKind | None = None,
         error: BaseException | None = None,
         delay_s: float = 0.0,
+        respond: Callable[[ProbeTarget], HealthResult] | None = None,
     ) -> None:
         self._state = state
+        self._failure_kind = failure_kind
         self._error = error
         self._delay_s = delay_s
+        self._respond = respond
         self.targets: list[ProbeTarget] = []
+        self.ctxs: list[ExecutionContext | None] = []
         self._lock = threading.Lock()
 
-    def probe(self, target: ProbeTarget) -> HealthResult:
+    def probe(self, target: ProbeTarget, ctx: ExecutionContext | None = None) -> HealthResult:
         if self._delay_s:
             time.sleep(self._delay_s)
         with self._lock:
             self.targets.append(target)
+            self.ctxs.append(ctx)
         if self._error is not None:
             raise self._error
-        return HealthResult(state=self._state, source=ObservationSource.DIRECT_PROBE, observed_at=NOW, stale=False)
+        if self._respond is not None:
+            return self._respond(target)
+        return HealthResult(
+            state=self._state,
+            source=ObservationSource.DIRECT_PROBE,
+            observed_at=NOW,
+            stale=False,
+            failure_kind=self._failure_kind,
+        )
 
 
 # --- фикстуры данных ---
@@ -392,6 +486,7 @@ class TestFullCollection:
             ObservationSource.DOCKER,
             ObservationSource.CADDY,
             ObservationSource.DIRECT_PROBE,
+            ObservationSource.MASTER,
         ]
         assert report.summary.services_total == 2
         assert report.summary.services_running == 1
@@ -414,6 +509,23 @@ class TestFullCollection:
 
         assert list(report.sections) == ["health", "backups"]
         assert set(report.sections) <= set(CANONICAL_SECTIONS)
+
+    def test_sections_deduplicated_in_canonical_order(self, project: Path) -> None:
+        ctx, _docker, _prober = full_env(project)
+        report = StatusUseCase(ctx).run(sections=" health , services , health ")
+
+        assert list(report.sections) == ["services", "health"]
+
+    @pytest.mark.parametrize("value", ["", ",", "  ", " , , "])
+    def test_empty_sections_is_argument_error_exit_2(self, project: Path, value: str) -> None:
+        """M5: ``--sections ''``/``,``/пробелы → PlatformError exit 2, не complete:true."""
+        ctx, _docker, _prober = full_env(project)
+        with pytest.raises(PlatformError) as excinfo:
+            StatusUseCase(ctx).run(sections=value)
+        error = excinfo.value
+        assert error.code in {"invalid_value", "section_unknown"}
+        assert error.exit_code == 2
+        assert error.hint and "services" in error.hint
 
 
 # --- аргументы: exit 2 -------------------------------------------------------
@@ -447,6 +559,51 @@ class TestArgumentErrors:
         assert [row.service.name for row in report.sections["services"].data] == ["api"]
         assert [row.service.name for row in report.sections["health"].data] == ["api"]
         assert len(prober.targets) == 1
+
+    def test_explicit_service_flag_is_argument_not_single_scope(self, project: Path) -> None:
+        """M5: глобальные findings сохраняются на платформе из 1 сервиса без аргумента."""
+        api = ref("api")
+        duplicate = [
+            CaddyRoute(
+                domain="shared.example.test",
+                path="",
+                upstream="api-web:8000",
+                source_file=Path("_subfolder_shared.example.test.caddy"),
+            ),
+            CaddyRoute(
+                domain="shared.example.test",
+                path="",
+                upstream="api-web:8000",
+                source_file=Path("_subfolder_shared.example.test.caddy"),
+            ),
+        ]
+        discovery = FakeDiscovery(
+            [api],
+            manifests=[(api, manifest("api", routing=[route_entry()]))],
+            catalog=[entry("api")],
+        )
+        ctx = make_ctx(
+            project,
+            discovery=discovery,
+            docker=FakeDocker([container()]),
+            caddy=FakeCaddy(duplicate),
+            master=FakeMaster(),
+            prober=FakeProber(),
+        )
+
+        every = StatusUseCase(ctx).run(sections="problems")
+        assert every.scope is None
+        assert any(
+            finding.check == "caddy/duplicate-domain" and finding.service is None
+            for finding in every.sections["problems"].data
+        )
+
+        explicit = StatusUseCase(ctx).run(service="api", sections="problems")
+        assert explicit.scope is not None and [item.name for item in explicit.scope] == ["api"]
+        assert all(
+            finding.service is not None and finding.service.name == "api"
+            for finding in explicit.sections["problems"].data
+        )
 
     def test_filesystem_failure_is_config_not_found_exit_3(self, project: Path) -> None:
         discovery = FakeDiscovery([], error=RuntimeError("fs is down"))
@@ -518,12 +675,15 @@ class TestDegradationMatrix:
         assert report.complete is False
         assert exit_code(report, strict=True) == 3
 
-    def test_master_empty_backups_is_unavailable(self, project: Path) -> None:
+    def test_master_empty_backups_is_complete_empty_source(self, project: Path) -> None:
         ctx, _docker, _prober = full_env(project, master=FakeMaster(backups=[]))
         report = StatusUseCase(ctx).run(sections="backups")
 
-        assert report.sections["backups"].state.value == "unavailable"
-        assert report.sections["backups"].observations[0].note is not None
+        backups = report.sections["backups"]
+        assert backups.state.value == "complete"
+        assert backups.data == []
+        assert backups.observations[0].note == "снапшотов нет"
+        assert report.complete is True
 
     def test_master_backups_rows_complete_and_scope_filtered(self, project: Path) -> None:
         rows = [
@@ -611,7 +771,9 @@ class TestProbePipeline:
 
     def test_missing_manifest_is_unknown_with_reason(self, project: Path) -> None:
         svc = ref("broken")
-        discovery = FakeDiscovery([svc], issues=[(svc, "invalid-yaml")])
+        discovery = FakeDiscovery(
+            [svc], issues=[ManifestIssue(ref=svc, code="invalid-yaml", detail="YAML syntax: bad")]
+        )
         ctx = make_ctx(
             project,
             discovery=discovery,
@@ -664,7 +826,7 @@ class TestProblemsSubset:
 
     def test_manifest_issue_becomes_manifest_finding(self, project: Path) -> None:
         svc = ref("broken")
-        discovery = FakeDiscovery([svc], issues=[(svc, "missing")])
+        discovery = FakeDiscovery([svc], issues=[ManifestIssue(ref=svc, code="missing", detail="отсутствует")])
         ctx = make_ctx(
             project,
             discovery=discovery,
@@ -684,6 +846,294 @@ class TestProblemsSubset:
         assert all(
             finding.service is None or finding.service.name == "api" for finding in report.sections["problems"].data
         )
+
+    def test_invalid_routing_issue_is_not_collapsed_to_invalid_yaml(self, project: Path) -> None:
+        """M7: исходный issue code invalid-routing сохраняется (manifest/routing-entry + detail)."""
+        svc = ref("broken-routing")
+        discovery = FakeDiscovery(
+            [svc],
+            issues=[ManifestIssue(ref=svc, code="invalid-routing", detail="routing должен быть списком")],
+        )
+        ctx = make_ctx(
+            project,
+            discovery=discovery,
+            docker=FakeDocker(),
+            caddy=FakeCaddy(),
+            master=FakeMaster(),
+            prober=FakeProber(),
+        )
+        report = StatusUseCase(ctx).run(sections="problems")
+
+        findings = report.sections["problems"].data
+        assert [finding.check for finding in findings] == ["manifest/routing-entry"]
+        assert "routing должен быть списком" in findings[0].message
+
+
+# --- outcome-маппинг: partial/unavailable/empty/not_queried (§3.3.3) -----------
+
+
+class TestOutcomeMapping:
+    def test_caddy_unavailable_marks_problems_partial_with_failure_kind(self, project: Path) -> None:
+        caddy = FakeCaddy(
+            outcome=SourceOutcome.unavailable(
+                reason="conf.d не найден",
+                failure_kind=FailureKind.UNKNOWN,
+                observed_at=NOW,
+            )
+        )
+        ctx, _docker, _prober = full_env(project, caddy=caddy)
+        report = StatusUseCase(ctx).run(sections="problems")
+
+        problems = report.sections["problems"]
+        assert problems.state.value == "partial"
+        assert report.complete is False
+        caddy_obs = next(obs for obs in problems.observations if obs.source is ObservationSource.CADDY)
+        assert caddy_obs.failure_kind is FailureKind.UNKNOWN
+        assert caddy_obs.note and "conf.d" in caddy_obs.note
+        assert ObservationSource.CADDY in report.sources
+
+    def test_caddy_empty_is_complete_with_note(self, project: Path) -> None:
+        caddy = FakeCaddy(outcome=SourceOutcome.empty(data=[], observed_at=NOW))
+        ctx, _docker, _prober = full_env(project, caddy=caddy)
+        report = StatusUseCase(ctx).run(sections="problems")
+
+        problems = report.sections["problems"]
+        assert problems.state.value == "complete"
+        caddy_obs = next(obs for obs in problems.observations if obs.source is ObservationSource.CADDY)
+        assert caddy_obs.note == "маршрутов нет"
+        assert report.complete is True
+
+    def test_master_partial_backups_is_not_masked_as_complete(self, project: Path) -> None:
+        failed = FailedItem(item_id="web", reason="HTTP 404", failure_kind=FailureKind.HTTP_NON_2XX)
+        outcome = SourceOutcome.partial(
+            data=[BackupRow(service=ref("api"), snapshot_id="snap-1", age_s=60.0)],
+            reason="web: HTTP 404",
+            failure_kind=FailureKind.HTTP_NON_2XX,
+            failed_items=(failed,),
+            observed_at=NOW,
+        )
+        ctx, _docker, _prober = full_env(project, master=FakeMaster(backups_outcome=outcome))
+        report = StatusUseCase(ctx).run(sections="backups")
+
+        backups = report.sections["backups"]
+        assert backups.state.value == "partial"
+        assert [row.service.name for row in backups.data] == ["api"]
+        assert backups.observations[0].failure_kind is FailureKind.HTTP_NON_2XX
+        assert backups.observations[0].note and "web" in backups.observations[0].note
+        assert report.complete is False
+
+    def test_sources_only_queried_and_stable_order(self, project: Path) -> None:
+        ctx, _docker, _prober = full_env(project)
+        services_report = StatusUseCase(ctx).run(sections="services")
+        assert services_report.sources == [ObservationSource.FILESYSTEM, ObservationSource.DOCKER]
+
+        backups_report = StatusUseCase(ctx).run(sections="backups")
+        assert backups_report.sources == [ObservationSource.FILESYSTEM, ObservationSource.MASTER]
+
+    def test_health_without_probes_does_not_list_direct_probe_source(self, project: Path) -> None:
+        ctx, _docker, _prober = full_env(project)
+        report = StatusUseCase(ctx).run(service="web", sections="health")
+        assert ObservationSource.DIRECT_PROBE not in report.sources
+        assert ObservationSource.MASTER in report.sources
+
+
+# --- H9: fallback только для transport/timeout (ADR-007 §3) -----------------
+
+
+def _probe_result(state: HealthState, reason: str | None, failure_kind: FailureKind | None) -> HealthResult:
+    return HealthResult(
+        state=state,
+        source=ObservationSource.DIRECT_PROBE,
+        observed_at=NOW,
+        reason=reason,
+        stale=False,
+        failure_kind=failure_kind,
+    )
+
+
+class TestFallbackRule:
+    @staticmethod
+    def _env_with_fallback(project: Path, respond: Callable[[ProbeTarget], HealthResult]) -> tuple[Ctx, FakeProber]:
+        facts = [container(networks={"platform_network": "172.18.0.5"}, published=[(18080, 8000)])]
+        prober = FakeProber(respond=respond)
+        ctx, _docker, prober = full_env(project, docker=FakeDocker(facts), prober=prober)
+        return ctx, prober
+
+    def test_primary_http_500_does_not_trigger_fallback(self, project: Path) -> None:
+        def respond(target: ProbeTarget) -> HealthResult:
+            if target.host == "172.18.0.5":
+                return _probe_result(HealthState.FAILING, "HTTP 500", FailureKind.HTTP_NON_2XX)
+            return _probe_result(HealthState.OK, None, None)
+
+        ctx, prober = self._env_with_fallback(project, respond)
+        report = StatusUseCase(ctx).run(service="api", sections="health")
+
+        assert prober.targets == [ProbeTarget(host="172.18.0.5", port=8000, kind=ProbeKind.HTTP, path="/healthz")]
+        row = report.sections["health"].data[0].result
+        assert row.state is HealthState.FAILING
+        assert row.reason == "HTTP 500"
+        assert row.failure_kind is FailureKind.HTTP_NON_2XX
+
+    def test_primary_transport_failure_triggers_live_fallback(self, project: Path) -> None:
+        def respond(target: ProbeTarget) -> HealthResult:
+            if target.host == "172.18.0.5":
+                return _probe_result(HealthState.FAILING, "connection refused", FailureKind.TRANSPORT_UNREACHABLE)
+            return _probe_result(HealthState.OK, None, None)
+
+        ctx, prober = self._env_with_fallback(project, respond)
+        report = StatusUseCase(ctx).run(service="api", sections="health")
+
+        assert [target.host for target in prober.targets] == ["172.18.0.5", "127.0.0.1"]
+        row = report.sections["health"].data[0].result
+        assert row.state is HealthState.OK
+        assert row.failure_kind is None
+
+    def test_both_refused_combines_reasons_and_keeps_fallback_failure_kind(self, project: Path) -> None:
+        def respond(target: ProbeTarget) -> HealthResult:
+            return _probe_result(HealthState.FAILING, "connection refused", FailureKind.TRANSPORT_UNREACHABLE)
+
+        ctx, prober = self._env_with_fallback(project, respond)
+        report = StatusUseCase(ctx).run(service="api", sections="health")
+
+        assert len(prober.targets) == 2
+        row = report.sections["health"].data[0].result
+        assert row.state is HealthState.FAILING
+        assert row.failure_kind is FailureKind.TRANSPORT_UNREACHABLE
+        assert row.reason and row.reason.count("connection refused") == 2
+        assert "fallback" in row.reason
+
+
+# --- H10: deadline/cancel (ADR-007 §4) ---------------------------------------
+
+
+class TestExecutionContextDeadline:
+    def test_context_created_before_fs_and_shared_with_all_ports(self, project: Path) -> None:
+        seen: list[float] = []
+
+        def on_list_services(exec_ctx: ExecutionContext) -> None:
+            seen.append(exec_ctx.remaining())
+            time.sleep(0.05)
+            seen.append(exec_ctx.remaining())
+
+        api = ref("api")
+        discovery = FakeDiscovery(
+            [api],
+            manifests=[(api, manifest("api", routing_none=True))],
+            catalog=[entry("api")],
+            on_list_services=on_list_services,
+        )
+        docker = FakeDocker([container()])
+        ctx = make_ctx(
+            project,
+            discovery=discovery,
+            docker=docker,
+            caddy=FakeCaddy(),
+            master=FakeMaster(),
+            prober=FakeProber(),
+        )
+        StatusUseCase(ctx).run(sections="services")
+
+        assert len(seen) == 2
+        assert seen[1] < seen[0]  # deadline уже идёт во время FS-операции
+        assert seen[0] <= 2.0
+        assert discovery.ctxs and all(item is discovery.ctxs[0] for item in discovery.ctxs)
+        assert docker.ctxs and all(item is discovery.ctxs[0] for item in docker.ctxs)
+
+    def test_completed_future_rejected_when_deadline_expired(self) -> None:
+        future: Future[str] = Future()
+        future.set_result("ready")
+        expired = ExecutionContext(deadline=Deadline(0.0))
+
+        call = _await_one(future, expired)
+
+        assert call.ok is False
+        assert call.timed_out is True
+        assert call.value is None
+
+    def test_completed_future_rejected_when_cancelled(self) -> None:
+        future: Future[str] = Future()
+        future.set_result("ready")
+        exec_ctx = ExecutionContext(deadline=Deadline.after(5.0))
+        exec_ctx.cancel_event.set()
+
+        call = _await_one(future, exec_ctx)
+
+        assert call.ok is False
+        assert call.cancelled is True
+        assert call.value is None
+
+    def test_cancel_before_probe_wave_submits_no_probe_tasks(self, project: Path) -> None:
+        api = ref("api")
+        discovery = FakeDiscovery(
+            [api],
+            manifests=[(api, manifest("api", routing=[route_entry()], health_endpoint="/healthz"))],
+            catalog=[entry("api")],
+            on_list_services=lambda exec_ctx: exec_ctx.cancel_event.set(),
+        )
+        prober = FakeProber()
+        ctx = make_ctx(
+            project,
+            discovery=discovery,
+            docker=FakeDocker([container()]),
+            caddy=FakeCaddy(),
+            master=FakeMaster(),
+            prober=prober,
+        )
+        report = StatusUseCase(ctx).run(sections="health")
+
+        assert prober.targets == []
+        health = report.sections["health"]
+        assert health.state.value == "partial"
+        assert health.data[0].result.reason == "сбор отменён"
+        assert ObservationSource.DIRECT_PROBE not in report.sources
+        assert report.complete is False
+
+    def test_expired_deadline_before_probe_wave_submits_no_probe_tasks(self, project: Path, tmp_path: Path) -> None:
+        xdg = tmp_path / "xdg"
+        (xdg / "platform").mkdir(parents=True, exist_ok=True)
+        (xdg / "platform" / "config.yml").write_text("status:\n  deadline: 0s\n", encoding="utf-8")
+        api = ref("api")
+        discovery = FakeDiscovery(
+            [api],
+            manifests=[(api, manifest("api", routing=[route_entry()], health_endpoint="/healthz"))],
+            catalog=[entry("api")],
+        )
+        prober = FakeProber()
+        ctx = make_ctx(
+            project,
+            discovery=discovery,
+            docker=FakeDocker([container()]),
+            caddy=FakeCaddy(),
+            master=FakeMaster(),
+            prober=prober,
+        )
+        report = StatusUseCase(ctx).run(sections="health")
+
+        assert prober.targets == []
+        health = report.sections["health"]
+        assert health.state.value == "partial"
+        assert health.data[0].result.reason == "дедлайн исчерпан"
+        assert health.data[0].result.failure_kind is FailureKind.TIMEOUT
+
+    def test_zero_remaining_adapters_skip_io_during_status(self, project: Path, tmp_path: Path) -> None:
+        xdg = tmp_path / "xdg"
+        (xdg / "platform").mkdir(parents=True, exist_ok=True)
+        (xdg / "platform" / "config.yml").write_text("status:\n  deadline: 0s\n", encoding="utf-8")
+        api = ref("api")
+        discovery = FakeDiscovery([api], manifests=[(api, manifest("api", routing_none=True))], catalog=[entry("api")])
+        docker = FakeDocker([container()])
+        ctx = make_ctx(
+            project,
+            discovery=discovery,
+            docker=docker,
+            caddy=FakeCaddy(),
+            master=FakeMaster(),
+            prober=FakeProber(),
+        )
+        StatusUseCase(ctx).run(sections="services")
+
+        # Адаптеры получили уже истёкший контекст; контракт — вернуть timeout без I/O.
+        assert docker.ctxs and all(item is not None and item.expired() for item in docker.ctxs)
 
 
 # --- формула attention §4.2 --------------------------------------------------
@@ -747,7 +1197,7 @@ class TestUrlRule:
         orphan = ref("orphan")
         discovery = FakeDiscovery(
             [orphan],
-            issues=[(orphan, "invalid-routing")],
+            issues=[ManifestIssue(ref=orphan, code="invalid-routing", detail="routing не список")],
             catalog=[],
         )
         ctx = make_ctx(
@@ -763,3 +1213,301 @@ class TestUrlRule:
         row = report.sections["services"].data[0]
         assert row.routing_label == "URL отсутствует"
         assert row.url is None
+
+    def test_env_placeholder_url_not_raw_in_status_row(self, project: Path) -> None:
+        """M7: неразрешённый ``${VAR}`` не выводится сырым в строке status."""
+        svc_dir = project / "services" / "public" / "envbad"
+        svc_dir.mkdir(parents=True, exist_ok=True)
+        (svc_dir / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
+        (svc_dir / "service.yml").write_text(
+            "name: envbad\n"
+            "visibility: public\n"
+            "routing:\n"
+            "  - type: domain\n"
+            "    domain: ${UNSET_HOST_T34}\n"
+            "    container_name: envbad-web\n",
+            encoding="utf-8",
+        )
+        ctx = make_ctx(
+            project,
+            docker=FakeDocker(),
+            caddy=FakeCaddy(),
+            master=FakeMaster(),
+            prober=FakeProber(),
+        )
+
+        report = StatusUseCase(ctx).run(sections="services")
+
+        row = report.sections["services"].data[0]
+        assert row.service.name == "envbad"
+        assert row.url is None
+        assert row.routing_label == "URL отсутствует"
+        assert "${" not in (row.url or "") and "${" not in row.routing_label
+
+
+# --- T3.4: M4 — деградация stats сохраняет факты ----------------------------
+
+
+class TestStatsDegradation:
+    def test_stats_partial_keeps_rows_none_and_facts_complete(self, project: Path) -> None:
+        """M4: отказ stats → resources partial с полями None; services/health/problems полные."""
+        api = ref("api")
+        rows = [ResourceRow(service=api, container="api-web")]
+        docker = FakeDocker(
+            [container()],
+            stats_outcome=SourceOutcome.partial(
+                data=rows,
+                reason="docker stats недоступен",
+                failure_kind=FailureKind.UNKNOWN,
+                failed_items=(FailedItem(item_id="docker stats", reason="denied", failure_kind=FailureKind.UNKNOWN),),
+                observed_at=NOW,
+            ),
+        )
+        ctx, _docker, _prober = full_env(project, docker=docker)
+        report = StatusUseCase(ctx).run(sections="services,health,problems,resources")
+
+        assert report.complete is False
+        assert report.sections["services"].state.value == "complete"
+        assert report.sections["services"].data[0].state is ServiceState.RUNNING
+        assert report.sections["health"].state.value == "complete"
+        assert report.sections["problems"].state.value == "complete"
+
+        resources = report.sections["resources"]
+        assert resources.state.value == "partial"
+        assert len(resources.data) == 1
+        row = resources.data[0]
+        assert row.container == "api-web"
+        assert row.mem_usage is None
+        assert row.mem_limit is None
+        assert row.log_size is None
+        assert row.cpu_pct is None
+        assert row.disk is None
+        obs = resources.observations[0]
+        assert obs.failure_kind is FailureKind.UNKNOWN
+        assert obs.note and "docker stats" in obs.note
+        assert exit_code(report, strict=False) == 0
+
+    def test_stats_exception_does_not_destroy_collected_facts(self, project: Path) -> None:
+        """M4: ``service_stats`` упал исключением → resources unavailable, остальные секции целы."""
+        docker = FakeDocker([container()], stats_error=RuntimeError("stats boom"))
+        ctx, _docker, _prober = full_env(project, docker=docker)
+        report = StatusUseCase(ctx).run(sections="services,health,problems,resources")
+
+        assert report.complete is False
+        assert report.sections["services"].state.value == "complete"
+        assert report.sections["services"].data[0].state is ServiceState.RUNNING
+        assert report.sections["health"].state.value == "complete"
+        assert report.sections["problems"].state.value == "complete"
+        resources = report.sections["resources"]
+        assert resources.state.value == "unavailable"
+        assert resources.data is None
+        assert resources.observations[0].note and "stats boom" in resources.observations[0].note
+
+
+# --- T3.4: M5 — summary/sources по собранным данным -------------------------
+
+
+class TestSummaryCollectedOnly:
+    def test_backups_only_does_not_report_problems_or_services(self, project: Path) -> None:
+        api = ref("api")
+        discovery = FakeDiscovery(
+            [api],
+            issues=[ManifestIssue(ref=api, code="missing", detail="отсутствует service.yml")],
+            catalog=[],
+        )
+        ctx = make_ctx(
+            project,
+            discovery=discovery,
+            docker=FakeDocker(),
+            caddy=FakeCaddy(),
+            master=FakeMaster(backups=[]),
+            prober=FakeProber(),
+        )
+        report = StatusUseCase(ctx).run(sections="backups")
+
+        assert list(report.sections) == ["backups"]
+        assert report.sources == [ObservationSource.FILESYSTEM, ObservationSource.MASTER]
+        assert report.summary.problems == 0
+        assert report.summary.services_total == 0
+        assert report.summary.services_running == 0
+        assert report.summary.attention == 0
+
+
+# --- T3.4: M6 — provenance истории Master и различение отказов ---------------
+
+
+class TestHistoryProvenance:
+    def test_master_history_keeps_direct_probe_source(self, project: Path) -> None:
+        recent = datetime.now(UTC) - timedelta(seconds=5)
+        snapshot = HealthSnapshot(history="падает 12 мин", observed_at=recent)
+        ctx, _docker, _prober = full_env(project, master=FakeMaster(snapshot=snapshot))
+
+        report = StatusUseCase(ctx).run(service="api", sections="health")
+
+        result = report.sections["health"].data[0].result
+        assert result.source is ObservationSource.DIRECT_PROBE
+        assert result.history == "падает 12 мин"
+        assert result.history_source is ObservationSource.MASTER
+        assert result.history_observed_at == recent
+        assert result.history_stale is False
+
+    def test_master_history_stale_is_marked_separately(self, project: Path) -> None:
+        old = datetime.now(UTC) - timedelta(hours=1)
+        snapshot = HealthSnapshot(history="падает 12 мин", observed_at=old)
+        ctx, _docker, _prober = full_env(project, master=FakeMaster(snapshot=snapshot))
+
+        report = StatusUseCase(ctx).run(service="api", sections="health")
+
+        result = report.sections["health"].data[0].result
+        assert result.source is ObservationSource.DIRECT_PROBE
+        assert result.history_stale is True
+        assert result.history_observed_at == old
+
+    @pytest.mark.parametrize(
+        ("outcome", "expected_kind", "expected_note"),
+        [
+            (
+                SourceOutcome.unavailable(reason="404", failure_kind=FailureKind.HTTP_NON_2XX, observed_at=NOW),
+                FailureKind.HTTP_NON_2XX,
+                "404",
+            ),
+            (
+                SourceOutcome.unavailable(reason="HTTP 500", failure_kind=FailureKind.HTTP_NON_2XX, observed_at=NOW),
+                FailureKind.HTTP_NON_2XX,
+                "HTTP 500",
+            ),
+            (
+                SourceOutcome.unavailable(
+                    reason="Master недоступен: сетевая ошибка (ConnectionError: refused).",
+                    failure_kind=FailureKind.TRANSPORT_UNREACHABLE,
+                    observed_at=NOW,
+                ),
+                FailureKind.TRANSPORT_UNREACHABLE,
+                "сетевая ошибка",
+            ),
+        ],
+        ids=["404", "http-500", "transport"],
+    )
+    def test_master_snapshot_failure_kind_and_note_distinguish_causes(
+        self,
+        project: Path,
+        outcome: SourceOutcome[Any],
+        expected_kind: FailureKind,
+        expected_note: str,
+    ) -> None:
+        ctx, _docker, _prober = full_env(project, master=FakeMaster(snapshot_outcome=outcome))
+
+        report = StatusUseCase(ctx).run(service="api", sections="health")
+
+        health = report.sections["health"]
+        master_obs = next(obs for obs in health.observations if obs.source is ObservationSource.MASTER)
+        assert master_obs.failure_kind is expected_kind
+        assert master_obs.note and expected_note in master_obs.note
+        assert ObservationSource.MASTER in report.sources
+
+
+# --- T3.4: M7 — reason строки, synthetic orphan, issue codes ----------------
+
+
+class TestDiagnosticStatus:
+    def test_service_row_reason_from_unknown_container_state(self, project: Path) -> None:
+        ctx, _docker, _prober = full_env(project, docker=FakeDocker([container(state="paused")]))
+
+        report = StatusUseCase(ctx).run(sections="services")
+
+        row = next(item for item in report.sections["services"].data if item.service.name == "api")
+        assert row.state is ServiceState.UNKNOWN
+        assert row.reason == "неизвестное состояние контейнеров: paused"
+
+    def test_service_row_reason_when_docker_unavailable(self, project: Path) -> None:
+        docker = FakeDocker(
+            error=PlatformError(code="docker_unavailable", message="Docker недоступен: демон не отвечает")
+        )
+        ctx, _docker, _prober = full_env(project, docker=docker)
+
+        report = StatusUseCase(ctx).run(sections="services")
+
+        row = report.sections["services"].data[0]
+        assert row.state is ServiceState.UNKNOWN
+        assert row.reason == "Docker недоступен"
+
+    def test_service_row_reason_from_manifest_issue(self, project: Path) -> None:
+        api = ref("api")
+        discovery = FakeDiscovery(
+            [api],
+            issues=[ManifestIssue(ref=api, code="invalid-name", detail="name: bad name")],
+            catalog=[],
+        )
+        ctx = make_ctx(
+            project,
+            discovery=discovery,
+            docker=FakeDocker([]),
+            caddy=FakeCaddy(),
+            master=FakeMaster(),
+            prober=FakeProber(),
+        )
+
+        report = StatusUseCase(ctx).run(sections="services")
+
+        row = report.sections["services"].data[0]
+        assert row.reason and "name: bad name" in row.reason
+
+    @pytest.mark.parametrize(
+        ("code", "expected_check", "detail"),
+        [
+            ("invalid-name", "manifest/invalid-name", "name: Bad Name"),
+            ("invalid-visibility", "manifest/invalid-visibility", "visibility: secret"),
+            ("invalid-yaml", "manifest/invalid-yaml", "YAML syntax: bad"),
+        ],
+    )
+    def test_manifest_issue_codes_and_details_reach_problems(
+        self,
+        project: Path,
+        code: str,
+        expected_check: str,
+        detail: str,
+    ) -> None:
+        svc = ref("broken")
+        discovery = FakeDiscovery(
+            [svc],
+            issues=[ManifestIssue(ref=svc, code=code, detail=detail)],
+            catalog=[],
+        )
+        ctx = make_ctx(
+            project,
+            discovery=discovery,
+            docker=FakeDocker(),
+            caddy=FakeCaddy(),
+            master=FakeMaster(),
+            prober=FakeProber(),
+        )
+
+        report = StatusUseCase(ctx).run(sections="problems")
+
+        findings = report.sections["problems"].data
+        assert [finding.check for finding in findings] == [expected_check]
+        assert detail in findings[0].message
+
+    def test_synthetic_caddy_site_is_not_orphan_route(self, project: Path) -> None:
+        proxy = CaddyRoute(
+            domain="api.example.test",
+            path="",
+            upstream="",
+            source_file=Path("api.caddy"),
+            origin=CaddyRouteOrigin.GENERATED,
+            kind=CaddyRouteKind.PROXY_ROUTE,
+        )
+        synthetic = CaddyRoute(
+            domain="sub.example.test",
+            path="",
+            upstream="",
+            source_file=Path("_subfolder_sub.example.test.caddy"),
+            origin=CaddyRouteOrigin.SYNTHETIC,
+            kind=CaddyRouteKind.SYNTHETIC_SITE,
+        )
+        ctx, _docker, _prober = full_env(project, caddy=FakeCaddy([proxy, synthetic]))
+
+        report = StatusUseCase(ctx).run(sections="problems")
+
+        orphans = [f for f in report.sections["problems"].data if f.check == "caddy/orphan-route"]
+        assert [finding.object for finding in orphans] == ["api.example.test"]

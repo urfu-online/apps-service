@@ -3,6 +3,11 @@
 """
 
 import os
+import signal
+import subprocess
+import sys
+import time
+from collections.abc import Mapping
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -11,8 +16,10 @@ import typer
 import yaml
 from typer.testing import CliRunner
 
+from apps_platform import legacy_cli as legacy_cli_module
 from apps_platform.api_client import APIClientError
 from apps_platform.caddy_parser import parse_caddy_config
+from apps_platform.core.errors import ERROR_REGISTRY, PlatformError
 
 # Импортируем функции для тестирования
 from apps_platform.legacy_cli import (
@@ -27,6 +34,7 @@ from apps_platform.legacy_cli import (
     _parse_caddy_config,
     _parse_compose_port_mapping,
     app,
+    legacy_exit_code,
     validate_service_name,
 )
 
@@ -34,6 +42,61 @@ from apps_platform.legacy_cli import (
 Exit = typer.Exit
 
 runner = CliRunner()
+
+#: Корень пакета — ``PYTHONPATH`` subprocess-прогонов v1 entrypoint.
+PKG_ROOT: Path = Path(__file__).resolve().parent.parent
+
+#: Мини-драйвер v1 entrypoint: импорт как у console-script ``platform`` +
+#: изоляция от системных кандидатов ops-конфига (patch до вызова ``main``).
+_LEGACY_ENTRY = (
+    "from apps_platform import legacy_cli; legacy_cli._SYSTEM_CONFIG_PATHS = (); raise SystemExit(legacy_cli.main())"
+)
+
+#: Переменные окружения конфига, которые изолируются в subprocess-прогонах.
+_ENV_ISOLATE = (
+    "OPS_PROJECT_ROOT",
+    "OPS_CONFIG_PATH",
+    "SERVICES_ROOT",
+    "PLATFORM_ENV",
+    "PLATFORM_SSL_VERIFY",
+    "PLATFORM_API_TOKEN",
+    "PLATFORM_INSECURE",
+)
+
+
+def _isolated_env(tmp_path: Path, **overrides: str) -> dict[str, str]:
+    """Детерминированное окружение v1 subprocess-прогона."""
+    env = {key: value for key, value in os.environ.items() if key not in _ENV_ISOLATE}
+    env.update(
+        {
+            "HOME": str(tmp_path / "home"),
+            "XDG_CONFIG_HOME": str(tmp_path / "xdg-config"),
+            "XDG_CACHE_HOME": str(tmp_path / "xdg-cache"),
+            "XDG_RUNTIME_DIR": str(tmp_path / "xdg-runtime"),
+            "NO_COLOR": "1",
+            "PYTHONUTF8": "1",
+            "PYTHONPATH": str(PKG_ROOT),
+        }
+    )
+    env.update(overrides)
+    return env
+
+
+def _run_legacy(
+    args: list[str],
+    *,
+    cwd: Path,
+    env: Mapping[str, str],
+) -> subprocess.CompletedProcess[str]:
+    """Запуск v1 entrypoint ``platform`` отдельным процессом (как console-script)."""
+    return subprocess.run(  # noqa: S603 — свой процесс, без shell
+        [sys.executable, "-c", _LEGACY_ENTRY, *args],
+        cwd=cwd,
+        env=dict(env),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
 
 
 class TestConstants:
@@ -468,6 +531,29 @@ class TestBackupCommands:
         assert "❌" in result.output
         assert "Connection failed" in result.output
 
+    @pytest.mark.parametrize(
+        ("code", "expected_exit"),
+        [("master_unavailable", 1), ("cancelled", 130)],
+    )
+    def test_backup_create_platform_error_v1_exit(
+        self,
+        runner: CliRunner,
+        backup_project_enabled: Path,
+        code: str,
+        expected_exit: int,
+    ) -> None:
+        """PlatformError из v1-команды → текст v1, exit по legacy_exit_code, без JSON."""
+        with patch(
+            "apps_platform.commands.backups.get_api_client",
+            side_effect=PlatformError(code=code, message=f"Сбой: {code}"),
+        ):
+            result = runner.invoke(app, ["backup", "create", "test-service"])
+
+        assert result.exit_code == expected_exit
+        assert f"Сбой: {code}" in result.output
+        assert "schema_version" not in result.output
+        assert not result.output.lstrip().startswith("{")
+
     def test_backup_list_success(
         self,
         runner: CliRunner,
@@ -840,6 +926,247 @@ class TestPlatformLock:
         finally:
             holder_release.set()
             t.join(timeout=3.0)
+
+
+class TestLegacyExitCode:
+    """Unit-тесты compat-адаптера exit-кодов v1 (ADR-009 §3, T3.7)."""
+
+    def test_success_is_zero(self) -> None:
+        """Успех (нет исключения) → 0."""
+        assert legacy_exit_code(None) == 0
+
+    @pytest.mark.parametrize("code", sorted(code for code in ERROR_REGISTRY if code != "cancelled"))
+    def test_all_other_platform_errors_map_to_1(self, code: str) -> None:
+        """Любой PlatformError кроме cancelled → 1 (v1-контракт, не реестр §12.4)."""
+        assert legacy_exit_code(PlatformError(code=code, message="m")) == 1
+
+    def test_config_not_found_v1_1_vs_v2_3(self) -> None:
+        """config_not_found: v1 → 1, при этом v2 exit_code из реестра остаётся 3."""
+        err = PlatformError(code="config_not_found", message="m")
+        assert err.exit_code == 3
+        assert legacy_exit_code(err) == 1
+
+    def test_cancelled_platform_error_is_130(self) -> None:
+        """PlatformError(cancelled) → 130."""
+        err = PlatformError(code="cancelled", message="m")
+        assert err.exit_code == 130
+        assert legacy_exit_code(err) == 130
+
+    def test_keyboard_interrupt_and_abort_are_130(self) -> None:
+        """Ctrl-C (KeyboardInterrupt) и Abort → 130."""
+        assert legacy_exit_code(KeyboardInterrupt()) == 130
+        assert legacy_exit_code(typer.Abort()) == 130
+
+    def test_usage_and_click_errors_are_2(self) -> None:
+        """Ошибки разбора argv/usage Click/Typer → 2."""
+        from typer._click.exceptions import ClickException, UsageError
+
+        assert legacy_exit_code(UsageError("bad")) == 2
+        assert legacy_exit_code(ClickException("bad")) == 2
+        assert legacy_exit_code(typer.BadParameter("bad")) == 2
+
+        click = pytest.importorskip("click")
+        assert legacy_exit_code(click.UsageError("bad")) == 2
+
+    def test_typer_exit_and_system_exit_keep_own_code(self) -> None:
+        """typer.Exit/SystemExit сохраняют собственный код."""
+        assert legacy_exit_code(typer.Exit(0)) == 0
+        assert legacy_exit_code(typer.Exit(1)) == 1
+        assert legacy_exit_code(typer.Exit(2)) == 2
+        assert legacy_exit_code(SystemExit(0)) == 0
+        assert legacy_exit_code(SystemExit(None)) == 0
+        assert legacy_exit_code(SystemExit(2)) == 2
+
+    def test_unknown_exception_is_1(self) -> None:
+        """Прочие неожиданные исключения на v1-границе → 1."""
+        assert legacy_exit_code(ValueError("boom")) == 1
+
+
+class TestLegacyCliBoundary:
+    """Compat-граница entrypoint ``platform`` (v1): текстовый вывод без JSON."""
+
+    def test_usage_error_exit_2_subprocess(self, tmp_path: Path) -> None:
+        """Ошибка argv (нет аргумента) → exit 2, вывод Click, без JSON."""
+        result = _run_legacy(["deploy"], cwd=tmp_path, env=_isolated_env(tmp_path))
+        combined = result.stdout + result.stderr
+        assert result.returncode == 2
+        assert "Missing argument" in combined
+        assert "schema_version" not in combined
+        assert not combined.lstrip().startswith("{")
+
+    def test_config_not_found_exit_1_subprocess(self, tmp_path: Path) -> None:
+        """Отсутствие ops-конфига → exit 1 (v1), текст «❌ …», без JSON."""
+        work = tmp_path / "work"
+        work.mkdir()
+        result = _run_legacy(["info"], cwd=work, env=_isolated_env(tmp_path))
+        combined = result.stdout + result.stderr
+        assert result.returncode == 1
+        assert "❌" in result.stdout
+        assert "Конфиг не найден" in result.stdout
+        assert "schema_version" not in combined
+        assert not result.stdout.lstrip().startswith("{")
+
+    def test_backup_disabled_exit_1_subprocess(self, tmp_path: Path) -> None:
+        """Бэкап выключен в service.yml → exit 1, v1-сообщение, без JSON."""
+        project = tmp_path / "project"
+        svc = project / "services" / "public" / "test-service"
+        svc.mkdir(parents=True)
+        (project / ".ops-root").write_text("", encoding="utf-8")
+        (project / ".ops-config.yml").write_text("master_url: http://master.test\n", encoding="utf-8")
+        (svc / "service.yml").write_text(yaml.safe_dump({"backup": {"enabled": False}}), encoding="utf-8")
+        (svc / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
+
+        env = _isolated_env(tmp_path, OPS_PROJECT_ROOT=str(project))
+        result = _run_legacy(["backup", "create", "test-service"], cwd=project, env=env)
+        combined = result.stdout + result.stderr
+        assert result.returncode == 1
+        assert "не включены" in result.stdout.lower()
+        assert "schema_version" not in combined
+        assert not result.stdout.lstrip().startswith("{")
+
+    def test_platform_error_caught_by_boundary_exit_1(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """PlatformError из v1-команды ловится границей: текст v1, exit 1, без JSON."""
+
+        def boom() -> dict[str, object]:
+            raise PlatformError(code="docker_unavailable", message="Docker недоступен")
+
+        monkeypatch.setattr(legacy_cli_module, "get_services", boom)
+        code = legacy_cli_module.main(["list"])
+        captured = capsys.readouterr()
+        assert code == 1
+        assert "❌ Docker недоступен" in captured.out
+        assert "schema_version" not in captured.out + captured.err
+        assert not captured.out.lstrip().startswith("{")
+
+    def test_config_not_found_in_process_exit_1(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """get_config → PlatformError(config_not_found) → v1 exit 1 через main."""
+        work = tmp_path / "work"
+        work.mkdir()
+        monkeypatch.chdir(work)
+        monkeypatch.setenv("OPS_PROJECT_ROOT", str(work))
+        monkeypatch.delenv("OPS_CONFIG_PATH", raising=False)
+        legacy_cli_module.get_project_root.cache_clear()
+        legacy_cli_module.get_config.cache_clear()
+        try:
+            with patch.object(legacy_cli_module, "_SYSTEM_CONFIG_PATHS", ()):
+                code = legacy_cli_module.main(["info"])
+        finally:
+            legacy_cli_module.get_project_root.cache_clear()
+            legacy_cli_module.get_config.cache_clear()
+
+        captured = capsys.readouterr()
+        assert code == 1
+        assert "❌ Конфиг не найден" in captured.out
+        assert "schema_version" not in captured.out + captured.err
+
+    def test_cancelled_platform_error_exit_130(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """PlatformError(cancelled) → 130 без JSON."""
+
+        def boom() -> dict[str, object]:
+            raise PlatformError(code="cancelled", message="Операция прервана по Ctrl-C; ничего не изменено.")
+
+        monkeypatch.setattr(legacy_cli_module, "get_services", boom)
+        code = legacy_cli_module.main(["list"])
+        captured = capsys.readouterr()
+        assert code == 130
+        assert "прервана" in captured.out
+        assert "schema_version" not in captured.out + captured.err
+
+    def test_keyboard_interrupt_exit_130(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Ctrl-C внутри команды → exit 130, v1-сообщение, без traceback/JSON."""
+        interrupt_app = typer.Typer(add_completion=False)
+
+        @interrupt_app.command()
+        def boom() -> None:
+            raise KeyboardInterrupt
+
+        @interrupt_app.command()
+        def noop() -> None:
+            pass
+
+        monkeypatch.setattr(legacy_cli_module, "app", interrupt_app)
+        code = legacy_cli_module.main(["boom"])
+        captured = capsys.readouterr()
+        assert code == 130
+        assert "Ctrl-C" in captured.out
+        assert "Traceback" not in captured.out + captured.err
+        assert "schema_version" not in captured.out + captured.err
+
+    def test_sigint_subprocess_exit_130(self, tmp_path: Path) -> None:
+        """Реальный SIGINT висящей v1-команде → exit 130 без traceback/JSON."""
+        driver = tmp_path / "hang_v1.py"
+        driver.write_text(
+            (
+                "import sys\n"
+                "import time\n"
+                "from pathlib import Path\n"
+                "import typer\n"
+                "from apps_platform import legacy_cli\n"
+                "marker = Path(sys.argv[1])\n"
+                "app = typer.Typer(add_completion=False)\n"
+                "@app.command()\n"
+                "def hang() -> None:\n"
+                "    marker.write_text('ready', encoding='utf-8')\n"
+                "    time.sleep(60)\n"
+                "@app.command()\n"
+                "def noop() -> None:\n"
+                "    pass\n"
+                "legacy_cli.app = app\n"
+                "raise SystemExit(legacy_cli.main(['hang']))\n"
+            ),
+            encoding="utf-8",
+        )
+        marker = tmp_path / "ready"
+        proc = subprocess.Popen(  # noqa: S603 — собственный драйвер, без shell
+            [sys.executable, str(driver), str(marker)],
+            cwd=tmp_path,
+            env=_isolated_env(tmp_path),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            deadline = time.monotonic() + 15.0
+            ready = False
+            while time.monotonic() < deadline:
+                if marker.exists():
+                    ready = True
+                    break
+                if proc.poll() is not None:
+                    break
+                time.sleep(0.05)
+            if not ready:
+                out, err = proc.communicate(timeout=5)
+                pytest.fail(f"драйвер не добрался до висящей команды (exit={proc.returncode}): {out!r} {err!r}")
+
+            proc.send_signal(signal.SIGINT)
+            stdout, stderr = proc.communicate(timeout=15.0)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate()
+
+        assert proc.returncode == 130
+        assert "Ctrl-C" in stdout
+        assert "Traceback" not in stdout + stderr
+        assert "schema_version" not in stdout + stderr
 
 
 if __name__ == "__main__":

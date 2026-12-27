@@ -326,6 +326,129 @@ class TestPositionInvariance:
         assert "Было: platform deploy api" in result.stderr
 
 
+class TestArgvPreprocessingCli:
+    """T3.6 (M9a): валидация argv общих опций через реальный entry ``platform2``."""
+
+    @pytest.mark.parametrize(
+        ("args", "code"),
+        [
+            (("--json", "info", "--project-dir"), "arg_missing"),
+            (("--project-dir", "--json", "info"), "arg_missing"),
+            (("--json", "--project-dir", "--no-color", "info"), "arg_missing"),
+            (("--project-dir=", "--json", "info"), "invalid_value"),
+            (("info", "--json", "--project-dir="), "invalid_value"),
+        ],
+        ids=["missing-at-end", "next-is-json", "next-is-flag", "empty-equals-before", "empty-equals-after"],
+    )
+    def test_malformed_project_dir_json_stdout_exit_2(self, tmp_path: Path, args: tuple[str, ...], code: str) -> None:
+        result = cli(tmp_path, *args)
+        assert result.returncode == 2
+        assert result.stderr == ""
+        payload = json.loads(result.stdout)
+        assert payload["schema_version"] == 1
+        assert payload["error"]["code"] == code
+        assert payload["error"]["object"] == "--project-dir"
+
+    def test_missing_project_dir_text_stderr_exit_2(self, tmp_path: Path) -> None:
+        result = cli(tmp_path, "info", "--project-dir")
+        assert result.returncode == 2
+        assert result.stdout == ""
+        assert "Опция --project-dir требует значение пути" in result.stderr
+        assert "Traceback" not in result.stderr
+
+    def test_empty_project_dir_does_not_use_cwd_as_root(self, tmp_path: Path) -> None:
+        """``--project-dir=`` не превращается в ``.``: exit 2, cwd не становится корнем."""
+        work = tmp_path / "work"
+        work.mkdir()
+        result = cli(tmp_path, "--project-dir=", "info", "--json", cwd=work)
+        assert result.returncode == 2
+        assert result.stderr == ""
+        payload = json.loads(result.stdout)
+        assert payload["error"]["code"] == "invalid_value"
+        assert "project_root" not in payload
+        assert list(work.iterdir()) == []
+        assert not (work / ".platform-locks").exists()
+
+    @pytest.mark.parametrize(
+        "form",
+        ["separate-before", "equals-before", "separate-after", "equals-after"],
+        ids=["separate-before", "equals-before", "separate-after", "equals-after"],
+    )
+    def test_valid_project_dir_forms_resolve_root(self, tmp_path: Path, form: str) -> None:
+        project = make_ops_project(tmp_path / "proj")
+        args_by_form: dict[str, tuple[str, ...]] = {
+            "separate-before": ("--project-dir", str(project), "info", "--json"),
+            "equals-before": (f"--project-dir={project}", "info", "--json"),
+            "separate-after": ("info", "--project-dir", str(project), "--json"),
+            "equals-after": ("info", "--json", f"--project-dir={project}"),
+        }
+        result = cli(tmp_path, *args_by_form[form])
+        assert result.returncode == 0
+        assert result.stderr == ""
+        payload = json.loads(result.stdout)
+        assert payload["project_root"] == project.resolve().as_posix()
+        assert payload["project_root_source"] == "flag"
+
+    @pytest.mark.parametrize("position", ["before", "after"], ids=["flags-before-command", "flags-after-command"])
+    def test_all_global_flags_any_position(self, tmp_path: Path, position: str) -> None:
+        project = make_ops_project(tmp_path / "proj")
+        flags = ["--verbose", "--json", "--no-input", "--yes", "--no-color"]
+        if position == "before":
+            args = [*flags, "--project-dir", str(project), "info"]
+        else:
+            args = ["info", *flags, "--project-dir", str(project)]
+        result = cli(tmp_path, *args)
+        assert result.returncode == 0
+        assert "Traceback" not in result.stderr
+        assert "DEBUG:" in result.stderr  # --verbose применён в любой позиции
+        payload = json.loads(result.stdout)
+        assert payload["project_root"] == project.resolve().as_posix()
+        assert payload["project_root_source"] == "flag"
+
+    def test_double_dash_values_are_not_global_options(self, tmp_path: Path) -> None:
+        """``--json`` после ``--`` — позиционный аргумент, а не общий флаг."""
+        result = cli(tmp_path, "info", "--", "--json")
+        assert result.returncode == 2
+        assert result.stdout == ""  # ошибка текстовая: --json не сработал
+        assert result.stderr != ""
+
+    def test_project_dir_flag_beats_env_root(self, tmp_path: Path) -> None:
+        flag_project = make_ops_project(tmp_path / "flag-proj")
+        env_project = make_ops_project(tmp_path / "env-proj")
+        result = cli(
+            tmp_path,
+            "--project-dir",
+            str(flag_project),
+            "info",
+            "--json",
+            overrides={"OPS_PROJECT_ROOT": str(env_project)},
+        )
+        assert result.returncode == 0
+        assert result.stderr == ""
+        payload = json.loads(result.stdout)
+        assert payload["project_root"] == flag_project.resolve().as_posix()
+        assert payload["project_root_source"] == "flag"
+
+    @pytest.mark.parametrize(
+        ("args", "code"),
+        [
+            (("--project-dir", "--json", "info"), "arg_missing"),
+            (("--project-dir=", "--json", "info"), "invalid_value"),
+            (("--project-dir", "/nonexistent-proj", "--json", "info"), "invalid_value"),
+        ],
+        ids=["missing-value", "empty-equals", "nonexistent"],
+    )
+    def test_invalid_project_dir_does_not_fall_back_to_env(
+        self, tmp_path: Path, args: tuple[str, ...], code: str
+    ) -> None:
+        env_project = make_ops_project(tmp_path / "env-proj")
+        result = cli(tmp_path, *args, overrides={"OPS_PROJECT_ROOT": str(env_project)})
+        assert result.returncode == 2
+        assert result.stderr == ""
+        payload = json.loads(result.stdout)
+        assert payload["error"]["code"] == code
+
+
 class TestGolden:
     """(ж) Golden-снапшоты: ширина 60/80/120, ``NO_COLOR``, детерминизм (§18.2)."""
 
@@ -493,6 +616,32 @@ class TestInfo:
         for name in ("docker", "caddy", "master"):
             assert name in result.stdout
 
+    def test_info_docker_permission_denied_exit_0_with_note(self, tmp_path: Path) -> None:
+        """T3.8: ``PermissionError`` на docker/сокете → ``info`` exit 0, ``note`` с ``permission denied``."""
+        empty = tmp_path / "empty"
+        empty.mkdir()
+        denied_bin = tmp_path / "denied-bin"
+        denied_bin.mkdir()
+        fake_docker = denied_bin / "docker"
+        fake_docker.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_docker.chmod(0o644)  # без x-бита exec даёт PermissionError; PATH без других docker
+        overrides = {"PATH": str(denied_bin)}
+
+        text = cli(tmp_path, "info", "--project-dir", str(empty), cwd=empty, overrides=overrides)
+        assert text.returncode == 0
+        assert text.stderr == ""
+        assert "permission denied" in text.stdout.lower()
+        assert "Traceback" not in text.stdout
+
+        result = cli(tmp_path, "info", "--json", "--project-dir", str(empty), cwd=empty, overrides=overrides)
+        assert result.returncode == 0
+        assert result.stderr == ""
+        payload = json.loads(result.stdout)
+        docker = next(dep for dep in payload["dependencies"] if dep["name"] == "docker")
+        assert docker["available"] is False
+        assert "permission denied" in docker["note"].lower()
+        assert docker["failure_kind"] == "unknown"
+
     def test_info_json_schema(self, tmp_path: Path) -> None:
         empty = tmp_path / "empty"
         empty.mkdir()
@@ -514,16 +663,29 @@ class TestInfo:
         assert isinstance(payload["cli_version"], str) and payload["cli_version"]
         assert payload["project_root"] == empty.resolve().as_posix()
         assert payload["project_root_source"] == "flag"
-        assert set(payload["paths"]) == {"ops_config", "user_config", "cache_dir", "locks_dir"}
+        assert set(payload["paths"]) == {
+            "ops_config",
+            "user_config",
+            "cache_dir",
+            "locks_dir",
+            "services_root",
+            "core_root",
+            "caddy_conf_d",
+        }
         assert payload["paths"]["locks_dir"].endswith(".platform-locks")
+        assert payload["paths"]["services_root"] == (empty / "services").as_posix()
+        assert payload["paths"]["core_root"] == (empty / "_core").as_posix()
+        assert payload["paths"]["caddy_conf_d"] == (empty / "_core" / "caddy" / "conf.d").as_posix()
         assert set(payload["environment"]) == {"no_color", "term", "platform_env", "ssl_verify", "containerized"}
 
         deps = {item["name"]: item for item in payload["dependencies"]}
         assert set(deps) == {"docker", "caddy", "master"}
         for dep in deps.values():
-            assert set(dep) <= {"name", "version", "available", "note"}
+            assert set(dep) <= {"name", "version", "available", "note", "failure_kind", "http_status"}
             assert isinstance(dep["available"], bool)
             assert dep["available"] or dep.get("note")  # причина деградации всегда есть
+            if not dep["available"]:
+                assert "failure_kind" in dep
 
     def test_info_is_the_only_version_summary(self, tmp_path: Path) -> None:
         """F14: сводка версий — единственная команда ``info``."""
@@ -593,6 +755,9 @@ class TestT9StatusCli:
         from apps_platform import legacy_cli
 
         for var in (
+            "SERVICES_ROOT",
+            "OPS_PROJECT_ROOT",
+            "OPS_CONFIG_PATH",
             "HTTP_PROXY",
             "HTTPS_PROXY",
             "ALL_PROXY",
@@ -605,7 +770,10 @@ class TestT9StatusCli:
         monkeypatch.setenv("NO_PROXY", "*")
         monkeypatch.setenv("NO_COLOR", "1")
         monkeypatch.setenv("PATH", str(tmp_path / "no-bin"))
+        monkeypatch.setenv("HOME", str(tmp_path / "home"))
         monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+        monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg-cache"))
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "xdg-runtime"))
         root = make_ops_project(tmp_path)
         monkeypatch.chdir(root)
         legacy_cli.get_config.cache_clear()
@@ -652,6 +820,39 @@ class TestT9StatusCli:
         assert "допустимые секции" in captured.err
         assert "services" in captured.err
         assert captured.out == ""
+
+    @pytest.mark.parametrize("value", ["", ",", "   "])
+    def test_t9_status_empty_sections_exit_2(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        value: str,
+    ) -> None:
+        """M5: ``--sections ''``/``,``/пробелы → exit 2, не ``complete: true``."""
+        root = self.t9_env(tmp_path, monkeypatch)
+        code = self.t9_run(["--project-dir", str(root), "--json", "status", "--sections", value])
+        captured = capsys.readouterr()
+        assert code == 2
+        payload = json.loads(captured.out)
+        assert payload["error"]["code"] == "invalid_value"
+        assert "complete" not in payload
+
+    def test_t9_status_json_additive_fields_present(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """M4/M7: JSON status содержит аддитивные поля reason/failure_kind при деградации."""
+        root = self.t9_env(tmp_path, monkeypatch)
+        self.t9_with_health_manifest(root)
+        code = self.t9_run(["--project-dir", str(root), "--json", "status"])
+        captured = capsys.readouterr()
+        assert code == 0
+        payload = json.loads(captured.out)
+        assert payload["schema_version"] == 1
+        rows = payload["sections"]["services"]["data"]
+        assert rows and rows[0]["reason"] == "Docker недоступен"
+        observations = [obs for section in payload["sections"].values() for obs in section.get("observations", [])]
+        assert observations and all("failure_kind" in obs for obs in observations)
 
     def test_t9_status_service_not_found_exit_2_with_hint(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
@@ -704,3 +905,67 @@ class TestT9StatusCli:
         assert payload["complete"] is False
         notes = [obs.get("note") for section in payload["sections"].values() for obs in section["observations"]]
         assert any(note and "Docker недоступен" in note for note in notes)
+
+    def test_t9_status_missing_services_root_exit_3(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """H8: отсутствие обязательного ``services_root`` → ``config_not_found`` / exit 3."""
+        root = self.t9_env(tmp_path, monkeypatch)
+        (root / "services" / "public" / "demo" / "docker-compose.yml").unlink()
+        (root / "services" / "public" / "demo").rmdir()
+        (root / "services" / "public").rmdir()
+        (root / "services").rmdir()
+        code = self.t9_run(["--project-dir", str(root), "--json", "status"])
+        captured = capsys.readouterr()
+        assert code == 3
+        payload = json.loads(captured.out)
+        assert payload["error"]["code"] == "config_not_found"
+
+    @staticmethod
+    def _write_user_config(tmp_path: Path, text: str) -> None:
+        user_cfg = tmp_path / "xdg" / "platform" / "config.yml"
+        user_cfg.parent.mkdir(parents=True, exist_ok=True)
+        user_cfg.write_text(text, encoding="utf-8")
+
+    def test_t35_status_compact_prefs_changes_text_output(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """T3.5: ``status.compact`` из user config доходит до текстового рендера."""
+        root = self.t9_env(tmp_path, monkeypatch)
+        self.t9_with_health_manifest(root)
+        monkeypatch.setenv("COLUMNS", "120")
+        assert self.t9_run(["--project-dir", str(root), "status"]) == 0
+        wide = capsys.readouterr().out
+        assert "ROUTING / URL" in wide
+
+        self._write_user_config(tmp_path, "status:\n  compact: true\n")
+        assert self.t9_run(["--project-dir", str(root), "status"]) == 0
+        compact = capsys.readouterr().out
+        assert "ROUTING / URL" not in compact
+        assert "NAME" in compact
+
+    def test_t35_status_sections_default_from_user_prefs(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """T3.5: ``sections`` по умолчанию берутся из ``UserPrefs``."""
+        root = self.t9_env(tmp_path, monkeypatch)
+        self._write_user_config(tmp_path, "status:\n  sections: [services]\n")
+        code = self.t9_run(["--project-dir", str(root), "--json", "status"])
+        captured = capsys.readouterr()
+        assert code == 0
+        payload = json.loads(captured.out)
+        assert set(payload["sections"]) == {"services"}
+
+    def test_t35_status_json_not_affected_by_compact_pref(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """T3.5: ``--json`` (GlobalOpts) выбирает JSON-рендер независимо от compact."""
+        root = self.t9_env(tmp_path, monkeypatch)
+        self.t9_with_health_manifest(root)
+        self._write_user_config(tmp_path, "status:\n  compact: true\n")
+        code = self.t9_run(["--project-dir", str(root), "--json", "status"])
+        captured = capsys.readouterr()
+        assert code == 0
+        payload = json.loads(captured.out)
+        assert payload["schema_version"] == 1
+        assert "services" in payload["sections"]

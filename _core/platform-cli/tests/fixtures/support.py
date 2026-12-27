@@ -4,9 +4,13 @@
 отдельными процессами — реальный контур ``[project.scripts]``, без docker/сети
 и без глобальных путей:
 
-- :func:`make_env` — детерминированное окружение: конфиг-env (``OPS_*``,
-  ``PLATFORM_*``) снят, ``XDG_CONFIG_HOME`` и ``COLUMNS``/``LINES``/``TERM``
-  контролируются, дефолты прогона — ``NO_COLOR=1`` и ``PYTHONUTF8=1``;
+- :func:`make_env` — детерминированное изолированное окружение: сняты
+  конфиг-env (``OPS_*``, ``PLATFORM_*``, ``SERVICES_ROOT``), proxy-переменные
+  (``HTTP_PROXY``/``HTTPS_PROXY``/``ALL_PROXY``/``NO_PROXY`` в обоих регистрах)
+  и ``HOME``/``XDG_*`` из родительского окружения; ``HOME``, ``XDG_CONFIG_HOME``,
+  ``XDG_CACHE_HOME``, ``XDG_RUNTIME_DIR``, ``XDG_DATA_HOME``/``XDG_STATE_HOME``
+  перенаправляются внутрь tmp-каталога прогона (``base``), ``COLUMNS``/``LINES``/
+  ``TERM`` контролируются, дефолты прогона — ``NO_COLOR=1`` и ``PYTHONUTF8=1``;
   значение ``None`` в overrides удаляет переменную (для тестов цвета);
 - :func:`run_platform2`/:func:`run_fixture` — ``subprocess.run`` с
   ``capture_output`` и таймаутом ``TIMEOUT`` (CI не виснет);
@@ -36,13 +40,30 @@ from pathlib import Path
 #: Таймаут одного запуска: тест падает, а не виснет (детерминизм CI).
 TIMEOUT = 30.0
 
-#: Конфиг-env, который тесты изолируют (как в ``test_ctx``/``test_boundary``).
+#: Переменные родительского окружения, которые ``make_env`` не наследует (M10):
+#: конфиг-env CLI, корень сервисов, proxy (оба регистра), домашний каталог и
+#: XDG/runtime-пути. ``HOME``/``XDG_*`` затем задаются внутри ``base``.
 ISOLATE_VARS: tuple[str, ...] = (
     "OPS_PROJECT_ROOT",
     "OPS_CONFIG_PATH",
     "PLATFORM_ENV",
     "PLATFORM_SSL_VERIFY",
     "PLATFORM_API_TOKEN",
+    "SERVICES_ROOT",
+    "HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_RUNTIME_DIR",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
 )
 
 #: ``platform2`` из ``pip install -e .``; ``None`` → тест падает с подсказкой.
@@ -66,14 +87,29 @@ def require_platform2() -> str:
 
 
 def make_env(base: Path, overrides: Mapping[str, str | None] | None = None) -> dict[str, str]:
-    """Детерминированное окружение subprocess-прогона.
+    """Детерминированное изолированное окружение subprocess-прогона (M10).
 
-    ``base`` — tmp-директория прогона (сюда уходит ``XDG_CONFIG_HOME``).
+    ``base`` — tmp-директория прогона: в неё перенаправляются ``HOME`` и все
+    XDG/runtime-каталоги (config/cache/runtime/data/state), поэтому реальные
+    пользовательский конфиг, кэш и каталог сервисов не читаются. Из
+    родительского окружения удаляются ``SERVICES_ROOT``, конфиг-env CLI и
+    proxy-переменные (см. :data:`ISOLATE_VARS`).
+
     ``overrides`` — правки после дефолтов: значение ``None`` удаляет ключ
     (например ``{"NO_COLOR": None, "TERM": "xterm"}`` — тест цветов на TTY).
     """
     env = {key: value for key, value in os.environ.items() if key not in ISOLATE_VARS}
-    env["XDG_CONFIG_HOME"] = str(base / "xdg")
+    isolated_paths = {
+        "HOME": base / "home",
+        "XDG_CONFIG_HOME": base / "xdg",
+        "XDG_CACHE_HOME": base / "xdg-cache",
+        "XDG_RUNTIME_DIR": base / "xdg-runtime",
+        "XDG_DATA_HOME": base / "xdg-data",
+        "XDG_STATE_HOME": base / "xdg-state",
+    }
+    for key, path in isolated_paths.items():
+        path.mkdir(parents=True, exist_ok=True)
+        env[key] = str(path)
     env["NO_COLOR"] = "1"
     env["PYTHONUTF8"] = "1"
     env.pop("COLUMNS", None)

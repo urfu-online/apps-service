@@ -7,12 +7,15 @@ CLI
   user-конфиг: ~/.config/platform/config.yml
   кэш: ~/.cache/platform
   locks: /apps/.platform-locks
+  services: /apps/services
+  core: /apps/_core
+  caddy conf.d: /apps/_core/caddy/conf.d
 
 Зависимости
   NAME    VERSION  STATUS
   docker  5.0.0    доступен
   caddy   2.11.2   доступен
-  master  —        недоступен (connection refused)
+  master  —        недоступен (connection refused), transport_unreachable
 
 Окружение
   NO_COLOR: нет

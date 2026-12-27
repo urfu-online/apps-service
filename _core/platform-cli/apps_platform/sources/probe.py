@@ -12,20 +12,31 @@
 - HTTP-цель без ``path`` (``health.endpoint`` не задан) → ``not_configured`` —
   это факт конфигурации, а не «не удалось проверить» (§5.2); ``unknown`` всегда
   несёт причину.
+- Классификация отказа (``HealthResult.failure_kind``, ADR-007 §3, §3.3.3):
+
+  ==========================================  =========================
+  Симптом                                     ``failure_kind``
+  ==========================================  =========================
+  ``ConnectionRefusedError``/``OSError`` сети  ``transport_unreachable``
+  ``TimeoutError``/``socket.timeout``/ctx      ``timeout``
+  HTTP-код вне 2xx                             ``http_non_2xx``
+  HTTP-цель без ``path``                       ``not_configured``
+  прочее/неразобранное                         ``unknown``
+  ==========================================  =========================
 
 **Primary/fallback — ответственность use case (§4.6), не адаптера.** Цель
 из манифеста и фактов Docker (IP контейнера + ``internal_port`` primary,
 ``127.0.0.1`` + published ``host_port`` fallback) собирает use case (T9);
 ``probe`` достоверно пробует **переданную** ``ProbeTarget`` — и primary-, и
-fallback-цель проходят один и тот же путь. Ранний отказ primary-цели
-(``failing`` с причиной соединения) — сигнал use case перейти на fallback.
+fallback-цель проходят один и тот же путь. Решение о fallback (только
+``state=FAILING`` и ``failure_kind in {transport_unreachable, timeout}``) —
+в ``commands/status.py``.
 
-Таймаут одной пробы — потолок :data:`DEFAULT_PROBE_TIMEOUT_S` (2 с), может быть
-уменьшен через конструктор; правило ``min(2s, остаток deadline)`` реализуется
-связкой «потолок адаптера + ожидание use case'ом общего deadline» (§4.3), т.к.
-контракт порта §5.1 не несёт deadline. Обогащение Master (история) — не здесь
-(§11.6.4, T7): результат всегда несёт ``source=direct_probe``, ``observed_at``
-и ``stale=false`` (§11.3).
+Таймаут одной пробы — эффективный ``min(DEFAULT_PROBE_TIMEOUT_S, ctx.remaining())``;
+при нулевом остатке ``ExecutionContext`` адаптер не делает I/O и возвращает
+``failing``/``timeout``. Обогащение Master (история) — не здесь (§11.6.4, T7):
+результат всегда несёт ``source=direct_probe``, ``observed_at`` и
+``stale=false`` (§11.3).
 """
 
 from __future__ import annotations
@@ -36,7 +47,10 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Final
 
+from apps_platform.config import AppConfig
 from apps_platform.core.models import (
+    ExecutionContext,
+    FailureKind,
     HealthResult,
     HealthState,
     ObservationSource,
@@ -51,6 +65,7 @@ DEFAULT_PROBE_TIMEOUT_S: Final[float] = 2.0
 REASON_TIMEOUT: Final[str] = "timeout"
 REASON_REFUSED: Final[str] = "connection refused"
 REASON_NOT_CONFIGURED: Final[str] = "health endpoint not configured"
+REASON_DEADLINE: Final[str] = "deadline expired"
 
 #: Подменяемые границы сети (принцип P1 №6: тесты подменяют их через конструктор).
 HttpGetter = Callable[[str, int, str, float], int]
@@ -76,91 +91,119 @@ def _default_tcp_connect(host: str, port: int, timeout: float) -> None:
 class ProbeAdapter:
     """Адаптер порта ``HealthProber`` (T6): HTTP GET / TCP-connect прямой пробы.
 
-    Контракт порта §5.1: ``probe(target: ProbeTarget) -> HealthResult``.
-    Стратегия Q6 (§4.3) и семантика состояний — в docstring модуля. Результат
-    всегда несёт ``source=ObservationSource.DIRECT_PROBE``, ``observed_at``
-    (timezone-aware) и ``stale=false``; ``reason`` заполнен для ``failing``/
-    ``not_configured`` (и, при неожиданном сбое транспорта, для ``unknown``).
+    Контракт порта §4.3: ``probe(target, ctx) -> HealthResult`` с
+    ``failure_kind``. Стратегия Q6 (§4.3) и семантика состояний — в docstring
+    модуля. Результат всегда несёт ``source=ObservationSource.DIRECT_PROBE``,
+    ``observed_at`` (timezone-aware) и ``stale=false``; ``reason`` заполнен для
+    ``failing``/``not_configured`` (и, при неожиданном сбое транспорта, для
+    ``unknown``).
 
-    Бюджет: одна проба ограничена ``timeout_s`` (потолок 2 с, §4.3); сетевые
-    границы (``http_get``/``tcp_connect``) подменяемы для тестов, по умолчанию —
-    stdlib ``http.client``/``socket``.
+    Бюджет: одна проба ограничена ``min(timeout_s, ctx.remaining())`` (потолок
+    2 с, §4.3); нулевой остаток — без I/O. Сетевые границы
+    (``http_get``/``tcp_connect``) подменяемы для тестов, по умолчанию —
+    stdlib ``http.client``/``socket``. ``config`` обязателен (``AppConfig`` из
+    composition root, ADR-007 §1), чтобы все I/O-адаптеры получали конфиг
+    единообразно.
     """
 
     def __init__(
         self,
+        config: AppConfig,
         *,
         timeout_s: float = DEFAULT_PROBE_TIMEOUT_S,
         http_get: HttpGetter | None = None,
         tcp_connect: TcpConnector | None = None,
     ) -> None:
-        """Адаптер с потолком таймаута и подменяемыми сетевыми границами.
+        """Адаптер с обязательным ``AppConfig``, потолком таймаута и сетевыми границами.
 
         По умолчанию — ``http.client`` / ``socket.create_connection``; тесты
         подменяют ``http_get``/``tcp_connect`` через конструктор, не патчами
         внутренних имён (принцип P1 №6).
         """
+        self._config = config
         self._timeout_s = timeout_s
         self._http_get: HttpGetter = http_get if http_get is not None else _default_http_get
         self._tcp_connect: TcpConnector = tcp_connect if tcp_connect is not None else _default_tcp_connect
 
-    def probe(self, target: ProbeTarget) -> HealthResult:
-        """Проба одной цели: ``HealthResult`` с provenance (source/observed_at/stale).
+    def probe(self, target: ProbeTarget, ctx: ExecutionContext | None = None) -> HealthResult:
+        """Проба одной цели: ``HealthResult`` с provenance и ``failure_kind``.
 
         HTTP: 2xx → ``ok``; не-2xx/отказ/timeout → ``failing``; HTTP-цель без
         ``path`` → ``not_configured``. TCP: успех → ``not_applicable``; отказ →
         ``failing``. Никогда не бросает на сетевом отказе: причина уходит в
-        ``reason`` (§4.3, «unknown всегда с причиной»).
+        ``reason``, классификация — в ``failure_kind`` (§4.3).
         """
         observed_at = datetime.now(UTC)
+        remaining = self._effective_timeout(ctx)
+        if remaining is not None and remaining <= 0:
+            return HealthResult(
+                state=HealthState.FAILING,
+                source=ObservationSource.DIRECT_PROBE,
+                observed_at=observed_at,
+                reason=REASON_DEADLINE,
+                stale=False,
+                failure_kind=FailureKind.TIMEOUT,
+            )
+        timeout_s = self._timeout_s if remaining is None else min(self._timeout_s, remaining)
         if target.kind is ProbeKind.HTTP:
-            state, reason = self._probe_http(target)
+            state, reason, kind = self._probe_http(target, timeout_s)
         elif target.kind is ProbeKind.TCP:
-            state, reason = self._probe_tcp(target)
+            state, reason, kind = self._probe_tcp(target, timeout_s)
         else:  # pragma: no cover — ProbeKind закрыт (http|tcp)
-            state, reason = HealthState.UNKNOWN, f"unsupported probe kind: {target.kind}"
+            state, reason, kind = HealthState.UNKNOWN, f"unsupported probe kind: {target.kind}", FailureKind.UNKNOWN
         return HealthResult(
             state=state,
             source=ObservationSource.DIRECT_PROBE,
             observed_at=observed_at,
             reason=reason,
             stale=False,
+            failure_kind=kind,
         )
 
-    def _probe_http(self, target: ProbeTarget) -> tuple[HealthState, str | None]:
+    def _effective_timeout(self, ctx: ExecutionContext | None) -> float | None:
+        """Остаток бюджета ``ctx``; ``None`` без контекста (только потолок адаптера)."""
+        if ctx is None:
+            return None
+        return ctx.remaining()
+
+    def _probe_http(
+        self,
+        target: ProbeTarget,
+        timeout_s: float,
+    ) -> tuple[HealthState, str | None, FailureKind | None]:
         """HTTP GET: 2xx → ``ok``, иначе ``failing``; нет ``path`` → ``not_configured``."""
         if not target.path:
-            return HealthState.NOT_CONFIGURED, REASON_NOT_CONFIGURED
+            return HealthState.NOT_CONFIGURED, REASON_NOT_CONFIGURED, FailureKind.NOT_CONFIGURED
         path = target.path if target.path.startswith("/") else f"/{target.path}"
         try:
-            status = self._http_get(target.host, target.port, path, self._timeout_s)
+            status = self._http_get(target.host, target.port, path, timeout_s)
         except TimeoutError:
-            return HealthState.FAILING, REASON_TIMEOUT
+            return HealthState.FAILING, REASON_TIMEOUT, FailureKind.TIMEOUT
         except ConnectionRefusedError:
-            return HealthState.FAILING, REASON_REFUSED
+            return HealthState.FAILING, REASON_REFUSED, FailureKind.TRANSPORT_UNREACHABLE
         except http.client.HTTPException as exc:
-            return HealthState.FAILING, f"http error: {exc or type(exc).__name__}"
+            return HealthState.FAILING, f"http error: {exc or type(exc).__name__}", FailureKind.UNKNOWN
         except OSError as exc:
-            return HealthState.FAILING, _connection_reason(exc)
+            return HealthState.FAILING, _connection_reason(exc), FailureKind.TRANSPORT_UNREACHABLE
         except Exception as exc:  # неизвестный сбой транспорта → unknown с причиной
-            return HealthState.UNKNOWN, f"probe error: {type(exc).__name__}"
+            return HealthState.UNKNOWN, f"probe error: {type(exc).__name__}", FailureKind.UNKNOWN
         if 200 <= status < 300:
-            return HealthState.OK, None
-        return HealthState.FAILING, f"HTTP {status}"
+            return HealthState.OK, None, None
+        return HealthState.FAILING, f"HTTP {status}", FailureKind.HTTP_NON_2XX
 
-    def _probe_tcp(self, target: ProbeTarget) -> tuple[HealthState, str | None]:
+    def _probe_tcp(self, target: ProbeTarget, timeout_s: float) -> tuple[HealthState, str | None, FailureKind | None]:
         """TCP-connect: успех → ``not_applicable`` (порт-сервис), отказ → ``failing``."""
         try:
-            self._tcp_connect(target.host, target.port, self._timeout_s)
+            self._tcp_connect(target.host, target.port, timeout_s)
         except TimeoutError:
-            return HealthState.FAILING, REASON_TIMEOUT
+            return HealthState.FAILING, REASON_TIMEOUT, FailureKind.TIMEOUT
         except ConnectionRefusedError:
-            return HealthState.FAILING, REASON_REFUSED
+            return HealthState.FAILING, REASON_REFUSED, FailureKind.TRANSPORT_UNREACHABLE
         except OSError as exc:
-            return HealthState.FAILING, _connection_reason(exc)
+            return HealthState.FAILING, _connection_reason(exc), FailureKind.TRANSPORT_UNREACHABLE
         except Exception as exc:  # неизвестный сбой транспорта → unknown с причиной
-            return HealthState.UNKNOWN, f"probe error: {type(exc).__name__}"
-        return HealthState.NOT_APPLICABLE, None
+            return HealthState.UNKNOWN, f"probe error: {type(exc).__name__}", FailureKind.UNKNOWN
+        return HealthState.NOT_APPLICABLE, None, None
 
 
 def _connection_reason(exc: OSError) -> str:

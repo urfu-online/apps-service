@@ -12,11 +12,17 @@
    общие опции §7.4 (``--verbose --json --no-input --yes --no-color
    --project-dir PATH``) вырезаются **в любой позиции** — до и после
    подкоманды; ограничение Click/Typer обходится явно, как требует §7.4.
+   ``--project-dir`` требует значение (``arg_missing``/``invalid_value``,
+   exit 2) и не поглощает следующий флаг; ``--`` останавливает разбор.
    Остаток argv уходит в Typer без изменений.
 2. :func:`create_app` — фабрика Typer-приложения: help §7.2, скрытые
    заглушки §7.5, никаких v1-команд. ``Ctx`` здесь **не** собирается.
 3. :func:`build_ctx` — сборка зависимостей в ``Ctx`` (frozen): конфиг,
-   8 адаптеров, ``DeadlinePolicy``, реестр рендереров. Вызывается лениво
+   8 адаптеров, ``DeadlinePolicy``, экземпляр :class:`RendererRegistry`.
+   Реестр и регистраторы рендереров (``register_defaults`` + регистраторы
+   ``service``/``platform_ops``/``status``) вызываются только в composition
+   root (:func:`_build_renderers`), с ``GlobalOpts``/``AppConfig.user_prefs``;
+   команды не импортируют и не мутируют глобальный реестр. Вызывается лениво
    в обработчиках команд, которым нужен контекст → ``platform2 --help`` и
    заглушки работают без ``.ops-config.yml``.
 4. :func:`run_app` — exception boundary: ``PlatformError`` → рендер из
@@ -55,7 +61,7 @@ from apps_platform.commands import legacy as legacy_commands
 from apps_platform.commands import platform_ops as platform_ops_commands
 from apps_platform.commands import service as service_commands
 from apps_platform.commands import status as status_commands
-from apps_platform.config import AppConfig, make_app_config, resolve_project_root_source
+from apps_platform.config import AppConfig, UserPrefs, load_user_prefs, make_app_config, resolve_project_root_source
 from apps_platform.core.errors import PlatformError, cancelled, wrap_unexpected
 from apps_platform.core.models import DeadlinePolicy, ProjectRootSource
 from apps_platform.core.ports import (
@@ -69,7 +75,7 @@ from apps_platform.core.ports import (
     ServiceDiscovery,
 )
 from apps_platform.ui.console import ColorPolicy
-from apps_platform.ui.renderers import RENDERERS, RenderedOut, Renderer, register_defaults
+from apps_platform.ui.renderers import RenderedOut, RendererRegistry, RenderFormat, register_defaults
 
 __all__ = [
     "Ctx",
@@ -126,32 +132,27 @@ class GlobalOpts:
     project_dir: Path | None = None
 
 
-def extract_global_opts(argv: list[str]) -> tuple[GlobalOpts, list[str]]:
-    """Извлекает общие опции §7.4 из argv — чистая функция, без Typer.
+def _parse_global_opts(argv: list[str]) -> tuple[GlobalOpts, list[str], PlatformError | None]:
+    """Разобрать общие опции §7.4 и вернуть ``(opts, остаток, ошибка)``.
 
-    Предобработка argv (tech spec §6): общие опции работают **в любой
-    позиции** (``platform2 --json deploy api`` и ``platform2 deploy api
-    --json`` эквивалентны) — ограничение Click/Typer обходится явно (§7.4).
-
-    Вырезаются: ``--verbose``, ``--json``, ``--no-input``, ``--yes``,
-    ``--no-color``, ``--project-dir PATH`` и ``--project-dir=PATH``
-    (значение поглощается). ``--json`` → ``no_input=True`` (§12.5).
-
-    Не трогает: неизвестные опции и позиционные аргументы — их разбирает
-    Typer (неизвестная опция → exit 2). ``--project-dir`` без значения
-    остаётся в остатке (Typer сообщит об ошибке). Разделитель ``--`` не
-    обрабатывается: в P1 нет позиций, чувствительных к нему.
-
-    Возвращает ``(opts, остаток argv для Typer)``; порядок остатка сохранён.
+    Ошибка ``--project-dir`` не прерывает разбор: оставшиеся булевы флаги
+    (``--json``/``--verbose``/…) извлекаются, чтобы boundary отрендерил
+    ошибку в запрошенном формате (``--json`` не поглощается как путь и
+    продолжает действовать, ADR-009 §2). ``--`` останавливает разбор: всё
+    после него — позиционные значения для Typer, а не общие опции.
     """
     verbose = json_out = no_input = yes = no_color = False
     project_dir: Path | None = None
+    error: PlatformError | None = None
     remainder: list[str] = []
 
     index = 0
     while index < len(argv):
-        token = argv[index]
-        flag_field = _BOOL_OPT_TOKENS.get(token)
+        arg = argv[index]
+        if arg == "--":
+            remainder.extend(argv[index:])
+            break
+        flag_field = _BOOL_OPT_TOKENS.get(arg)
         if flag_field is not None:
             if flag_field == "verbose":
                 verbose = True
@@ -164,19 +165,49 @@ def extract_global_opts(argv: list[str]) -> tuple[GlobalOpts, list[str]]:
             else:
                 no_color = True
             index += 1
-        elif token == _PROJECT_DIR_OPT:
-            if index + 1 < len(argv):
-                project_dir = Path(argv[index + 1])
-                index += 2
-            else:
-                remainder.append(token)
+            continue
+        if arg == _PROJECT_DIR_OPT:
+            candidate = argv[index + 1] if index + 1 < len(argv) else None
+            if candidate is None:
+                if error is None:
+                    error = PlatformError(
+                        code="arg_missing",
+                        message="Опция --project-dir требует значение пути.",
+                        object=_PROJECT_DIR_OPT,
+                    )
                 index += 1
-        elif token.startswith(f"{_PROJECT_DIR_OPT}="):
-            project_dir = Path(token.split("=", 1)[1])
+                continue
+            if candidate.startswith("-"):
+                if error is None:
+                    error = PlatformError(
+                        code="arg_missing",
+                        message=(
+                            f"Опция --project-dir требует значение пути; вместо значения передана опция {candidate!r}."
+                        ),
+                        object=_PROJECT_DIR_OPT,
+                    )
+                # Флаг не поглощается: следующая итерация разберёт его как опцию.
+                index += 1
+                continue
+            project_dir = Path(candidate)
+            index += 2
+            continue
+        if arg.startswith(f"{_PROJECT_DIR_OPT}="):
+            raw_value = arg.split("=", 1)[1]
+            if not raw_value:
+                if error is None:
+                    error = PlatformError(
+                        code="invalid_value",
+                        message="Опция --project-dir= требует непустое значение пути.",
+                        object=_PROJECT_DIR_OPT,
+                    )
+                index += 1
+                continue
+            project_dir = Path(raw_value)
             index += 1
-        else:
-            remainder.append(token)
-            index += 1
+            continue
+        remainder.append(arg)
+        index += 1
 
     opts = GlobalOpts(
         verbose=verbose,
@@ -186,6 +217,40 @@ def extract_global_opts(argv: list[str]) -> tuple[GlobalOpts, list[str]]:
         no_color=no_color,
         project_dir=project_dir,
     )
+    return opts, remainder, error
+
+
+def extract_global_opts(argv: list[str]) -> tuple[GlobalOpts, list[str]]:
+    """Извлекает общие опции §7.4 из argv — чистая функция, без Typer.
+
+    Предобработка argv (tech spec §6): общие опции работают **в любой
+    позиции** (``platform2 --json deploy api`` и ``platform2 deploy api
+    --json`` эквивалентны) — ограничение Click/Typer обходится явно (§7.4).
+
+    Вырезаются: ``--verbose``, ``--json``, ``--no-input``, ``--yes``,
+    ``--no-color``, ``--project-dir PATH`` и ``--project-dir=PATH``.
+    ``--json`` → ``no_input=True`` (§12.5). ``--project-dir`` требует
+    непустое значение и не поглощает следующий флаг: конец argv или
+    значение, начинающееся с ``-`` (включая ``--json``), →
+    ``PlatformError(arg_missing)``; пустое ``--project-dir=`` →
+    ``PlatformError(invalid_value)`` (ADR-009 §2; exit 2 у обоих кодов).
+    Несуществующий каталог проверяется позже, на резолве корня
+    (``config.resolve_project_root`` → ``invalid_value``).
+
+    Не трогает: неизвестные опции и позиционные аргументы — их разбирает
+    Typer (неизвестная опция → exit 2). Разделитель ``--`` останавливает
+    разбор: он и всё после него остаются в остатке как позиционные значения
+    и не превращаются в общие опции.
+
+    Raises:
+        PlatformError: ``arg_missing`` — у ``--project-dir`` нет значения;
+            ``invalid_value`` — пустое значение ``--project-dir=``.
+
+    Возвращает ``(opts, остаток argv для Typer)``; порядок остатка сохранён.
+    """
+    opts, remainder, error = _parse_global_opts(argv)
+    if error is not None:
+        raise error
     return opts, remainder
 
 
@@ -210,15 +275,17 @@ class Ctx:
     locks: LockManager
     cache: CacheStore
     journal: Journal
-    renderers: Mapping[type, Renderer]
+    renderers: RendererRegistry
     global_opts: GlobalOpts
 
 
-def _default_adapters() -> dict[str, object]:
-    """Конкретные адаптеры из ``sources/`` (единственное место их импорта).
+def _default_adapters(config: AppConfig) -> dict[str, object]:
+    """Конкретные адаптеры из ``sources/`` с обязательным ``AppConfig`` (ADR-007 §1).
 
-    Ленивый импорт: ``sources/*`` тянут v1 (``legacy_cli``, docker SDK), а
-    ``platform2 --help`` и заглушки контекст не используют.
+    Ленивый импорт: ``platform2 --help`` и заглушки контекст не используют.
+    Один и тот же ``AppConfig`` (уже резолвленный в :func:`build_ctx`)
+    передаётся конструктором во все 8 адаптеров — адаптеры не вызывают
+    ``make_app_config`` и не читают env корня.
     """
     from apps_platform.sources.cache import CacheAdapter
     from apps_platform.sources.caddy import CaddyAdapter
@@ -230,40 +297,93 @@ def _default_adapters() -> dict[str, object]:
     from apps_platform.sources.probe import ProbeAdapter
 
     return {
-        "discovery": FilesystemDiscovery(),
-        "docker": DockerAdapter(),
-        "caddy": CaddyAdapter(),
-        "master": MasterAdapter(),
-        "prober": ProbeAdapter(),
-        "locks": LocksManager(),
-        "cache": CacheAdapter(),
-        "journal": JournalAdapter(),
+        "discovery": FilesystemDiscovery(config),
+        "docker": DockerAdapter(config),
+        "caddy": CaddyAdapter(config),
+        "master": MasterAdapter(config),
+        "prober": ProbeAdapter(config),
+        "locks": LocksManager(config),
+        "cache": CacheAdapter(config),
+        "journal": JournalAdapter(config),
     }
 
 
-def _ensure_error_registry(opts: GlobalOpts) -> dict[type, Renderer]:
-    """Реестр рендереров для формата этого запуска (§12.2/§12.3).
+def _stdout_is_tty(policy: ColorPolicy) -> bool:
+    """TTY-политика канала stdout (без учёта цвета): интерактивный вывод или пайп.
 
-    Формат ошибки известен уже на этапе boundary: общие опции извлекаются
-    **до** Typer, поэтому ``--json`` выбирает JSON-рендер даже для ошибок,
-    случившихся до сборки ``Ctx`` (например, ``config_not_found``). Туда же
-    регистрируются рендеры результатов команд (``ServiceCatalog``/``InfoReport``,
-    T10) — композиция «результат → рендер» по типу (ADR-003).
+    Нужна композиции для выбора ``IncrementalStatus`` у ``status`` (ADR-009 §1):
+    ``NO_COLOR``/``TERM=dumb`` гасят цвет, но не интерактивность; не-TTY
+    (пайп/файл) и неоткрытый поток → ``False``.
     """
-    fmt = "json" if opts.json else "text"
+    stream = sys.stdout if policy.stdout is None else policy.stdout
+    isatty = getattr(stream, "isatty", None)
+    if isatty is None:
+        return False
+    try:
+        return bool(isatty())
+    except (OSError, ValueError):
+        return False
+
+
+def _build_renderers(opts: GlobalOpts, *, prefs: UserPrefs | None = None) -> RendererRegistry:
+    """Собрать экземплярный реестр рендереров запуска (composition root, ADR-009 §1).
+
+    Единственное место вызова ``register_defaults(...)`` и регистраторов команд
+    (``service``/``platform_ops``/``status``). Формат — из ``--json``
+    (``GlobalOpts``); ``ColorPolicy`` — из ``--no-color`` + TTY/NO_COLOR-политики
+    каналов; ``compact`` — из ``AppConfig.user_prefs.compact``; ``width=None`` —
+    авто-ширина терминала (``shutil.get_terminal_size`` в рендерере). Для
+    интерактивного TTY (text) ``status`` получает ``IncrementalStatusRenderer``,
+    non-TTY/``--json`` — batch-рендер; выбор делает композиция, не команда.
+
+    ``prefs=None`` — boundary до сборки ``Ctx`` (``run_app``): preferences
+    читаются из user config (:func:`load_user_prefs`, ops-конфиг не нужен —
+    ``--help`` работает без него). ``build_ctx`` передаёт уже резолвленный
+    ``config.user_prefs``, чтобы конфиг читался один раз.
+
+    Возвращает новый экземпляр :class:`RendererRegistry`; два контекста с
+    разными ``--json``/``compact`` не влияют друг на друга.
+    """
+    active_prefs = prefs if prefs is not None else load_user_prefs()
+    fmt: RenderFormat = "json" if opts.json else "text"
+    color_policy = ColorPolicy(no_color=opts.no_color)
+    registry = RendererRegistry()
     register_defaults(
+        registry,
         fmt=fmt,
-        color_policy=ColorPolicy(no_color=opts.no_color),
+        color_policy=color_policy,
+        width=None,
+        compact=active_prefs.compact,
     )
-    service_commands.register_renderers(fmt=fmt)
-    platform_ops_commands.register_renderers(fmt=fmt)
-    return dict(RENDERERS)
+    service_commands.register_renderers(
+        registry,
+        fmt=fmt,
+        color_policy=color_policy,
+        width=None,
+        compact=active_prefs.compact,
+    )
+    platform_ops_commands.register_renderers(
+        registry,
+        fmt=fmt,
+        color_policy=color_policy,
+        width=None,
+        compact=active_prefs.compact,
+    )
+    status_commands.register_renderers(
+        registry,
+        fmt=fmt,
+        color_policy=color_policy,
+        width=None,
+        compact=active_prefs.compact,
+        interactive=fmt == "text" and _stdout_is_tty(color_policy),
+    )
+    return registry
 
 
 def build_ctx(
     opts: GlobalOpts,
     *,
-    renderers: Mapping[type, Renderer] | None = None,
+    renderers: RendererRegistry | None = None,
     adapters: Mapping[str, object] | None = None,
     system_config_paths: Sequence[Path] | None = None,
     lenient: bool = False,
@@ -273,8 +393,12 @@ def build_ctx(
     Composition root P1: резолвинг корня/ops-конфига идёт через
     ``config.make_app_config`` (§11.1; ``system_config_paths=()`` в тестах
     отключает системных кандидатов), ``DeadlinePolicy`` — из
-    ``user_prefs.deadline_s`` (§8.2), реестр рендереров — ``ui/renderers``
-    (ошибки P1: text → stderr / json → stdout).
+    ``user_prefs.deadline_s`` (§8.2), реестр рендереров — новый экземпляр
+    :class:`RendererRegistry` из :func:`_build_renderers` (``GlobalOpts`` +
+    ``config.user_prefs``; ошибки P1: text → stderr / json → stdout, compact
+    status — из prefs). Один и тот же объект ``AppConfig`` (с резолвленными
+    ``services_root``/``core_root``/``caddy_conf_d``/... путями) передаётся во
+    все 8 адаптеров (ADR-007 §1).
 
     Вызывается **лениво** — в обработчиках команд, которым нужен контекст,
     а не при импорте/создании app: ``platform2 --help`` и заглушки работают
@@ -285,7 +409,8 @@ def build_ctx(
     - ``adapters`` — переопределение адаптеров по именам полей ``Ctx``
       (остальные берутся из ``sources/``); каждое значение обязано
       реализовать свой порт;
-    - ``renderers`` — свой реестр вместо дефолтного.
+    - ``renderers`` — готовый экземпляр :class:`RendererRegistry` вместо
+      собранного :func:`_build_renderers` (должен содержать ``PlatformError``).
 
     Args:
         lenient: деградация ``config_not_found`` (exit 3) в пустой ops-конфиг —
@@ -309,7 +434,7 @@ def build_ctx(
     else:
         config = make_app_config(opts.project_dir, system_config_paths=system_config_paths)
 
-    active_adapters = _default_adapters()
+    active_adapters = _default_adapters(config)
     if adapters:
         unknown = sorted(set(adapters) - set(_ADAPTER_PORTS))
         if unknown:
@@ -321,7 +446,9 @@ def build_ctx(
         if not isinstance(adapter, port):
             raise AssertionError(f"адаптер поля {field_name!r} не реализует порт {port.__name__}")
 
-    active_renderers = _ensure_error_registry(opts) if renderers is None else renderers
+    if renderers is not None and not isinstance(renderers, RendererRegistry):
+        raise AssertionError("renderers должен быть экземпляром RendererRegistry (composition-owned, ADR-009 §1)")
+    active_renderers = _build_renderers(opts, prefs=config.user_prefs) if renderers is None else renderers
     if PlatformError not in active_renderers:
         raise AssertionError("нет рендерера для PlatformError: boundary не сможет вывести ошибку (tech spec §5)")
 
@@ -406,7 +533,7 @@ def emit(rendered: RenderedOut) -> None:
         sys.stderr.flush()
 
 
-def _emit_error(error: PlatformError, registry: Mapping[type, Renderer], opts: GlobalOpts) -> int:
+def _emit_error(error: PlatformError, registry: RendererRegistry, opts: GlobalOpts) -> int:
     """Рендерит ошибку в каналах и возвращает exit-код из реестра §12.4.
 
     JSON (``--json``) → объект в stdout (§12.2); текст → в stderr (§12.1).
@@ -414,7 +541,7 @@ def _emit_error(error: PlatformError, registry: Mapping[type, Renderer], opts: G
     для ``cancelled`` (Ctrl-C, exit 130) traceback не печатается никогда —
     прерывание не является инцидентом для отладки (§12.5).
     """
-    emit(registry[PlatformError].render(error))
+    emit(registry.get(PlatformError).render(error))
     if opts.verbose and error.code != "cancelled":
         _print_traceback(error)
     return error.exit_code
@@ -475,10 +602,10 @@ def run_app(app: typer.Typer, argv: Sequence[str], opts: GlobalOpts) -> int:
     Успешный результат use case (не ``int``) рендерится по типу из реестра
     (ADR-003) и записывается в каналы, выход — 0 (``list``/``info``, T10).
 
-    Exceptions, случившиеся **до** сборки реестра (в ``_ensure_error_registry``)
+    Exceptions, случившиеся **до** сборки реестра (в ``_build_renderers``)
     или внутри обработчиков, уходят в fallback-boundary :func:`main`.
     """
-    registry = _ensure_error_registry(opts)
+    registry = _build_renderers(opts)
     try:
         command = typer.main.get_command(app)
         result = command(args=list(argv), standalone_mode=False)
@@ -507,10 +634,8 @@ def run_app(app: typer.Typer, argv: Sequence[str], opts: GlobalOpts) -> int:
     if result is None or isinstance(result, bool):
         return 0
     # Успешный результат use case: рендер по типу из реестра (ADR-003) → каналы.
-    renderer = registry.get(type(result))
-    if renderer is None:
-        raise AssertionError(f"нет рендерера для типа {type(result).__name__}: результат команды не может быть выведен")
-    emit(renderer.render(result))
+    # Отсутствие рендера → AssertionError из RendererRegistry.get (ошибка сборки).
+    emit(registry.get(type(result)).render(result))
     return 0
 
 
@@ -532,6 +657,10 @@ def main(argv: list[str] | None = None) -> int:
 
     Порядок: извлечь общие опции §7.4 (до Typer — формат ошибок известен) →
     logging по ``--verbose`` → приложение + boundary :func:`run_app`.
+    Ошибка валидации argv из :func:`extract_global_opts` (``arg_missing``/
+    ``invalid_value``, exit 2) рендерится через :func:`_fallback_emit` с уже
+    разобранными булевыми флагами: ``--project-dir --json`` не поглощает
+    ``--json``, поэтому ошибка уходит JSON-объектом в stdout.
 
     ``main`` — внешний контур boundary: всё, что вышло **из** ``run_app``
     (сборка реестра/приложения, сбой в обработчике ошибки), проходит тот же
@@ -544,7 +673,9 @@ def main(argv: list[str] | None = None) -> int:
     raw = list(sys.argv[1:]) if argv is None else list(argv)
     opts = GlobalOpts()  # значение-заглушка, если даже extract упал
     try:
-        opts, remainder = extract_global_opts(raw)
+        opts, remainder, parse_error = _parse_global_opts(raw)
+        if parse_error is not None:
+            return _fallback_emit(parse_error, opts)
         _configure_logging(verbose=opts.verbose)
         return run_app(create_app(opts), remainder, opts)
     except PlatformError as exc:

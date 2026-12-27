@@ -31,33 +31,62 @@ from typing import TYPE_CHECKING, Literal
 import typer
 
 from apps_platform import __version__
-from apps_platform.config import _user_config_path
-from apps_platform.core.models import DependencyStatus, EnvironmentFacts, InfoPaths, InfoReport, MasterInfo
-from apps_platform.ui.renderers import RenderedOut
-from apps_platform.ui.renderers import register as register_renderer
+from apps_platform.config import AppConfig, _user_config_path
+from apps_platform.core.models import (
+    DependencyStatus,
+    EnvironmentFacts,
+    ExecutionContext,
+    FailureKind,
+    InfoPaths,
+    InfoReport,
+    MasterInfo,
+)
+from apps_platform.ui.renderers import RenderedOut, RendererRegistry
 
 if TYPE_CHECKING:
     from apps_platform.cli import Ctx
+    from apps_platform.ui.console import ColorPolicy
 
 #: Формат рендера info (см. ``ui.renderers.RenderFormat``).
 InfoFormat = Literal["text", "json"]
 
 
-def info_paths(root: Path) -> InfoPaths:
+def info_paths(root: Path, *, config: AppConfig | None = None) -> InfoPaths:
     """Пути окружения info (§3.3, §7): где лежат конфиги/кэш/lock'и.
 
     ``ops_config`` — первый кандидат поиска §11.1 (``OPS_CONFIG_PATH`` >
     ``<root>/.ops-config.yml``); ``user_config`` — §8.2; ``cache_dir`` —
     ``${XDG_CACHE_HOME:-~/.cache}/platform`` (product-design §10);
-    ``locks_dir`` — ``.platform-locks/`` в корне проекта (§13.4, Q9(a)).
+    ``locks_dir`` — ``.platform-locks/`` в корне проекта (§13.4, Q9(a));
+    ``services_root``/``core_root``/``caddy_conf_d`` — резолвленные пути
+    ``AppConfig`` (§3.3.6).
+
+    При переданном ``config`` значения ``user_config``/``cache_dir``/
+    ``locks_dir`` и корни берутся из уже резолвленного ``AppConfig``
+    (ADR-007 §1), чтобы info и адаптеры показывали одни и те же пути.
     """
     ops_config_env = os.environ.get("OPS_CONFIG_PATH")
-    xdg_cache = os.environ.get("XDG_CACHE_HOME")
+    ops_config = Path(ops_config_env) if ops_config_env else root / ".ops-config.yml"
+    if config is not None:
+        return InfoPaths(
+            ops_config=ops_config,
+            user_config=config.user_config_path,
+            cache_dir=config.cache_dir,
+            locks_dir=config.locks_dir,
+            services_root=config.services_root,
+            core_root=config.core_root,
+            caddy_conf_d=config.caddy_conf_d,
+        )
+    core_root = root / "_core"
     return InfoPaths(
-        ops_config=Path(ops_config_env) if ops_config_env else root / ".ops-config.yml",
+        ops_config=ops_config,
         user_config=_user_config_path(),
-        cache_dir=(Path(xdg_cache) if xdg_cache else Path.home() / ".cache") / "platform",
+        cache_dir=(Path(xdg_cache) if (xdg_cache := os.environ.get("XDG_CACHE_HOME")) else Path.home() / ".cache")
+        / "platform",
         locks_dir=root / ".platform-locks",
+        services_root=root / "services",
+        core_root=core_root,
+        caddy_conf_d=core_root / "caddy" / "conf.d",
     )
 
 
@@ -77,28 +106,51 @@ def environment_facts(*, no_color: bool, ssl_verify: bool) -> EnvironmentFacts:
     )
 
 
-def caddy_status(root: Path, *, core_path: str = "_core") -> DependencyStatus:
+def caddy_status(root: Path, *, core_path: str = "_core", conf_d: Path | None = None) -> DependencyStatus:
     """Caddy для info (§4.7): только наличие/читаемость ``conf.d``, без маршрутов.
 
-    Парсинг маршрутов — задача T5 и здесь не требуется; версия Caddy без
-    бинарника/админ-API не определяется — поле ``version`` остаётся пустым
-    (§5.8: ничего не выдумываем).
+    ``conf_d`` — готовый путь из ``AppConfig.caddy_conf_d`` (приоритетнее
+    ``root/core_path``); парсинг маршрутов — задача T5 и здесь не требуется.
+    Версия Caddy без бинарника/админ-API не определяется — поле ``version``
+    остаётся пустым (§5.8: ничего не выдумываем).
     """
-    conf_d = root / core_path / "caddy" / "conf.d"
+    conf_d = conf_d if conf_d is not None else root / core_path / "caddy" / "conf.d"
     if not conf_d.exists():
-        return DependencyStatus(name="caddy", available=False, note=f"Каталог conf.d отсутствует: {conf_d}")
+        return DependencyStatus(
+            name="caddy",
+            available=False,
+            note=f"Каталог conf.d отсутствует: {conf_d}",
+            failure_kind=FailureKind.UNKNOWN,
+        )
     if not conf_d.is_dir():
-        return DependencyStatus(name="caddy", available=False, note=f"conf.d не является каталогом: {conf_d}")
+        return DependencyStatus(
+            name="caddy",
+            available=False,
+            note=f"conf.d не является каталогом: {conf_d}",
+            failure_kind=FailureKind.UNKNOWN,
+        )
     try:
         next(conf_d.iterdir(), None)
     except OSError as exc:
-        return DependencyStatus(name="caddy", available=False, note=f"Каталог conf.d не читается: {exc}")
+        return DependencyStatus(
+            name="caddy",
+            available=False,
+            note=f"Каталог conf.d не читается: {exc}",
+            failure_kind=FailureKind.UNKNOWN,
+        )
     return DependencyStatus(name="caddy", available=True)
 
 
 def master_status(info: MasterInfo) -> DependencyStatus:
-    """Статус Master как зависимости info: несовместимость — в ``note``, не в exit."""
-    return DependencyStatus(name="master", available=info.available, version=info.version, note=info.note)
+    """Статус Master как зависимости info: причина/классификация — в отчёте, не в exit."""
+    return DependencyStatus(
+        name="master",
+        available=info.available,
+        version=info.version,
+        note=info.note,
+        failure_kind=info.failure_kind,
+        http_status=info.http_status,
+    )
 
 
 class InfoUseCase:
@@ -116,16 +168,18 @@ class InfoUseCase:
     def run(self) -> InfoReport:
         """Собрать ``InfoReport``: CLI / пути / зависимости / окружение."""
         ctx = self._ctx
+        # ADR-007 §4: контекст создаётся в начале use case до любых FS/I/O.
+        exec_ctx = ExecutionContext(deadline=ctx.deadline_policy.new_deadline())
         core_path = str(ctx.config.ops_config.get("core_path", "_core"))
         return InfoReport(
             cli_version=__version__,
             project_root=ctx.root,
             project_root_source=ctx.project_root_source,
-            paths=info_paths(ctx.root),
+            paths=info_paths(ctx.root, config=ctx.config),
             dependencies=[
                 ctx.docker.engine_info(),
-                caddy_status(ctx.root, core_path=core_path),
-                master_status(ctx.master.info()),
+                caddy_status(ctx.root, core_path=core_path, conf_d=ctx.config.caddy_conf_d),
+                master_status(ctx.master.info(exec_ctx)),
             ],
             environment=environment_facts(no_color=ctx.global_opts.no_color, ssl_verify=ctx.config.ssl_verify),
         )
@@ -143,7 +197,9 @@ def info_to_json(result: InfoReport) -> dict[str, object]:
 
     У зависимости всегда есть ``name``/``version``/``available`` (``version``
     может быть ``null`` — версия неизвестна); ``note`` выводится только когда
-    есть (§5.8).
+    есть (§5.8); аддитивно выводятся ``failure_kind``/``http_status`` и
+    резолвленные ``AppConfig``-пути ``services_root``/``core_root``/
+    ``caddy_conf_d`` (§3.3.6, schema_version=1).
     """
     dependencies: list[dict[str, object]] = []
     for dep in result.dependencies:
@@ -154,6 +210,10 @@ def info_to_json(result: InfoReport) -> dict[str, object]:
         }
         if dep.note is not None:
             item["note"] = dep.note
+        if dep.failure_kind is not None:
+            item["failure_kind"] = dep.failure_kind.value
+        if dep.http_status is not None:
+            item["http_status"] = dep.http_status
         dependencies.append(item)
     return {
         "schema_version": 1,
@@ -165,6 +225,9 @@ def info_to_json(result: InfoReport) -> dict[str, object]:
             "user_config": _path_str(result.paths.user_config),
             "cache_dir": _path_str(result.paths.cache_dir),
             "locks_dir": _path_str(result.paths.locks_dir),
+            "services_root": _path_str(result.paths.services_root),
+            "core_root": _path_str(result.paths.core_root),
+            "caddy_conf_d": _path_str(result.paths.caddy_conf_d),
         },
         "dependencies": dependencies,
         "environment": {
@@ -202,6 +265,9 @@ def render_info_text(result: InfoReport) -> RenderedOut:
         f"  user config:  {_path_str(result.paths.user_config) or '—'}",
         f"  кэш:          {_path_str(result.paths.cache_dir) or '—'}",
         f"  locks:        {_path_str(result.paths.locks_dir) or '—'}",
+        f"  services:     {_path_str(result.paths.services_root) or '—'}",
+        f"  core:         {_path_str(result.paths.core_root) or '—'}",
+        f"  caddy conf.d: {_path_str(result.paths.caddy_conf_d) or '—'}",
         "",
         "Зависимости",
     ]
@@ -213,6 +279,8 @@ def render_info_text(result: InfoReport) -> RenderedOut:
                 detail = f"{detail} ({dep.note})"
         else:
             detail = dep.note or "недоступен"
+            if dep.failure_kind is not None:
+                detail = f"{detail} [{dep.failure_kind.value}]"
         lines.append(f"  {dep.name:<12} {detail}")
     lines.extend(
         [
@@ -240,13 +308,25 @@ def render_info(result: object, *, fmt: InfoFormat = "text") -> RenderedOut:
     return render_info_json(result) if fmt == "json" else render_info_text(result)
 
 
-def register_renderers(*, fmt: InfoFormat = "text") -> None:
-    """Зарегистрировать рендер ``InfoReport`` в реестре (composition root).
+def register_renderers(
+    registry: RendererRegistry,
+    *,
+    fmt: InfoFormat = "text",
+    color_policy: ColorPolicy | None = None,
+    width: int | None = None,
+    compact: bool = False,
+) -> None:
+    """Зарегистрировать рендер ``InfoReport`` в переданном реестре (composition root).
 
-    Временный дом рендеров info — этот модуль; канонический перенос в
-    ``ui/renderers/{text,json}.py`` — задача T11 (реестр перезаписывается).
+    Глобального реестра нет: экземпляр ``registry`` создаёт
+    ``cli._build_renderers``/``build_ctx`` и передаёт сюда; команда не
+    импортирует и не мутирует глобальное состояние. ``color_policy``/
+    ``width``/``compact`` принимаются для единой точки применения
+    ``UserPrefs``/``--json``/``--no-color`` (вывод info от них не зависит —
+    параметры зарезервированы контрактом композиции).
     """
-    register_renderer(InfoReport, partial(render_info, fmt=fmt))
+    del color_policy, width, compact
+    registry.register(InfoReport, partial(render_info, fmt=fmt))
 
 
 # --- Typer-обработчик + регистрация (тонкий; правила — в use case) ---------

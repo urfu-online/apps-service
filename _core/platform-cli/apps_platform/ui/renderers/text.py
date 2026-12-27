@@ -11,8 +11,10 @@
 2. таблица ``SERVICE / VIS / STATUS / ROUTING / URL`` (колонка URL — правило
    §4.4, только из манифеста);
 3. блок ``Health`` с provenance (``Health (прямая проба, кэш Master; проверено
-   8s назад)``), строки с маркерами ✔/✘ и историей Master; ``not_configured`` /
-   ``not_applicable`` — скобочной строкой (§9.1);
+   8s назад)``), строки с маркерами ✔/✘ и историей Master; история показывает
+   свой источник (``(master)``) и пометку ``устарело`` при ``history_stale``;
+   ``not_configured`` / ``not_applicable`` — скобочной строкой (§9.1);
+   причина ``unknown`` в статусах сервисов/health выводится полностью (M6/M7);
 4. блок ``Problems (N)`` (маркер уровня: error ``✘``, warning ``⚠``, note
    ``–`` — §9.4);
 5. ``Несобрано: <секция> (<причина>)`` — секции, которые не удалось загрузить
@@ -47,7 +49,8 @@ Health (Прил. D): ``✔ ok`` / ``✘ failing`` / ``? unknown: <причин�
 
 Канонический порядок секций — ``services, health, problems, resources,
 backups`` (§6 tech spec P2). Инкрементальный режим TTY (§2 п.3 tech spec P2) —
-``IncrementalStatus``: секции по мере готовности в каноническом порядке,
+``IncrementalStatus``/``IncrementalStatusRenderer`` (выбирается композицией по
+TTY-политике, ADR-009 §1): секции по мере готовности в каноническом порядке,
 финальная страница с шапкой — целиком; batch (non-TTY/``--json``) —
 ``render_status`` одним блоком (golden пишутся на нём). Цвет — только если
 политика канала stdout включена (§12.1).
@@ -250,7 +253,7 @@ def _services_block(sections: Mapping[str, SectionResult], ctx: _Ctx) -> list[st
         [
             row.service.name,
             str(row.visibility.value),
-            widgets.status_cell(row.state, colors=ctx.colors),
+            widgets.status_cell(row.state, reason=row.reason, colors=ctx.colors),
             row.routing_label,
         ]
         for row in rows
@@ -273,7 +276,11 @@ def _services_compact(rows: list[ServiceStatusRow], health_by_name: Mapping[str,
         headers.append("AGE")
     table_rows: list[list[str]] = []
     for row in rows:
-        cells = [row.service.name, str(row.visibility.value), widgets.status_cell(row.state, colors=ctx.colors)]
+        cells = [
+            row.service.name,
+            str(row.visibility.value),
+            widgets.status_cell(row.state, reason=row.reason, colors=ctx.colors),
+        ]
         health = health_by_name.get(row.service.name)
         if has_health:
             cell = ""
@@ -281,7 +288,10 @@ def _services_compact(rows: list[ServiceStatusRow], health_by_name: Mapping[str,
                 result = health.result
                 cell = f"health {widgets.health_cell(result.state, reason=result.reason, colors=ctx.colors)}"
                 if result.history:
-                    cell += f", {result.history}"
+                    origin = result.history_source or result.source
+                    cell += f", {result.history} ({origin.value})"
+                    if result.history_stale:
+                        cell += ", устарело"
             cells.append(cell)
         if has_age:
             age = ""
@@ -338,8 +348,17 @@ def _health_block(sections: Mapping[str, SectionResult], ctx: _Ctx) -> list[str]
             continue
         line = f"  {row.service.name:<{width}}  {cell}"
         result: HealthResult = row.result
+        if state is HealthState.FAILING and result.reason and result.reason not in cell:
+            line += f": {result.reason}"
+        stale_marked = False
+        if result.stale:
+            line += " [устарело]"
+            stale_marked = True
         if result.history:
-            line += f"   {result.history} ({result.source.value})"
+            origin = result.history_source or result.source
+            line += f"   {result.history} ({origin.value})"
+            if result.history_stale and not stale_marked:
+                line += " [устарело]"
         if state is HealthState.FAILING and not ctx.compact:
             line += f"  → platform2 service logs {row.service.name} --since 10m"
         lines.append(line)
@@ -479,13 +498,17 @@ def _single_line_block(report: StatusReport, ctx: _Ctx) -> list[str]:
     row = next((item for item in rows if item.service.name == name), rows[0] if rows else None)
     parts: list[str] = []
     if row is not None:
-        parts.append(widgets.status_cell(row.state, colors=ctx.colors))
+        parts.append(widgets.status_cell(row.state, reason=row.reason, colors=ctx.colors))
     health = health_rows.get(name)
     if health is not None:
         result = health.result
         parts.append(f"health {widgets.health_cell(result.state, reason=result.reason, colors=ctx.colors)}")
         if result.history:
-            parts.append(f"{result.history} ({result.source.value})")
+            origin = result.history_source or result.source
+            history = f"{result.history} ({origin.value})"
+            if result.history_stale:
+                history += " устарело"
+            parts.append(history)
         if result.observed_at is not None:
             parts.append(f"проверено {widgets.format_age(widgets.age_seconds(ctx.now, result.observed_at))}")
     if not parts:
@@ -619,7 +642,50 @@ class IncrementalStatus:
 
     def final(self, report: StatusReport) -> RenderedOut:
         """Финальная страница §9.1 с шапкой — отрисовывается целиком (Rich Live)."""
-        return render_status(report, width=self._ctx.width, compact=self._ctx.compact, now=self._ctx.now)
+        ctx = _Ctx(width=self._ctx.width, compact=self._ctx.compact, colors=self._ctx.colors, now=self._ctx.now)
+        return RenderedOut(stdout="\n".join(_status_lines(report, ctx)) + "\n")
+
+
+class IncrementalStatusRenderer:
+    """Рендерер ``StatusReport`` через :class:`IncrementalStatus` (интерактивный TTY).
+
+    Выбирается композицией по TTY-политике (``cli._build_renderers``), а не
+    командой: ``status`` получает готовый рендерер из ``Ctx.renderers``. В
+    batch-режиме (non-TTY/``--json``) используется :func:`render_status`;
+    интерактивный TTY (включая будущий ``--watch``) идёт через
+    :class:`IncrementalStatus`. ``render`` возвращает финальную страницу
+    целиком (``final``), ``stream`` отдаёт поток для пошаговых секций.
+    """
+
+    def __init__(
+        self,
+        *,
+        width: int | None = None,
+        compact: bool = False,
+        color_policy: ColorPolicy | None = None,
+        now: datetime | None = None,
+    ) -> None:
+        """Параметры рендера те же, что у :func:`render_status`/``IncrementalStatus``."""
+        self._width = width
+        self._compact = compact
+        self._color_policy = color_policy
+        self._now = now
+
+    def stream(self, report: StatusReport) -> IncrementalStatus:
+        """Поток секций для интерактивного ``--watch`` (ожидает секции отчёта)."""
+        return IncrementalStatus(
+            width=self._width,
+            compact=self._compact,
+            color_policy=self._color_policy,
+            now=self._now,
+            expected=tuple(report.sections),
+        )
+
+    def render(self, result: object) -> RenderedOut:
+        """``StatusReport`` → финальная страница ``IncrementalStatus.final``."""
+        if not isinstance(result, StatusReport):
+            raise TypeError(f"инкрементальный рендерер ожидает StatusReport, получен: {type(result).__name__}")
+        return self.stream(result).final(result)
 
 
 def _routing_label(entry: CatalogEntry) -> str:
@@ -682,6 +748,9 @@ def render_info(
         ("user-конфиг", result.paths.user_config),
         ("кэш", result.paths.cache_dir),
         ("locks", result.paths.locks_dir),
+        ("services", result.paths.services_root),
+        ("core", result.paths.core_root),
+        ("caddy conf.d", result.paths.caddy_conf_d),
     ]
     path_lines = [f"  {label}: {value}" for label, value in path_items if value is not None]
     if path_lines:
@@ -698,10 +767,14 @@ def render_info(
         for dependency in result.dependencies:
             if dependency.available:
                 status = "доступен"
+                if dependency.note:
+                    status = f"{status} ({dependency.note})"
             elif dependency.note:
                 status = f"недоступен ({dependency.note})"
             else:
                 status = "недоступен"
+            if not dependency.available and dependency.failure_kind is not None:
+                status = f"{status}, {dependency.failure_kind.value}"
             cells = [dependency.name]
             if has_versions:
                 cells.append(dependency.version or "—")

@@ -10,19 +10,30 @@
 
 Приоритет настроек: **CLI-флаг > env > user config > ``.ops-config.yml``**.
 
-===========================  ================================================================
-Настройка                    Источники (убывание приоритета)
-===========================  ================================================================
-``root``                     ``--project-dir`` > ``OPS_PROJECT_ROOT`` > маркер > системный > CWD
-``ops_config``               ``OPS_CONFIG_PATH`` > ``root/.ops-config.yml`` > системные кандидаты
-                             (``.ops-config.local.yml`` deep-merge к найденному файлу)
-``master_url``               CLI > ``.ops-config.yml`` > ``http://localhost:8001``
-``ssl_verify``               ``PLATFORM_ENV=production`` (принудительно True, выше CLI) >
-                             CLI ``--insecure`` > ``PLATFORM_SSL_VERIFY`` > True
-``api_token``                только env ``PLATFORM_API_TOKEN`` (никогда не печатается/логируется)
-``user_prefs``               CLI > user config (``${XDG_CONFIG_HOME:-~/.config}/platform/config.yml``,
-                             только preferences) > дефолты
-===========================  ================================================================
+=====================  ================================================================
+Настройка              Источники (убывание приоритета)
+=====================  ================================================================
+``root``               ``--project-dir`` > ``OPS_PROJECT_ROOT`` > маркер > системный > CWD
+``ops_config``         ``OPS_CONFIG_PATH`` > ``root/.ops-config.yml`` > системные кандидаты
+                       (``.ops-config.local.yml`` deep-merge к найденному файлу)
+``services_root``      ``SERVICES_ROOT`` env > ``root / ops_config.services_path``
+                       (дефолт ``services``); env читается **только здесь**
+``core_root``          ``root / ops_config.core_path`` (дефолт ``_core``)
+``caddy_conf_d``       ``core_root / caddy / conf.d``
+``locks_dir``          ``root / .platform-locks`` (§13.4)
+``cache_dir``          ``${XDG_CACHE_HOME:-~/.cache}/platform``
+``user_config_path``   ``${XDG_CONFIG_HOME:-~/.config}/platform/config.yml``
+``master_url``         CLI > ``.ops-config.yml`` > ``http://localhost:8001``
+``ssl_verify``         ``PLATFORM_ENV=production`` (принудительно True, выше CLI) >
+                       CLI ``--insecure`` > ``PLATFORM_SSL_VERIFY`` > True
+``api_token``          только env ``PLATFORM_API_TOKEN`` (никогда не печатается/логируется)
+``user_prefs``         CLI > user config (``user_config_path``, только preferences) > дефолты
+=====================  ================================================================
+
+``AppConfig`` собирается **один раз** в composition root (``cli.build_ctx``) и
+передаётся обязательным аргументом во все 8 адаптеров (ADR-007): адаптеры не
+вызывают ``make_app_config`` и не читают ``SERVICES_ROOT``/``OPS_PROJECT_ROOT``
+из окружения.
 
 В P1 CLI-флагов уровня config ещё нет — приоритет источников зафиксирован в
 сигнатуре ``make_app_config`` (``project_dir``/``insecure``/``master_url``/
@@ -303,6 +314,40 @@ def _user_config_path() -> Path:
     return base / "platform" / "config.yml"
 
 
+def _cache_dir() -> Path:
+    """Каталог кэша CLI: ``${XDG_CACHE_HOME:-~/.cache}/platform``."""
+    xdg = os.getenv("XDG_CACHE_HOME")
+    base = Path(xdg) if xdg else Path.home() / ".cache"
+    return base / "platform"
+
+
+def _locks_dir(root: Path) -> Path:
+    """Каталог файловых lock'ов: ``.platform-locks/`` в корне проекта (§13.4)."""
+    return root / ".platform-locks"
+
+
+def _services_root(root: Path, ops_config: Mapping[str, Any]) -> Path:
+    """Корень ``services/``: env ``SERVICES_ROOT`` (tests/dev) или ops-конфиг.
+
+    ``SERVICES_ROOT`` читается **только здесь** (config-слой): адаптеры получают
+    уже резолвленный путь в ``AppConfig.services_root`` (ADR-007 §1).
+    """
+    env_root = os.getenv("SERVICES_ROOT")
+    if env_root:
+        return Path(env_root)
+    return root / str(ops_config.get("services_path", "services"))
+
+
+def _core_root(root: Path, ops_config: Mapping[str, Any]) -> Path:
+    """Корень ``_core``: ``root / ops_config.core_path`` (дефолт ``_core``)."""
+    return root / str(ops_config.get("core_path", "_core"))
+
+
+def _caddy_conf_d(core_root: Path) -> Path:
+    """Каталог сгенерированных маршрутов Caddy: ``core_root/caddy/conf.d``."""
+    return core_root / "caddy" / "conf.d"
+
+
 def _parse_duration(value: Any) -> float | None:
     """Парсер длительности user config (``2s``, ``90s`` или число); ``None`` при ошибке."""
     if isinstance(value, bool):
@@ -428,7 +473,24 @@ class AppConfig:
     - ``ssl_verify`` — политика TLS-верификации (§11.1);
     - ``api_token`` — Bearer-токен Master API, только env; не печатается
       (``repr=False``) и не логируется (§16);
-    - ``user_prefs`` — preferences из user config (§8.2).
+    - ``user_prefs`` — preferences из user config (§8.2);
+    - ``services_root`` — корень ``services/`` (``SERVICES_ROOT`` или
+      ``root / ops_config.services_path``);
+    - ``core_root`` — корень ядра (``root / ops_config.core_path``);
+    - ``caddy_conf_d`` — каталог маршрутов Caddy (``core_root/caddy/conf.d``);
+    - ``locks_dir`` — каталог файловых lock'ов (``root/.platform-locks``);
+    - ``cache_dir`` — каталог кэша XDG (``${XDG_CACHE_HOME:-~/.cache}/platform``);
+    - ``user_config_path`` — путь user config
+      (``${XDG_CONFIG_HOME:-~/.config}/platform/config.yml``);
+    - ``env`` — снимок переменных окружения для безопасного резолва
+      manifest env-placeholder'ов (``${VAR}``/``${VAR:-default}``, M7): адаптеры
+      сами env не читают (ADR-007 §1), берут снимок из ``AppConfig``.
+
+    Пути резолвятся один раз в :func:`make_app_config` и передаются адаптерам
+    через ``AppConfig`` (ADR-007 §1). Если ``AppConfig`` создаётся напрямую
+    (тесты/фабрики), незаданные пути выводятся из ``root``/``ops_config``/XDG
+    в ``__post_init__`` — без чтения ``SERVICES_ROOT`` (это прерогатива
+    :func:`make_app_config`).
     """
 
     root: Path
@@ -437,6 +499,36 @@ class AppConfig:
     ssl_verify: bool
     api_token: str | None = field(repr=False)
     user_prefs: UserPrefs = field(default_factory=UserPrefs)
+    services_root: Path = field(default=None)  # type: ignore[assignment]
+    core_root: Path = field(default=None)  # type: ignore[assignment]
+    caddy_conf_d: Path = field(default=None)  # type: ignore[assignment]
+    locks_dir: Path = field(default=None)  # type: ignore[assignment]
+    cache_dir: Path = field(default=None)  # type: ignore[assignment]
+    user_config_path: Path = field(default=None)  # type: ignore[assignment]
+    env: Mapping[str, str] = field(
+        default_factory=lambda: MappingProxyType(dict(os.environ)),
+        repr=False,
+        compare=False,
+    )
+
+    def __post_init__(self) -> None:
+        """Дорезолвить пути, если ``AppConfig`` создан напрямую (без ``make_app_config``)."""
+        if self.services_root is None:
+            object.__setattr__(
+                self,
+                "services_root",
+                self.root / str(self.ops_config.get("services_path", "services")),
+            )
+        if self.core_root is None:
+            object.__setattr__(self, "core_root", self.root / str(self.ops_config.get("core_path", "_core")))
+        if self.caddy_conf_d is None:
+            object.__setattr__(self, "caddy_conf_d", _caddy_conf_d(self.core_root))
+        if self.locks_dir is None:
+            object.__setattr__(self, "locks_dir", _locks_dir(self.root))
+        if self.cache_dir is None:
+            object.__setattr__(self, "cache_dir", _cache_dir())
+        if self.user_config_path is None:
+            object.__setattr__(self, "user_config_path", _user_config_path())
 
 
 def make_app_config(
@@ -453,9 +545,14 @@ def make_app_config(
 
     Порядок параметров отражает приоритет: ``project_dir``/``insecure``/
     ``master_url``/``user_prefs`` — место CLI-флагов (в P1 из CLI не передаются);
-    env (``OPS_PROJECT_ROOT``/``OPS_CONFIG_PATH``/``PLATFORM_*``) применяется
-    внутри резолверов; user config читается следующим; ``.ops-config.yml``
-    — источник значений по умолчанию (source of truth платформы).
+    env (``OPS_PROJECT_ROOT``/``OPS_CONFIG_PATH``/``SERVICES_ROOT``/``PLATFORM_*``)
+    применяется внутри резолверов; user config читается следующим;
+    ``.ops-config.yml`` — источник значений по умолчанию (source of truth платформы).
+
+    ``SERVICES_ROOT`` читается только здесь (не в адаптерах): результат
+    фиксируется в ``AppConfig.services_root``; пути ``core_root``,
+    ``caddy_conf_d``, ``locks_dir``, ``cache_dir`` и ``user_config_path``
+    резолвятся один раз в том же объекте.
 
     Args:
         project_dir: уровень ``--project-dir`` (авторитарный, §11.1).
@@ -477,6 +574,8 @@ def make_app_config(
     )
 
     resolved_master_url = master_url if master_url is not None else str(cfg.get("master_url") or _DEFAULT_MASTER_URL)
+    resolved_core_root = _core_root(resolved_root, cfg)
+    resolved_user_config_path = _user_config_path()
 
     # Токен — только из env (§11.1/§16): не берётся из конфигов, не логируется.
     api_token = os.getenv("PLATFORM_API_TOKEN") or None
@@ -487,7 +586,13 @@ def make_app_config(
         master_url=resolved_master_url,
         ssl_verify=_get_ssl_verify(insecure=insecure),
         api_token=api_token,
-        user_prefs=user_prefs if user_prefs is not None else load_user_prefs(),
+        user_prefs=user_prefs if user_prefs is not None else load_user_prefs(resolved_user_config_path),
+        services_root=_services_root(resolved_root, cfg),
+        core_root=resolved_core_root,
+        caddy_conf_d=_caddy_conf_d(resolved_core_root),
+        locks_dir=_locks_dir(resolved_root),
+        cache_dir=_cache_dir(),
+        user_config_path=resolved_user_config_path,
     )
 
 

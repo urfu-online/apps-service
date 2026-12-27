@@ -22,7 +22,7 @@ import pytest
 
 from apps_platform.core.errors import PlatformError
 from apps_platform.ui import console, renderers
-from apps_platform.ui.renderers import RenderedOut
+from apps_platform.ui.renderers import RenderedOut, RendererRegistry
 from apps_platform.ui.renderers import json as json_renderer
 from apps_platform.ui.renderers import text as text_renderer
 
@@ -43,13 +43,10 @@ def error() -> PlatformError:
     return PlatformError(code="command_moved", message=GOLDEN_MESSAGE)
 
 
-@pytest.fixture(autouse=True)
-def _restore_registry():
-    """Изоляция тестов: реестр — dict в модуле, восстанавливаем после каждого теста."""
-    snapshot = dict(renderers.RENDERERS)
-    yield
-    renderers.RENDERERS.clear()
-    renderers.RENDERERS.update(snapshot)
+@pytest.fixture
+def registry() -> RendererRegistry:
+    """Свежий экземплярный реестр: глобального ``RENDERERS`` нет (ADR-009 §1)."""
+    return RendererRegistry()
 
 
 class FakeStream:
@@ -82,9 +79,14 @@ class TestPurity:
         assert captured.out == ""
         assert captured.err == ""
 
-    def test_registry_dispatch_is_pure(self, error: PlatformError, capsys: pytest.CaptureFixture[str]) -> None:
-        renderers.register_defaults(fmt="text")
-        out = renderers.get(PlatformError).render(error)
+    def test_registry_dispatch_is_pure(
+        self,
+        error: PlatformError,
+        registry: RendererRegistry,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        renderers.register_defaults(registry, fmt="text")
+        out = registry.get(PlatformError).render(error)
         assert isinstance(out, RenderedOut)
         captured = capsys.readouterr()
         assert captured.out == ""
@@ -208,76 +210,105 @@ class TestColorPolicy:
 
 
 class TestRegistry:
-    """Реестр: register/get, AssertionError для незарегистрированного типа."""
+    """Экземплярный реестр: register/get, AssertionError для незарегистрированного типа."""
 
-    def test_register_and_get_by_type(self, error: PlatformError) -> None:
+    def test_global_mutable_registry_removed(self) -> None:
+        """T3.5/M8: глобального ``RENDERERS``/функций регистрации в модуле нет."""
+        assert not hasattr(renderers, "RENDERERS")
+        assert not hasattr(renderers, "register")
+        assert not hasattr(renderers, "get")
+
+    def test_register_and_get_by_type(self, registry: RendererRegistry) -> None:
         def fake_renderer(result: object) -> RenderedOut:
             return RenderedOut(stderr=f"handled {type(result).__name__}")
 
         class CustomResult:
             pass
 
-        renderers.register(CustomResult, fake_renderer)
-        renderer = renderers.get(CustomResult)
+        registry.register(CustomResult, fake_renderer)
+        renderer = registry.get(CustomResult)
         assert isinstance(renderer, renderers.Renderer)
         assert renderer.render(CustomResult()) == RenderedOut(stderr="handled CustomResult")
 
-    def test_register_accepts_object_with_render_method(self, error: PlatformError) -> None:
+    def test_register_accepts_object_with_render_method(self, error: PlatformError, registry: RendererRegistry) -> None:
         class ObjRenderer:
             def render(self, result: object) -> RenderedOut:
                 return RenderedOut(stdout="via-method")
 
-        renderers.register(PlatformError, ObjRenderer())
-        assert renderers.get(PlatformError).render(error) == RenderedOut(stdout="via-method")
+        registry.register(PlatformError, ObjRenderer())
+        assert registry.get(PlatformError).render(error) == RenderedOut(stdout="via-method")
 
-    def test_get_unregistered_type_raises_assertion_with_name(self) -> None:
+    def test_get_unregistered_type_raises_assertion_with_name(self, registry: RendererRegistry) -> None:
         class UnregisteredResult:
             pass
 
         with pytest.raises(AssertionError) as excinfo:
-            renderers.get(UnregisteredResult)
+            registry.get(UnregisteredResult)
         assert "UnregisteredResult" in str(excinfo.value)
 
-    def test_register_by_platform_error_type(self, error: PlatformError) -> None:
-        renderers.register(PlatformError, lambda result: RenderedOut(stderr="by-type"))
-        assert renderers.get(PlatformError).render(error) == RenderedOut(stderr="by-type")
+    def test_register_by_platform_error_type(self, error: PlatformError, registry: RendererRegistry) -> None:
+        registry.register(PlatformError, lambda result: RenderedOut(stderr="by-type"))
+        assert registry.get(PlatformError).render(error) == RenderedOut(stderr="by-type")
 
-    def test_register_rejects_non_type_key(self) -> None:
+    def test_register_rejects_non_type_key(self, registry: RendererRegistry) -> None:
         with pytest.raises(TypeError):
-            renderers.register("PlatformError", lambda result: RenderedOut())  # type: ignore[arg-type]
+            registry.register("PlatformError", lambda result: RenderedOut())  # type: ignore[arg-type]
 
-    def test_register_defaults_text_goes_to_stderr(self, error: PlatformError) -> None:
-        renderers.register_defaults(fmt="text")
-        out = renderers.get(PlatformError).render(error)
+    def test_register_defaults_text_goes_to_stderr(self, error: PlatformError, registry: RendererRegistry) -> None:
+        renderers.register_defaults(registry, fmt="text")
+        out = registry.get(PlatformError).render(error)
         assert out.stdout == ""
         assert out.stderr == GOLDEN_EXPECTED_STDERR
 
-    def test_register_defaults_json_goes_to_stdout(self, error: PlatformError) -> None:
-        renderers.register_defaults(fmt="json")
-        out = renderers.get(PlatformError).render(error)
+    def test_register_defaults_json_goes_to_stdout(self, error: PlatformError, registry: RendererRegistry) -> None:
+        renderers.register_defaults(registry, fmt="json")
+        out = registry.get(PlatformError).render(error)
         assert out.stderr == ""
         assert json.loads(out.stdout)["schema_version"] == 1
 
-    def test_register_defaults_default_format_is_text(self, error: PlatformError) -> None:
-        renderers.register_defaults()
-        out = renderers.get(PlatformError).render(error)
+    def test_register_defaults_default_format_is_text(self, error: PlatformError, registry: RendererRegistry) -> None:
+        renderers.register_defaults(registry)
+        out = registry.get(PlatformError).render(error)
         assert out.stderr != "" and out.stdout == ""
 
-    def test_register_defaults_rejects_unknown_format(self) -> None:
+    def test_register_defaults_rejects_unknown_format(self, registry: RendererRegistry) -> None:
         with pytest.raises(ValueError):
-            renderers.register_defaults(fmt="ndjson")  # type: ignore[arg-type]
+            renderers.register_defaults(registry, fmt="ndjson")  # type: ignore[arg-type]
 
-    def test_register_defaults_binds_color_policy(self, error: PlatformError) -> None:
+    def test_register_defaults_binds_color_policy(self, error: PlatformError, registry: RendererRegistry) -> None:
         policy = console.ColorPolicy(env={}, stderr=FakeStream(True))
-        renderers.register_defaults(fmt="text", color_policy=policy)
-        out = renderers.get(PlatformError).render(error)
+        renderers.register_defaults(registry, fmt="text", color_policy=policy)
+        out = registry.get(PlatformError).render(error)
         assert "\x1b[31m" in out.stderr
 
-    def test_register_defaults_text_color_off_for_non_tty(self, error: PlatformError) -> None:
+    def test_register_defaults_text_color_off_for_non_tty(
+        self, error: PlatformError, registry: RendererRegistry
+    ) -> None:
         policy = console.ColorPolicy(env={}, stderr=FakeStream(False))
-        renderers.register_defaults(fmt="text", color_policy=policy)
-        out = renderers.get(PlatformError).render(error)
+        renderers.register_defaults(registry, fmt="text", color_policy=policy)
+        out = registry.get(PlatformError).render(error)
         assert "\x1b[" not in out.stderr
+
+    def test_two_registries_are_independent(self, error: PlatformError) -> None:
+        """T3.5: экземпляры реестра не влияют друг на друга (разные форматы/compact)."""
+        text_registry = RendererRegistry()
+        json_registry = RendererRegistry()
+        renderers.register_defaults(text_registry, fmt="text")
+        renderers.register_defaults(json_registry, fmt="json")
+
+        text_out = text_registry.get(PlatformError).render(error)
+        json_out = json_registry.get(PlatformError).render(error)
+        assert text_out.stderr != "" and text_out.stdout == ""
+        assert json_out.stdout != "" and json_out.stderr == ""
+
+        class OnlyText:
+            pass
+
+        text_registry.register(OnlyText, lambda result: RenderedOut(stdout="text-only"))
+        assert OnlyText in text_registry
+        assert OnlyText not in json_registry
+        with pytest.raises(AssertionError, match="OnlyText"):
+            json_registry.get(OnlyText)
 
 
 class TestTextRendering:
@@ -350,6 +381,7 @@ from apps_platform.core.models import (  # noqa: E402
     ContainerRef,
     DependencyStatus,
     EnvironmentFacts,
+    FailureKind,
     Finding,
     FindingLevel,
     FixSuggestion,
@@ -445,9 +477,11 @@ def _full_report() -> StatusReport:
                 service=API,
                 result=HealthResult(
                     state=HealthState.FAILING,
-                    source=ObservationSource.MASTER,
+                    source=ObservationSource.DIRECT_PROBE,
                     observed_at=BASE,
                     history="падает 12 мин",
+                    history_source=ObservationSource.MASTER,
+                    history_observed_at=BASE,
                 ),
             ),
             HealthRow(
@@ -692,11 +726,20 @@ def _info() -> InfoReport:
             user_config=Path("~/.config/platform/config.yml"),
             cache_dir=Path("~/.cache/platform"),
             locks_dir=Path("/apps/.platform-locks"),
+            services_root=Path("/apps/services"),
+            core_root=Path("/apps/_core"),
+            caddy_conf_d=Path("/apps/_core/caddy/conf.d"),
         ),
         dependencies=[
             DependencyStatus(name="docker", available=True, version="5.0.0"),
             DependencyStatus(name="caddy", available=True, version="2.11.2"),
-            DependencyStatus(name="master", available=False, version=None, note="connection refused"),
+            DependencyStatus(
+                name="master",
+                available=False,
+                version=None,
+                note="connection refused",
+                failure_kind=FailureKind.TRANSPORT_UNREACHABLE,
+            ),
         ],
         environment=EnvironmentFacts(
             no_color=False, term="xterm", platform_env=None, ssl_verify=True, containerized=False
@@ -962,7 +1005,8 @@ class TestJsonSchemas:
         assert sections["services"]["state"] == "complete"
         assert isinstance(sections["services"]["data"], list)
         observation = sections["health"]["observations"][0]
-        assert set(observation) == {"source", "stale", "note"}
+        assert set(observation) == {"source", "stale", "note", "failure_kind"}
+        assert observation["failure_kind"] is None
         backups = sections["backups"]
         assert backups["state"] == "unavailable"
         assert "data" not in backups
@@ -976,7 +1020,8 @@ class TestJsonSchemas:
     def test_service_row_machine_values(self) -> None:
         payload = json.loads(json_renderer.render_status(_full_report()).stdout)
         row = payload["sections"]["services"]["data"][0]
-        assert set(row) == {"service", "visibility", "state", "routing", "url", "containers"}
+        assert set(row) == {"service", "visibility", "state", "routing", "url", "reason", "containers"}
+        assert row["reason"] is None
         assert row["state"] == "running"
         assert row["routing"] == "domain"
         assert row["url"] == "https://api.example.test"
@@ -1037,10 +1082,27 @@ class TestJsonSchemas:
         assert payload["schema_version"] == 1
         assert payload["project_root"] == "/apps"
         assert payload["project_root_source"] == "marker"
-        assert set(payload["paths"]) == {"ops_config", "user_config", "cache_dir", "locks_dir"}
+        assert set(payload["paths"]) == {
+            "ops_config",
+            "user_config",
+            "cache_dir",
+            "locks_dir",
+            "services_root",
+            "core_root",
+            "caddy_conf_d",
+        }
+        assert payload["paths"]["services_root"] == "/apps/services"
+        assert payload["paths"]["core_root"] == "/apps/_core"
+        assert payload["paths"]["caddy_conf_d"] == "/apps/_core/caddy/conf.d"
         docker, master = payload["dependencies"][0], payload["dependencies"][2]
         assert docker == {"name": "docker", "version": "5.0.0", "available": True}
-        assert master == {"name": "master", "version": None, "available": False, "note": "connection refused"}
+        assert master == {
+            "name": "master",
+            "version": None,
+            "available": False,
+            "note": "connection refused",
+            "failure_kind": "transport_unreachable",
+        }
         assert set(payload["environment"]) == {"no_color", "term", "platform_env", "ssl_verify", "containerized"}
 
     def test_no_human_text_in_stdout(self) -> None:
@@ -1185,19 +1247,170 @@ class TestTextJsonDifferences:
 class TestRegistryDefaultsAdditive:
     """`register_defaults` расширяется аддитивно: PlatformError + отчёты P2."""
 
-    def test_text_registers_reports_and_keeps_error(self) -> None:
-        renderers.register_defaults(fmt="text")
+    def test_text_registers_reports_and_keeps_error(self, registry: RendererRegistry) -> None:
+        renderers.register_defaults(registry, fmt="text")
         for result_type in (PlatformError, StatusReport, ServiceCatalog, InfoReport):
-            assert renderers.get(result_type) is not None
+            assert registry.get(result_type) is not None
 
-    def test_json_registers_reports_and_keeps_error(self) -> None:
-        renderers.register_defaults(fmt="json")
-        out = renderers.get(StatusReport).render(_full_report())
+    def test_json_registers_reports_and_keeps_error(self, registry: RendererRegistry) -> None:
+        renderers.register_defaults(registry, fmt="json")
+        out = registry.get(StatusReport).render(_full_report())
         json.loads(out.stdout)
-        error_out = renderers.get(PlatformError).render(PlatformError(code="cancelled", message="x"))
+        error_out = registry.get(PlatformError).render(PlatformError(code="cancelled", message="x"))
         assert error_out.stderr != "" or error_out.stdout != ""
 
-    def test_text_reports_go_to_stdout(self) -> None:
-        renderers.register_defaults(fmt="text")
-        out = renderers.get(StatusReport).render(_full_report())
+    def test_text_reports_go_to_stdout(self, registry: RendererRegistry) -> None:
+        renderers.register_defaults(registry, fmt="text")
+        out = registry.get(StatusReport).render(_full_report())
         assert out.stdout != "" and out.stderr == ""
+
+    def test_compact_from_register_defaults_changes_status_text(self, registry: RendererRegistry) -> None:
+        """T3.5: ``compact`` (``UserPrefs.compact``) реально меняет текстовый status."""
+        renderers.register_defaults(registry, fmt="text", width=120, compact=True)
+        out = registry.get(StatusReport).render(_full_report())
+        assert "ROUTING / URL" not in out.stdout
+        assert "NAME" in out.stdout
+
+    def test_incremental_status_renderer_renders_final_page(self) -> None:
+        """T3.5: incremental-рендерер отдаёт ту же финальную страницу (TTY-путь)."""
+        renderer = text_renderer.IncrementalStatusRenderer(width=80, now=NOW)
+        out = renderer.render(_full_report())
+        assert out == text_renderer.render_status(_full_report(), width=80, now=NOW)
+        assert isinstance(renderer.stream(_full_report()), IncrementalStatus)
+        with pytest.raises(TypeError):
+            renderer.render(object())
+
+    def test_incremental_status_renderer_respects_compact_and_color_policy(self) -> None:
+        policy = console.ColorPolicy(env={}, stdout=FakeStream(True))
+        renderer = text_renderer.IncrementalStatusRenderer(width=80, compact=True, color_policy=policy, now=NOW)
+        out = renderer.render(_full_report())
+        assert "ROUTING / URL" not in out.stdout
+        assert "\x1b[" not in text_renderer.IncrementalStatusRenderer(width=80, now=NOW).render(_full_report()).stdout
+        colored = text_renderer.IncrementalStatusRenderer(width=80, color_policy=policy, now=NOW).render(_full_report())
+        assert "\x1b[" in colored.stdout
+
+
+class TestAdditiveFieldsT34:
+    """T3.4: аддитивные поля JSON и отображение reason/history provenance/stale."""
+
+    def test_health_row_history_provenance_json_fields(self) -> None:
+        section = SectionResult(
+            state=SectionState.COMPLETE,
+            data=[
+                HealthRow(
+                    service=API,
+                    result=HealthResult(
+                        state=HealthState.FAILING,
+                        source=ObservationSource.DIRECT_PROBE,
+                        observed_at=BASE,
+                        reason="HTTP 500",
+                        failure_kind=FailureKind.HTTP_NON_2XX,
+                        history="падает 12 мин",
+                        history_source=ObservationSource.MASTER,
+                        history_observed_at=BASE,
+                        history_stale=True,
+                    ),
+                )
+            ],
+            observations=[
+                Observation(
+                    source=ObservationSource.MASTER,
+                    observed_at=BASE,
+                    stale=True,
+                    note="404",
+                    failure_kind=FailureKind.HTTP_NON_2XX,
+                )
+            ],
+        )
+        report = StatusReport(
+            scope=[API],
+            complete=True,
+            sections={"health": section},
+            summary=StatusSummary(),
+            sources=[ObservationSource.DIRECT_PROBE, ObservationSource.MASTER],
+            elapsed_s=0.1,
+        )
+
+        payload = json.loads(json_renderer.render_status(report).stdout)
+        row = payload["sections"]["health"]["data"][0]
+        assert row["source"] == "direct_probe"
+        assert row["failure_kind"] == "http_non_2xx"
+        assert row["history"] == "падает 12 мин"
+        assert row["history_source"] == "master"
+        assert row["history_observed_at"] == "2026-10-07T12:00:00Z"
+        assert row["history_stale"] is True
+        observation = payload["sections"]["health"]["observations"][0]
+        assert observation["failure_kind"] == "http_non_2xx"
+        assert observation["note"] == "404"
+        assert observation["stale"] is True
+
+    def test_history_text_shows_master_provenance_and_stale(self) -> None:
+        section = SectionResult(
+            state=SectionState.COMPLETE,
+            data=[
+                HealthRow(
+                    service=API,
+                    result=HealthResult(
+                        state=HealthState.FAILING,
+                        source=ObservationSource.DIRECT_PROBE,
+                        observed_at=BASE,
+                        history="падает 12 мин",
+                        history_source=ObservationSource.MASTER,
+                        history_observed_at=BASE,
+                        history_stale=True,
+                    ),
+                )
+            ],
+            observations=[Observation(source=ObservationSource.DIRECT_PROBE, observed_at=BASE)],
+        )
+        report = StatusReport(
+            scope=None,
+            complete=True,
+            sections={"health": section},
+            summary=StatusSummary(),
+            sources=[ObservationSource.DIRECT_PROBE],
+            elapsed_s=0.1,
+        )
+
+        screen = text_renderer.render_status(report, width=100, now=NOW).stdout
+
+        assert "падает 12 мин (master)" in screen
+        assert "устарело" in screen
+        assert "(direct_probe)" not in screen
+
+    def test_service_unknown_reason_in_text_and_json(self) -> None:
+        section = SectionResult(
+            state=SectionState.COMPLETE,
+            data=[
+                ServiceStatusRow(
+                    service=API,
+                    visibility=Visibility.PUBLIC,
+                    state=ServiceState.UNKNOWN,
+                    routing_label="https://api.example.test",
+                    url="https://api.example.test",
+                    reason="Docker недоступен",
+                )
+            ],
+            observations=[Observation(source=ObservationSource.DOCKER, observed_at=BASE)],
+        )
+        report = StatusReport(
+            scope=None,
+            complete=True,
+            sections={"services": section},
+            summary=StatusSummary(),
+            sources=[ObservationSource.DOCKER],
+            elapsed_s=0.1,
+        )
+
+        screen = text_renderer.render_status(report, width=120, now=NOW).stdout
+        payload = json.loads(json_renderer.render_status(report).stdout)
+
+        assert "? unknown: Docker недоступен" in screen
+        assert payload["sections"]["services"]["data"][0]["reason"] == "Docker недоступен"
+
+    def test_info_text_shows_appconfig_paths_and_failure_kind(self) -> None:
+        screen = text_renderer.render_info(_info(), width=80).stdout
+        assert "/apps/services" in screen
+        assert "/apps/_core" in screen
+        assert "/apps/_core/caddy/conf.d" in screen
+        assert "transport_unreachable" in screen

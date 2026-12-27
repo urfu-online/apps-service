@@ -7,12 +7,14 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from collections.abc import Mapping
 from dataclasses import InitVar, dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
+from typing import Generic, TypeVar
 
 
 class Visibility(StrEnum):
@@ -24,17 +26,21 @@ class Visibility(StrEnum):
 
 
 class Routing(StrEnum):
-    """Тип маршрутизации сервиса: domain / subfolder / port / path / none (§5.3).
+    """Тип маршрутизации сервиса: domain / subfolder / port / path / auto_subdomain / none (§5.3).
 
+    ``auto_subdomain`` — канонический тип (домен ``<service>.<base_domain>``,
+    legacy-форма ``auto_subdomain: true`` без ``type`` нормализуется до модели).
     ``path`` — дополнительный маршрут ``handle <path>/*`` внутри site-блока
     домена (мосты /bridges/*): всегда в паре с ``domain``-записью на тот же
     домен, сам по себе primary-URL не даёт.
+    ``none`` — значение поля ``routing: none`` (не тип записи).
     """
 
     DOMAIN = "domain"
     SUBFOLDER = "subfolder"
     PORT = "port"
     PATH = "path"
+    AUTO_SUBDOMAIN = "auto_subdomain"
     NONE = "none"
 
 
@@ -64,6 +70,37 @@ class ObservationSource(StrEnum):
     DIRECT_PROBE = "direct_probe"
 
 
+class OutcomeKind(StrEnum):
+    """Исход запроса источника на границе портов (ADR-007 §2, §3.3.3).
+
+    ``not_queried`` — источник не запрашивался (≠ успешный пустой);
+    ``success`` — успешный непустой результат; ``empty`` — успешный пустой
+    результат; ``partial`` — часть данных получена (``failed_items``);
+    ``unavailable`` — данных нет (источник недоступен/не сконфигурирован).
+    """
+
+    NOT_QUERIED = "not_queried"
+    SUCCESS = "success"
+    EMPTY = "empty"
+    PARTIAL = "partial"
+    UNAVAILABLE = "unavailable"
+
+
+class FailureKind(StrEnum):
+    """Закрытая классификация отказа источника/health (ADR-007 §3, §3.3.3).
+
+    ``transport_unreachable`` — connection refused/DNS/нет сети/socket error;
+    ``timeout`` — истёк timeout/deadline; ``http_non_2xx`` — HTTP-код вне 2xx;
+    ``not_configured`` — health/цель не сконфигурированы; ``unknown`` — прочее.
+    """
+
+    TRANSPORT_UNREACHABLE = "transport_unreachable"
+    TIMEOUT = "timeout"
+    HTTP_NON_2XX = "http_non_2xx"
+    NOT_CONFIGURED = "not_configured"
+    UNKNOWN = "unknown"
+
+
 @dataclass(frozen=True)
 class ServiceRef:
     """Доменная ссылка на сервис (Приложение E): имя, каталог, visibility, маршрут.
@@ -82,6 +119,21 @@ class ServiceRef:
 
 
 @dataclass(frozen=True)
+class ScopeSelection:
+    """Выбор scope отчёта status (§3.3.3, M5).
+
+    Поля:
+        services — выбранные сервисы (в порядке discovery).
+        explicit_service — аргумент ``service`` был передан явно (а не
+            вычислено по ``len(scope) == 1``); от него зависит фильтрация
+            глобальных findings и атрибуция истории Master.
+    """
+
+    services: tuple[ServiceRef, ...]
+    explicit_service: bool = False
+
+
+@dataclass(frozen=True)
 class Observation:
     """Происхождение данных по одному источнику (§10.4).
 
@@ -90,12 +142,15 @@ class Observation:
         observed_at — момент наблюдения (timezone-aware datetime).
         stale — результат устарел относительно порога свежести (§11.3).
         note — причина деградации/устаревания, если есть.
+        failure_kind — классификация отказа источника (ADR-007 §3); None —
+            успех/нет отказа.
     """
 
     source: ObservationSource
     observed_at: datetime
     stale: bool = False
     note: str | None = None
+    failure_kind: FailureKind | None = None
 
 
 @dataclass(frozen=True)
@@ -137,6 +192,44 @@ class Finding:
     message: str
     service: ServiceRef | None = None
     fix: FixSuggestion | None = None
+
+
+@dataclass(frozen=True)
+class Diagnostic:
+    """Диагностика manifest/routing-контракта (T3.2, ADR-008 §3.3.4).
+
+    Поля:
+        code — стабильный код (``manifest/routing-entry``, ``manifest/path-shadow``,
+            ``manifest/visibility-dir``, ``manifest/unresolved-env``, ...).
+        detail — человекочитаемая причина; сырые env-placeholder не включаются.
+        level — уровень Finding (error / warning / note).
+        index — индекс routing-записи для object ``routing[i]``; None — манифест.
+    """
+
+    code: str
+    detail: str = ""
+    level: FindingLevel = FindingLevel.WARNING
+    index: int | None = None
+
+
+@dataclass(frozen=True)
+class ManifestIssue:
+    """Структурированная диагностика неразобранного/отсутствующего манифеста (M7).
+
+    Код не схлопывается в ``invalid-yaml``: ``missing``, ``invalid-yaml``,
+    ``invalid-name``, ``invalid-visibility``, ``invalid-routing`` различаются,
+    а ``detail`` сохраняет исходную причину (YAML syntax / not-mapping /
+    no-access и т.п.).
+
+    Поля:
+        ref — сервис, к которому относится issue.
+        code — маркер из закрытого набора (``ISSUE_*`` в ``sources/filesystem``).
+        detail — деталь причины; никогда не содержит сырой ``${...}``.
+    """
+
+    ref: ServiceRef
+    code: str
+    detail: str = ""
 
 
 @dataclass(frozen=True)
@@ -188,6 +281,157 @@ class DeadlinePolicy:
     def new_deadline(self) -> Deadline:
         """Новый Deadline на весь бюджет от текущего момента."""
         return Deadline(self.budget_s)
+
+
+@dataclass(frozen=True)
+class FailedItem:
+    """Частичный отказ источника (ADR-007 §2, §3.3.3).
+
+    Поля:
+        item_id — идентификатор элемента (сервис/файл/цель пробы).
+        reason — человекочитаемая причина отказа элемента.
+        failure_kind — классификация отказа; None — не определена.
+    """
+
+    item_id: str
+    reason: str
+    failure_kind: FailureKind | None = None
+
+
+T = TypeVar("T")
+
+
+def _utc_now() -> datetime:
+    """Текущий момент в UTC (timezone-aware)."""
+    return datetime.now(UTC)
+
+
+@dataclass(frozen=True)
+class SourceOutcome(Generic[T]):
+    """Типизированный исход порта-источника (ADR-007 §2, §3.3.3).
+
+    Поля:
+        kind — исход: not_queried / success / empty / partial / unavailable.
+        data — данные результата; None при unavailable/not_queried.
+        reason — человекочитаемая причина деградации/отказа.
+        failure_kind — классификация отказа (``FailureKind``).
+        observed_at — момент наблюдения (timezone-aware datetime).
+        stale — результат устарел относительно порога свежести (§11.3).
+        failed_items — частичные отказы (например, сервисы Master).
+
+    Фабрики :meth:`success`, :meth:`empty`, :meth:`partial`,
+    :meth:`unavailable`, :meth:`not_queried` фиксируют согласованные
+    комбинации ``kind``/``data`` и не теряют причину на границе порта.
+    """
+
+    kind: OutcomeKind
+    data: T | None = None
+    reason: str | None = None
+    failure_kind: FailureKind | None = None
+    observed_at: datetime = field(default_factory=_utc_now)
+    stale: bool = False
+    failed_items: tuple[FailedItem, ...] = ()
+
+    @classmethod
+    def success(cls, data: T, *, observed_at: datetime | None = None, stale: bool = False) -> SourceOutcome[T]:
+        """Успешный непустой результат."""
+        return cls(
+            kind=OutcomeKind.SUCCESS,
+            data=data,
+            observed_at=observed_at if observed_at is not None else _utc_now(),
+            stale=stale,
+        )
+
+    @classmethod
+    def empty(
+        cls,
+        data: T | None = None,
+        *,
+        reason: str | None = None,
+        observed_at: datetime | None = None,
+    ) -> SourceOutcome[T]:
+        """Успешный пустой результат (не ошибка и не unavailable)."""
+        return cls(
+            kind=OutcomeKind.EMPTY,
+            data=data,
+            reason=reason,
+            observed_at=observed_at if observed_at is not None else _utc_now(),
+        )
+
+    @classmethod
+    def partial(
+        cls,
+        data: T,
+        *,
+        reason: str | None = None,
+        failure_kind: FailureKind | None = None,
+        failed_items: tuple[FailedItem, ...] = (),
+        observed_at: datetime | None = None,
+        stale: bool = False,
+    ) -> SourceOutcome[T]:
+        """Часть данных получена, часть элементов не опрошена."""
+        return cls(
+            kind=OutcomeKind.PARTIAL,
+            data=data,
+            reason=reason,
+            failure_kind=failure_kind,
+            observed_at=observed_at if observed_at is not None else _utc_now(),
+            stale=stale,
+            failed_items=tuple(failed_items),
+        )
+
+    @classmethod
+    def unavailable(
+        cls,
+        *,
+        reason: str | None = None,
+        failure_kind: FailureKind | None = None,
+        observed_at: datetime | None = None,
+        failed_items: tuple[FailedItem, ...] = (),
+    ) -> SourceOutcome[T]:
+        """Данных нет: источник недоступен/не сконфигурирован."""
+        return cls(
+            kind=OutcomeKind.UNAVAILABLE,
+            data=None,
+            reason=reason,
+            failure_kind=failure_kind,
+            observed_at=observed_at if observed_at is not None else _utc_now(),
+            failed_items=tuple(failed_items),
+        )
+
+    @classmethod
+    def not_queried(cls, *, observed_at: datetime | None = None) -> SourceOutcome[T]:
+        """Источник не запрашивался (≠ успешный пустой результат)."""
+        return cls(
+            kind=OutcomeKind.NOT_QUERIED,
+            data=None,
+            observed_at=observed_at if observed_at is not None else _utc_now(),
+        )
+
+
+@dataclass(frozen=True)
+class ExecutionContext:
+    """Сквозной контекст выполнения: deadline + отмена (ADR-007 §4, §3.3.3).
+
+    Создаётся в начале команды/use case до любых FS-операций и передаётся во
+    все I/O-порты. Поля:
+        deadline — общий бюджет сбора (``Deadline``).
+        cancel_event — событие отмены; ``remaining()==0`` и ``expired()==True``
+            при установленном событии.
+    """
+
+    deadline: Deadline
+    cancel_event: threading.Event = field(default_factory=threading.Event, compare=False, repr=False)
+
+    def remaining(self) -> float:
+        """Остаток бюджета; 0 при отмене или истёкшем deadline."""
+        if self.cancel_event.is_set():
+            return 0.0
+        return self.deadline.remaining()
+
+    def expired(self) -> bool:
+        """Бюджет исчерпан или запрошена отмена."""
+        return self.cancel_event.is_set() or self.deadline.expired()
 
 
 class ServiceState(StrEnum):
@@ -247,14 +491,17 @@ class RoutingEntry:
     """Запись routing из манифеста сервиса (Приложение B, §3.2 tech spec P2).
 
     Поля:
-        type — тип маршрута: domain / subfolder / port / path.
+        type — тип маршрута: domain / subfolder / port / path / auto_subdomain.
         domain — домен для типа domain (и path).
-        base_domain — базовый домен для subfolder.
+        base_domain — базовый домен для subfolder/auto_subdomain.
         path — путь для subfolder (и path).
         port — внешний порт для типа port.
         internal_port — порт контейнера, на который проксирует Caddy.
-        container_name — имя контейнера-бэкенда (обязательное в манифесте).
-        auto_subdomain — автоматический поддомен `<name>.<base>`.
+        container_name — имя контейнера-бэкенда (обязательное в манифесте,
+            кроме type: port).
+        auto_subdomain — legacy-флаг из манифеста (в канонической записи False:
+            тип хранится в ``type``).
+        strip_prefix — удалять ли префикс пути при проксировании (default true).
     """
 
     type: Routing
@@ -265,6 +512,7 @@ class RoutingEntry:
     internal_port: int | None = None
     container_name: str | None = None
     auto_subdomain: bool = False
+    strip_prefix: bool = True
 
 
 @dataclass(frozen=True)
@@ -282,6 +530,12 @@ class ServiceManifest:
         routing_none — манифест явно задаёт `routing: none`.
         health_endpoint — путь `health.endpoint`; None — health не настроен.
         backup_enabled — `backup.enabled`; None — секция backup отсутствует.
+        declared_visibility — visibility, объявленная в service.yml (для
+            finding ``manifest/visibility-dir``); None — брать ``visibility``.
+        unresolved_env — имена неразрешённых env-placeholder'ов (без сырых
+            ``${...}``): URL не выводится, finding ``manifest/unresolved-env``.
+        diagnostics — сохранённые диагностики нормализации/валидации
+            (коды и детали не теряются, M7).
     """
 
     name: str
@@ -290,6 +544,9 @@ class ServiceManifest:
     routing_none: bool = False
     health_endpoint: str | None = None
     backup_enabled: bool | None = None
+    declared_visibility: Visibility | None = None
+    unresolved_env: tuple[str, ...] = ()
+    diagnostics: tuple[Diagnostic, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -355,6 +612,12 @@ class HealthResult:
         observed_at — момент наблюдения (timezone-aware datetime).
         stale — результат устарел относительно порога свежести (§11.3).
         history — человекочитаемая история из Master («падает 12 мин»); None — нет.
+        failure_kind — классификация отказа пробы (ADR-007 §3); None для
+            ``ok``/``not_applicable``.
+        history_source — источник истории (``master``); наличие истории не
+            меняет ``source`` результата (остаётся ``direct_probe``, M6).
+        history_observed_at — момент наблюдения истории из Master; None — нет.
+        history_stale — история устарела относительно ``health.stale_after``.
     """
 
     state: HealthState
@@ -363,6 +626,10 @@ class HealthResult:
     reason: str | None = None
     stale: bool = False
     history: str | None = None
+    failure_kind: FailureKind | None = None
+    history_source: ObservationSource | None = None
+    history_observed_at: datetime | None = None
+    history_stale: bool = False
 
 
 @dataclass(frozen=True)
@@ -527,6 +794,8 @@ class ServiceStatusRow:
         routing_label — человекочитаемая метка роутинга.
         url — URL из манифеста; None — URL нет (порт-сервис/забытое поле).
         containers — контейнеры сервиса.
+        reason — причина ``unknown``/деградации (issue манифеста, Docker
+            недоступен, состояние контейнеров); иначе None (M7/X11).
     """
 
     service: ServiceRef
@@ -535,6 +804,7 @@ class ServiceStatusRow:
     routing_label: str
     url: str | None = None
     containers: list[ContainerRef] = field(default_factory=list)
+    reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -644,12 +914,16 @@ class DependencyStatus:
         available — зависимость доступна.
         version — версия; None — неизвестна/недоступна.
         note — причина недоступности/деградации; иначе None.
+        failure_kind — классификация отказа зависимости (ADR-007 §3).
+        http_status — HTTP-код ответа зависимости (для Master); None — n/a.
     """
 
     name: str
     available: bool
     version: str | None = None
     note: str | None = None
+    failure_kind: FailureKind | None = None
+    http_status: int | None = None
 
 
 @dataclass(frozen=True)
@@ -661,12 +935,18 @@ class InfoPaths:
         user_config — путь к пользовательскому конфигу.
         cache_dir — каталог кэша.
         locks_dir — каталог lock-файлов.
+        services_root — корень сервисов из резолвленного ``AppConfig``.
+        core_root — корень ядра из ``AppConfig``.
+        caddy_conf_d — каталог маршрутов Caddy из ``AppConfig``.
     """
 
     ops_config: Path | None = None
     user_config: Path | None = None
     cache_dir: Path | None = None
     locks_dir: Path | None = None
+    services_root: Path | None = None
+    core_root: Path | None = None
+    caddy_conf_d: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -709,6 +989,21 @@ class InfoReport:
     environment: EnvironmentFacts = field(default_factory=EnvironmentFacts)
 
 
+class CaddyRouteOrigin(StrEnum):
+    """Происхождение маршрута Caddy (M7, ADR-008 §6)."""
+
+    GENERATED = "generated"
+    SYNTHETIC = "synthetic"
+    MANUAL = "manual"
+
+
+class CaddyRouteKind(StrEnum):
+    """Вид маршрута Caddy (M7): proxy-маршрут или synthetic site-обёртка."""
+
+    PROXY_ROUTE = "proxy_route"
+    SYNTHETIC_SITE = "synthetic_site"
+
+
 @dataclass(frozen=True)
 class CaddyRoute:
     """Маршрут из конфигов Caddy (§5.1 tech spec P2).
@@ -718,12 +1013,17 @@ class CaddyRoute:
         path — путь маршрута.
         upstream — адрес бэкенда.
         source_file — файл `conf.d`, откуда прочитан маршрут; None у чистого парсера.
+        origin — происхождение: generated / synthetic / manual (M7).
+        kind — proxy_route / synthetic_site; synthetic site не участвует в
+            ``caddy/orphan-route`` и не считается proxy-маршрутом.
     """
 
     domain: str
     path: str
     upstream: str
     source_file: Path | None = None
+    origin: CaddyRouteOrigin = CaddyRouteOrigin.MANUAL
+    kind: CaddyRouteKind = CaddyRouteKind.PROXY_ROUTE
 
 
 @dataclass(frozen=True)
@@ -736,6 +1036,9 @@ class MasterInfo:
         api_version — версия API Master.
         compatible — совместимость major-версии API; None — не определена.
         note — причина недоступности/несовместимости; иначе None.
+        http_status — HTTP-код ответа Master; None — сетевой отказ/нет ответа.
+        failure_kind — классификация отказа (transport/timeout/http_non_2xx/
+            unknown); None — успешный ответ.
     """
 
     available: bool
@@ -743,6 +1046,8 @@ class MasterInfo:
     api_version: str | None = None
     compatible: bool | None = None
     note: str | None = None
+    http_status: int | None = None
+    failure_kind: FailureKind | None = None
 
 
 @dataclass(frozen=True)

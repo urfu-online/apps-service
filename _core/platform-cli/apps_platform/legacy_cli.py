@@ -1,5 +1,11 @@
 """
-CLI утилита для управления платформой Platform Master Service
+CLI утилита для управления платформой Platform Master Service (entrypoint ``platform``, v1).
+
+Совместимость exit-кодов (ADR-009 §3): v1 сохраняет исторический контракт
+``0/1/2/130`` через compat-адаптер :func:`legacy_exit_code`; v2 entrypoint
+``platform2`` (``apps_platform.cli``) использует закрытый реестр §12.4
+(``0/1/2/3/4/130``) без изменений. Legacy-команды печатают ошибки в
+текстовом v1-формате и не выводят JSON-ошибки.
 """
 
 import fcntl
@@ -7,6 +13,7 @@ import logging
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import time
 from collections.abc import Iterator
@@ -39,6 +46,34 @@ from apps_platform.service_inspection import (  # noqa: F401
     _parse_compose_port_mapping,
 )
 
+try:  # typer >= 0.16 вендорит click (typer._click); исключения Typer — свои.
+    from typer._click.exceptions import ClickException, UsageError
+except ImportError:  # pragma: no cover — старый typer использует внешний click
+    from click.exceptions import ClickException, UsageError
+
+try:  # внешний click может быть установлен отдельно: те же ошибки разбора argv.
+    from click.exceptions import ClickException as _ExternalClickException
+    from click.exceptions import UsageError as _ExternalUsageError
+except ImportError:  # pragma: no cover — click не установлен отдельно
+    _ExternalClickException = None  # type: ignore[assignment,misc]
+    _ExternalUsageError = None  # type: ignore[assignment,misc]
+
+try:  # click.Abort (EOF/отмена prompt) — аналог typer.Abort.
+    from click.exceptions import Abort as _ClickAbort
+except ImportError:  # pragma: no cover — click не установлен отдельно
+    _ClickAbort = None  # type: ignore[assignment,misc]
+
+#: Типы ошибок разбора argv/usage Click/Typer (exit 2 по поведению Click) — ADR-009 §3.
+_USAGE_ERROR_TYPES: tuple[type[BaseException], ...] = tuple(
+    exc_type
+    for exc_type in (UsageError, ClickException, _ExternalUsageError, _ExternalClickException)
+    if isinstance(exc_type, type)
+)
+#: Типы отмены (Ctrl-C/abort) → exit 130 в compat-адаптере.
+_ABORT_ERROR_TYPES: tuple[type[BaseException], ...] = tuple(
+    exc_type for exc_type in (typer.Abort, _ClickAbort) if isinstance(exc_type, type)
+)
+
 app = typer.Typer(
     name="platform",
     help="CLI утилита для управления платформой Platform Master Service",
@@ -60,6 +95,51 @@ SERVICE_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$")
 # v1-тесты патчат ``apps_platform.legacy_cli._SYSTEM_CONFIG_PATHS``, а делегаты
 # ниже читают его при каждом вызове.
 _SYSTEM_CONFIG_PATHS = _config._SYSTEM_CONFIG_PATHS
+
+
+def legacy_exit_code(exc: BaseException | None) -> int:
+    """Compat-адаптер exit-кодов entrypoint ``platform`` (v1) — ADR-009 §3.
+
+    v1 сохраняет исторический контракт ``0/1/2/130``, тогда как ``platform2``
+    (``apps_platform.cli``) использует закрытый реестр §12.4
+    (``0/1/2/3/4/130``) без переопределений:
+
+    - успех (``exc is None``) → ``0``;
+    - отмена: ``PlatformError(code="cancelled")``, ``KeyboardInterrupt`` и
+      ``Abort`` → ``130``;
+    - ошибки разбора argv/usage Click/Typer (``UsageError``/``ClickException``)
+      → ``2`` (поведение Click);
+    - ``typer.Exit``/``SystemExit`` → их собственный код;
+    - все остальные ``PlatformError`` (``config_not_found``,
+      ``docker_unavailable``, ``snapshot_not_found``, ``lock_busy``,
+      ``invalid_value``, ``internal_error`` и т.п.) и прочие ошибки → ``1``.
+
+    Граница совместимости v1: вызывать только на v1-entrypoint/в legacy-обёртках;
+    v2 exit-коды из ``PlatformError.exit_code`` не меняются.
+    """
+    if exc is None:
+        return 0
+    if isinstance(exc, PlatformError):
+        return 130 if exc.code == "cancelled" else 1
+    if isinstance(exc, (KeyboardInterrupt, *_ABORT_ERROR_TYPES)):
+        return 130
+    if isinstance(exc, typer.Exit):
+        code = exc.exit_code
+        return code if isinstance(code, int) and not isinstance(code, bool) else 1
+    if isinstance(exc, SystemExit):
+        code = exc.code
+        if code is None:
+            return 0
+        return code if isinstance(code, int) and not isinstance(code, bool) else 1
+    if _USAGE_ERROR_TYPES and isinstance(exc, _USAGE_ERROR_TYPES):
+        return 2
+    return 1
+
+
+def _print_platform_error(exc: PlatformError) -> int:
+    """Печать ``PlatformError`` в v1-формате (без JSON) + compat exit-код."""
+    console.print(f"[red]❌ {exc.message}[/red]")
+    return legacy_exit_code(exc)
 
 
 def _configure_logging(*, verbose: bool) -> None:
@@ -93,7 +173,8 @@ def get_project_root() -> Path:
 
     Логика (5 уровней §11.1) живёт в ``config.resolve_project_root``; здесь
     только кэш на время процесса, печать текста ошибки в v1-формате и
-    ``typer.Exit`` с exit-кодом из реестра ``core/errors.py``.
+    ``typer.Exit`` с compat exit-кодом :func:`legacy_exit_code` (v1: ``1``;
+    ADR-009 §3).
 
     Результат кэшируется на время процесса. CLI корректно работает из любой
     директории и для любого пользователя без изменения настроек.
@@ -101,8 +182,7 @@ def get_project_root() -> Path:
     try:
         return _config.resolve_project_root(system_config_paths=_SYSTEM_CONFIG_PATHS)
     except PlatformError as exc:
-        console.print(f"[red]❌ {exc.message}[/red]")
-        raise typer.Exit(exc.exit_code) from None
+        raise typer.Exit(_print_platform_error(exc)) from None
 
 
 @lru_cache(maxsize=1)
@@ -115,13 +195,13 @@ def get_config() -> dict[str, Any]:
       3. системные кандидаты (`/etc/ops-manager`, `/apps`, per-user).
 
     Кэш — на время процесса (семантика v1); отсутствие конфига — печать
-    текста v1 и ``typer.Exit`` (``config_not_found``, exit 3).
+    текста v1 и ``typer.Exit`` с compat exit-кодом (``config_not_found`` в v1
+    → exit 1 через :func:`legacy_exit_code`, не 3 из реестра v2).
     """
     try:
         return _config.load_ops_config(get_project_root(), system_config_paths=_SYSTEM_CONFIG_PATHS)
     except PlatformError as exc:
-        console.print(f"[red]❌ {exc.message}[/red]")
-        raise typer.Exit(exc.exit_code) from None
+        raise typer.Exit(_print_platform_error(exc)) from None
 
 
 @contextmanager
@@ -351,10 +431,44 @@ from .commands import backups  # noqa: E402, F401
 from .commands import services as _services  # noqa: E402, F401
 
 
-def main() -> None:
-    """Точка входа CLI."""
-    app()
+def main(argv: list[str] | None = None) -> int:
+    """Точка входа ``platform`` (v1) с compat-границей exit-кодов (ADR-009 §3).
+
+    v1 сохраняет исторический контракт ``0/1/2/130``: доменные/операционные
+    ошибки ``PlatformError`` (включая ``config_not_found``,
+    ``docker_unavailable``, ``invalid_value``, ``lock_busy``,
+    ``snapshot_not_found``, ``internal_error``) → ``1``; ошибки argv/usage
+    Click/Typer → ``2``; Ctrl-C → ``130``; успех → ``0``.
+
+    Ошибки печатаются в v1-текстовом формате (``❌ …``), без JSON; наружу
+    ``PlatformError`` не пробрасывается. ``platform2``/``cli.py`` работает по
+    закрытому реестру §12.4 и этим адаптером не затрагивается.
+
+    Args:
+        argv: аргументы без имени программы; ``None`` → ``sys.argv[1:]``.
+
+    Returns:
+        Exit-код процесса (console-script обёртка передаёт его в ``sys.exit``).
+    """
+    args = list(sys.argv[1:]) if argv is None else list(argv)
+    try:
+        app(args=args)
+    except PlatformError as exc:
+        return _print_platform_error(exc)
+    except typer.Exit as exc:
+        return legacy_exit_code(exc)
+    except (KeyboardInterrupt, *_ABORT_ERROR_TYPES):
+        console.print("[red]❌ Операция прервана по Ctrl-C[/red]")
+        return 130
+    except SystemExit as exc:
+        code = exc.code
+        if isinstance(code, int) and not isinstance(code, bool):
+            if code == 130:
+                console.print("[red]❌ Операция прервана по Ctrl-C[/red]")
+            return code
+        return 0 if code is None else 1
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

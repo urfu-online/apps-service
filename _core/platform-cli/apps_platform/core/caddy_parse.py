@@ -30,7 +30,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
-from .models import CaddyRoute
+from .models import CaddyRoute, CaddyRouteKind, CaddyRouteOrigin
 
 #: Начало site-блока: одна метка и открывающая скобка (перенесено из ``caddy_parser``).
 _SITE_START_RE = re.compile(r"^\s*([^\s{]+)\s*\{")
@@ -61,6 +61,8 @@ class _Route:
     domain: str
     path: str
     upstream: str = ""
+    origin: CaddyRouteOrigin = CaddyRouteOrigin.MANUAL
+    kind: CaddyRouteKind = CaddyRouteKind.PROXY_ROUTE
 
 
 @dataclass
@@ -72,6 +74,9 @@ class _Block:
     path: str | None = None
     name: str | None = None
     paths: list[str] = field(default_factory=list)
+    route_index: int | None = None
+    has_handle: bool = False
+    direct_proxy: bool = False
 
 
 def parse_caddy_text(text: str) -> list[CaddyRoute]:
@@ -92,6 +97,19 @@ def parse_caddy_text(text: str) -> list[CaddyRoute]:
     routes: list[_Route] = []
     #: Имя matcher → первый ``path``-аргумент (упрощение v1: scope — весь файл).
     matchers: dict[str, str] = {}
+    lines = text.splitlines()
+    #: Generated-файлы Master несут заголовок ``# Generated:`` (M7 origin).
+    file_origin = (
+        CaddyRouteOrigin.GENERATED
+        if any(line.strip().startswith("# Generated") for line in lines)
+        else CaddyRouteOrigin.MANUAL
+    )
+
+    def current_site(stack: list[_Block]) -> _Block | None:
+        for ctx in reversed(stack):
+            if ctx.kind == "site":
+                return ctx
+        return None
 
     def current_domain(stack: list[_Block]) -> str | None:
         for ctx in reversed(stack):
@@ -117,7 +135,7 @@ def parse_caddy_text(text: str) -> list[CaddyRoute]:
 
     stack: list[_Block] = []
 
-    for raw_line in text.splitlines():
+    for raw_line in lines:
         line = raw_line.strip()
         if not line or line.startswith(("#", "import ")):
             continue
@@ -144,12 +162,22 @@ def parse_caddy_text(text: str) -> list[CaddyRoute]:
                 handle_path: str | None = arg
             else:
                 handle_path = matchers.get(arg) if arg is not None else None
+            site = current_site(stack)
+            if site is not None:
+                site.has_handle = True
             stack.append(_Block(kind="handle", path=handle_path))
             pushed += 1
 
             domain = current_domain(stack)
             if domain and handle_path:
-                routes.append(_Route(domain=domain, path=handle_path))
+                routes.append(
+                    _Route(
+                        domain=domain,
+                        path=handle_path,
+                        origin=file_origin,
+                        kind=CaddyRouteKind.PROXY_ROUTE,
+                    )
+                )
 
         # site-блок: example.com { ... } / :443 { ... }; всё прочее — не сайт.
         site_match = _SITE_START_RE.match(line)
@@ -159,9 +187,10 @@ def parse_caddy_text(text: str) -> list[CaddyRoute]:
                 stack.append(_Block(kind="matcher", name=label))
                 pushed += 1
             elif _SITE_ADDRESS_RE.match(label):
-                stack.append(_Block(kind="site", domain=label))
+                route_index = len(routes)
+                routes.append(_Route(domain=label, path="", origin=file_origin))
+                stack.append(_Block(kind="site", domain=label, route_index=route_index))
                 pushed += 1
-                routes.append(_Route(domain=label, path=""))
 
         # Если открыли "анонимные" блоки (tls {, route {, log { и т.п.) — учитываем их в стеке.
         for _ in range(max(open_braces - pushed, 0)):
@@ -172,14 +201,33 @@ def parse_caddy_text(text: str) -> list[CaddyRoute]:
         if proxy_match:
             domain = current_domain(stack)
             if domain:
+                handle_path = current_handle_path(stack)
                 set_backend_for_last_route(
                     domain=domain,
-                    path=current_handle_path(stack),
+                    path=handle_path,
                     backend=proxy_match.group(1),
                 )
+                if handle_path is None:
+                    site = current_site(stack)
+                    if site is not None:
+                        site.direct_proxy = True
 
-        # Закрываем блоки.
+        # Закрываем блоки; synthetic site — site-блок без собственного
+        # reverse_proxy, но с handle-маршрутами (fallback respond 404, M7).
         for _ in range(min(close_braces, len(stack))):
-            stack.pop()
+            block = stack.pop()
+            if block.kind == "site" and block.route_index is not None and block.has_handle and not block.direct_proxy:
+                site_route = routes[block.route_index]
+                site_route.kind = CaddyRouteKind.SYNTHETIC_SITE
+                site_route.origin = CaddyRouteOrigin.SYNTHETIC
 
-    return [CaddyRoute(domain=route.domain, path=route.path, upstream=route.upstream) for route in routes]
+    return [
+        CaddyRoute(
+            domain=route.domain,
+            path=route.path,
+            upstream=route.upstream,
+            origin=route.origin,
+            kind=route.kind,
+        )
+        for route in routes
+    ]

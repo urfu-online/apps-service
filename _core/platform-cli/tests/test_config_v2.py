@@ -32,12 +32,14 @@ def _isolate_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     for var in (
         "OPS_PROJECT_ROOT",
         "OPS_CONFIG_PATH",
+        "SERVICES_ROOT",
         "PLATFORM_ENV",
         "PLATFORM_SSL_VERIFY",
         "PLATFORM_API_TOKEN",
     ):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg-cache"))
 
 
 class TestResolveProjectRoot:
@@ -409,6 +411,80 @@ class TestMakeAppConfig:
         cfg = make_app_config(root=tmp_path, ops_config={}, user_prefs=cli_prefs)
         assert cfg.user_prefs == cli_prefs
 
+    def test_paths_resolved_from_root_and_ops_config(self, tmp_path: Path) -> None:
+        """Пути ``AppConfig``: services/core/caddy_conf_d/locks/cache/user_config (§11.1)."""
+        cfg = make_app_config(
+            root=tmp_path,
+            ops_config={"services_path": "custom-services", "core_path": "corex"},
+            user_prefs=UserPrefs(),
+        )
+
+        assert cfg.services_root == tmp_path / "custom-services"
+        assert cfg.core_root == tmp_path / "corex"
+        assert cfg.caddy_conf_d == tmp_path / "corex" / "caddy" / "conf.d"
+        assert cfg.locks_dir == tmp_path / ".platform-locks"
+        assert cfg.cache_dir == tmp_path / "xdg-cache" / "platform"
+        assert cfg.user_config_path == tmp_path / "xdg" / "platform" / "config.yml"
+
+    def test_paths_defaults(self, tmp_path: Path) -> None:
+        """Дефолты путей: ``services``, ``_core``, ``_core/caddy/conf.d``, XDG."""
+        cfg = make_app_config(root=tmp_path, ops_config={}, user_prefs=UserPrefs())
+
+        assert cfg.services_root == tmp_path / "services"
+        assert cfg.core_root == tmp_path / "_core"
+        assert cfg.caddy_conf_d == tmp_path / "_core" / "caddy" / "conf.d"
+        assert cfg.locks_dir == tmp_path / ".platform-locks"
+        assert cfg.cache_dir == tmp_path / "xdg-cache" / "platform"
+        assert cfg.user_config_path == tmp_path / "xdg" / "platform" / "config.yml"
+
+    def test_services_root_env_overrides_services_path_only(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """``SERVICES_ROOT`` env (только config-слой) переопределяет только ``services_root``."""
+        alt = tmp_path / "alt-services"
+        monkeypatch.setenv("SERVICES_ROOT", str(alt))
+
+        cfg = make_app_config(
+            root=tmp_path,
+            ops_config={"services_path": "ignored-services", "core_path": "corex"},
+            user_prefs=UserPrefs(),
+        )
+
+        assert cfg.services_root == alt
+        assert cfg.core_root == tmp_path / "corex"
+        assert cfg.caddy_conf_d == tmp_path / "corex" / "caddy" / "conf.d"
+
+    def test_empty_services_root_env_is_ignored(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Пустой ``SERVICES_ROOT`` не переопределяет путь из ops-конфига."""
+        monkeypatch.setenv("SERVICES_ROOT", "")
+        cfg = make_app_config(root=tmp_path, ops_config={}, user_prefs=UserPrefs())
+        assert cfg.services_root == tmp_path / "services"
+
+    def test_direct_appconfig_resolves_paths_without_services_root_env(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Прямой конструктор ``AppConfig`` (тесты/фабрики) резолвит пути из root/ops_config."""
+        monkeypatch.setenv("SERVICES_ROOT", str(tmp_path / "must-not-be-read"))
+        cfg = AppConfig(
+            root=tmp_path,
+            ops_config={"services_path": "svc", "core_path": "corex"},
+            master_url="http://master.test",
+            ssl_verify=True,
+            api_token=None,
+            user_prefs=UserPrefs(),
+        )
+
+        assert cfg.services_root == tmp_path / "svc"
+        assert cfg.core_root == tmp_path / "corex"
+        assert cfg.caddy_conf_d == tmp_path / "corex" / "caddy" / "conf.d"
+        assert cfg.locks_dir == tmp_path / ".platform-locks"
+        assert isinstance(cfg.cache_dir, Path)
+        assert isinstance(cfg.user_config_path, Path)
+
 
 class TestUserPrefs:
     """User config (§8.2): дефолты, чтение файла, игнорирование неизвестного."""
@@ -509,3 +585,12 @@ def test_make_app_config_type_contract(tmp_path: Path) -> None:
     assert isinstance(cfg.root, Path)
     assert isinstance(cfg.user_prefs, UserPrefs)
     assert cfg.api_token is None or isinstance(cfg.api_token, str)
+    for field_name in (
+        "services_root",
+        "core_root",
+        "caddy_conf_d",
+        "locks_dir",
+        "cache_dir",
+        "user_config_path",
+    ):
+        assert isinstance(getattr(cfg, field_name), Path), field_name

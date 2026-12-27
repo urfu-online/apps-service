@@ -15,18 +15,24 @@ from apps_platform.core.models import (
     BackupRow,
     CaddyRoute,
     ContainerFact,
+    Deadline,
     DependencyStatus,
+    ExecutionContext,
+    FailedItem,
+    FailureKind,
     HealthResult,
     HealthSnapshot,
     HealthState,
     MasterInfo,
     ObservationSource,
+    OutcomeKind,
     ProbeTarget,
     ResourceRow,
     ServiceCatalog,
     ServiceManifest,
     ServiceMatch,
     ServiceRef,
+    SourceOutcome,
     Visibility,
 )
 
@@ -51,53 +57,61 @@ FORBIDDEN_IMPORTS = {"typer", "rich", "docker", "requests", "aiohttp", "click"}
 ALLOWED_IMPORTS = {"__future__", "typing"}
 
 
+def _ctx() -> ExecutionContext:
+    return ExecutionContext(deadline=Deadline.after(5.0))
+
+
 class FakeServiceDiscovery:
-    def list_services(self) -> list[ServiceRef]:
+    def list_services(self, ctx: ExecutionContext | None = None) -> list[ServiceRef]:
         return [
             ServiceRef(name="api", path=Path("services/public/api"), visibility=Visibility.PUBLIC),
             ServiceRef(name="worker", path=Path("services/internal/worker"), visibility=Visibility.INTERNAL),
         ]
 
-    def list_manifests(self) -> list[tuple[ServiceRef, ServiceManifest]]:
-        ref = self.list_services()[0]
+    def list_manifests(self, ctx: ExecutionContext | None = None) -> list[tuple[ServiceRef, ServiceManifest]]:
+        ref = self.list_services(ctx)[0]
         return [(ref, ServiceManifest(name=ref.name, visibility=ref.visibility))]
 
-    def manifest_issues(self) -> list[tuple[ServiceRef, str]]:
+    def manifest_issues(self) -> list[object]:
         return []
 
-    def catalog(self) -> ServiceCatalog:
+    def catalog(self, ctx: ExecutionContext | None = None) -> ServiceCatalog:
         return ServiceCatalog(observed_at=datetime.now(UTC))
 
 
 class FakeDockerReader:
-    def container_facts(self) -> list[object]:
-        return []
+    def container_facts(self, ctx: ExecutionContext | None = None) -> SourceOutcome[list[ContainerFact]]:
+        return SourceOutcome.empty(data=[], observed_at=datetime.now(UTC))
 
-    def service_stats(self, matches: list[object]) -> list[object]:
-        return []
+    def service_stats(
+        self,
+        matches: list[ServiceMatch],
+        ctx: ExecutionContext | None = None,
+    ) -> SourceOutcome[list[ResourceRow]]:
+        return SourceOutcome.empty(data=[], observed_at=datetime.now(UTC))
 
-    def engine_info(self) -> object:
-        return None
+    def engine_info(self) -> DependencyStatus:
+        return DependencyStatus(name="docker", available=True)
 
 
 class FakeCaddyReader:
-    def routes(self) -> list[CaddyRoute]:
-        return []
+    def routes(self, ctx: ExecutionContext | None = None) -> SourceOutcome[list[CaddyRoute]]:
+        return SourceOutcome.empty(data=[], observed_at=datetime.now(UTC))
 
 
 class FakeMasterGateway:
-    def info(self) -> MasterInfo:
-        return MasterInfo(available=True, version="1.0.0", api_version="1.0", compatible=True)
+    def info(self, ctx: ExecutionContext | None = None) -> MasterInfo:
+        return MasterInfo(available=True, version="1.0.0", api_version="1.0", compatible=True, http_status=200)
 
-    def health_snapshot(self) -> HealthSnapshot | None:
-        return None
+    def health_snapshot(self, ctx: ExecutionContext | None = None) -> SourceOutcome[HealthSnapshot]:
+        return SourceOutcome.empty(data=None, observed_at=datetime.now(UTC))
 
-    def last_backups(self) -> list[BackupRow]:
-        return []
+    def last_backups(self, ctx: ExecutionContext | None = None) -> SourceOutcome[list[BackupRow]]:
+        return SourceOutcome.empty(data=[], observed_at=datetime.now(UTC))
 
 
 class FakeHealthProber:
-    def probe(self, target: ProbeTarget) -> HealthResult:
+    def probe(self, target: ProbeTarget, ctx: ExecutionContext | None = None) -> HealthResult:
         return HealthResult(
             state=HealthState.OK,
             source=ObservationSource.DIRECT_PROBE,
@@ -215,42 +229,87 @@ def test_ports_module_imports_are_clean() -> None:
 
 
 def test_serviceref_discovery_contract_signature() -> None:
-    """ServiceDiscovery — полный контракт P1: list_services() -> list[ServiceRef]."""
+    """ServiceDiscovery — контракт §4.3: ctx в I/O-методах; list_services(ctx) -> list[ServiceRef]."""
     hints = typing.get_type_hints(ports.ServiceDiscovery.list_services)
+    assert hints["ctx"] is ExecutionContext
     assert hints["return"] == list[ServiceRef]
-    refs = FakeServiceDiscovery().list_services()
+    hints_manifests = typing.get_type_hints(ports.ServiceDiscovery.list_manifests)
+    assert hints_manifests["ctx"] is ExecutionContext
+    hints_catalog = typing.get_type_hints(ports.ServiceDiscovery.catalog)
+    assert hints_catalog["ctx"] is ExecutionContext
+    assert hints_catalog["return"] is ServiceCatalog
+    refs = FakeServiceDiscovery().list_services(_ctx())
     assert refs and all(isinstance(ref, ServiceRef) for ref in refs)
 
 
 def test_docker_reader_contract_signatures() -> None:
-    """DockerReader — контракт §5.1 (T4): container_facts / service_stats / engine_info.
+    """DockerReader — контракт §4.3: outcome+ctx в I/O-методах, engine_info -> DependencyStatus.
 
-    ``service_stats`` принимает готовые ``ServiceMatch`` (сопоставление — домен T2):
-    адаптер не вычисляет сопоставление и не выдумывает ``ResourceRow.service``.
+    ``service_stats(matches, ctx)`` принимает готовые ``ServiceMatch``
+    (сопоставление — домен T2): адаптер не вычисляет сопоставление и не
+    выдумывает ``ResourceRow.service``.
     """
     hints_facts = typing.get_type_hints(ports.DockerReader.container_facts)
-    assert hints_facts["return"] == list[ContainerFact]
+    assert hints_facts["ctx"] is ExecutionContext
+    assert hints_facts["return"] == SourceOutcome[list[ContainerFact]]
     hints_stats = typing.get_type_hints(ports.DockerReader.service_stats)
     assert hints_stats["matches"] == list[ServiceMatch]
-    assert hints_stats["return"] == list[ResourceRow]
+    assert hints_stats["ctx"] is ExecutionContext
+    assert hints_stats["return"] == SourceOutcome[list[ResourceRow]]
     hints_info = typing.get_type_hints(ports.DockerReader.engine_info)
-    assert hints_info["return"] == DependencyStatus
+    assert hints_info["return"] is DependencyStatus
+
+
+def test_docker_reader_stats_partial_outcome_uses_none_fields() -> None:
+    """M4: ``service_stats`` может вернуть ``partial`` со строками без метрик (поля ``None``)."""
+    service = ServiceRef(name="api", path=Path("services/public/api"), visibility=Visibility.PUBLIC)
+    row = ResourceRow(service=service, container="api-web")
+    outcome: SourceOutcome[list[ResourceRow]] = SourceOutcome.partial(
+        data=[row],
+        reason="docker stats недоступен",
+        failure_kind=FailureKind.UNKNOWN,
+        failed_items=(FailedItem(item_id="docker stats", reason="denied", failure_kind=FailureKind.UNKNOWN),),
+    )
+    assert outcome.kind is OutcomeKind.PARTIAL
+    assert outcome.data == [row]
+    assert outcome.data[0].mem_usage is None
+    assert outcome.data[0].mem_limit is None
+    assert outcome.data[0].log_size is None
+    assert outcome.data[0].cpu_pct is None
+    assert outcome.data[0].disk is None
+    assert outcome.failed_items[0].item_id == "docker stats"
 
 
 def test_health_prober_contract_signature() -> None:
-    """HealthProber — контракт §5.1 (T6): ``probe(target: ProbeTarget) -> HealthResult``."""
+    """HealthProber — контракт §4.3: ``probe(target: ProbeTarget, ctx) -> HealthResult``."""
     hints = typing.get_type_hints(ports.HealthProber.probe)
     assert hints["target"] is ProbeTarget
+    assert hints["ctx"] is ExecutionContext
     assert hints["return"] is HealthResult
 
 
 def test_caddy_reader_contract_signature() -> None:
-    """CaddyReader — контракт §5.1 (T5): ``routes() -> list[CaddyRoute]`` (URL из маршрутов не вычисляются, §4.4)."""
+    """CaddyReader — контракт §4.3: ``routes(ctx) -> SourceOutcome[list[CaddyRoute]]``."""
     hints = typing.get_type_hints(ports.CaddyReader.routes)
-    assert hints["return"] == list[CaddyRoute]
-    routes = FakeCaddyReader().routes()
-    assert isinstance(routes, list)
-    assert routes == []
+    assert hints["ctx"] is ExecutionContext
+    assert hints["return"] == SourceOutcome[list[CaddyRoute]]
+    outcome = FakeCaddyReader().routes(_ctx())
+    assert isinstance(outcome, SourceOutcome)
+    assert outcome.kind is OutcomeKind.EMPTY
+    assert outcome.data == []
+
+
+def test_master_gateway_contract_signatures() -> None:
+    """MasterGateway — контракт §4.3: ctx во всех I/O-методах; outcome в snapshot/backups."""
+    hints_info = typing.get_type_hints(ports.MasterGateway.info)
+    assert hints_info["ctx"] is ExecutionContext
+    assert hints_info["return"] is MasterInfo
+    hints_snapshot = typing.get_type_hints(ports.MasterGateway.health_snapshot)
+    assert hints_snapshot["ctx"] is ExecutionContext
+    assert hints_snapshot["return"] == SourceOutcome[HealthSnapshot]
+    hints_backups = typing.get_type_hints(ports.MasterGateway.last_backups)
+    assert hints_backups["ctx"] is ExecutionContext
+    assert hints_backups["return"] == SourceOutcome[list[BackupRow]]
 
 
 def test_stub_ports_docstrings_declare_phase() -> None:

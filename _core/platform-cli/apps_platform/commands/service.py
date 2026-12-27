@@ -29,13 +29,20 @@ from typing import TYPE_CHECKING, Literal
 
 import typer
 
-from apps_platform.core.models import CatalogEntry, RoutingEntry, ServiceCatalog, Visibility
+from apps_platform.core.models import (
+    CatalogEntry,
+    DeadlinePolicy,
+    ExecutionContext,
+    RoutingEntry,
+    ServiceCatalog,
+    Visibility,
+)
 from apps_platform.core.ports import ServiceDiscovery
-from apps_platform.ui.renderers import RenderedOut
-from apps_platform.ui.renderers import register as register_renderer
+from apps_platform.ui.renderers import RenderedOut, RendererRegistry
 
 if TYPE_CHECKING:
     from apps_platform.cli import Ctx
+    from apps_platform.ui.console import ColorPolicy
 
 #: Заголовки таблицы каталога (§8: имя, VIS, роутинг/URL — колонка §4.4).
 _TABLE_HEADER: tuple[str, str, str] = ("SERVICE", "VIS", "ROUTING / URL")
@@ -59,19 +66,30 @@ class ListServicesUseCase:
     ``"path": "services/public/api"``); без ``root`` пути остаются как есть.
     """
 
-    def __init__(self, discovery: ServiceDiscovery, *, root: Path | None = None) -> None:
+    def __init__(
+        self,
+        discovery: ServiceDiscovery,
+        *,
+        root: Path | None = None,
+        deadline_policy: DeadlinePolicy | None = None,
+    ) -> None:
         """Use case над портом ``ServiceDiscovery``; ``root`` — для путей §7."""
         self._discovery = discovery
         self._root = root
+        self._deadline_policy = deadline_policy if deadline_policy is not None else DeadlinePolicy()
 
     def run(self, *, visibility: Visibility | None = None) -> ServiceCatalog:
         """Каталог сервисов, опционально отфильтрованный по ``visibility``.
+
+        ``ExecutionContext`` создаётся в начале use case до любых FS-операций
+        (ADR-007 §4).
 
         Raises:
             PlatformError: ``config_not_found`` (exit 3) — ФС обязательна для
                 ``list`` (матрица §9).
         """
-        catalog = self._discovery.catalog()
+        exec_ctx = ExecutionContext(deadline=self._deadline_policy.new_deadline())
+        catalog = self._discovery.catalog(exec_ctx)
         entries = [
             self._relative(entry) for entry in catalog.entries if visibility is None or entry.visibility is visibility
         ]
@@ -98,6 +116,8 @@ def _route_json(entry: RoutingEntry) -> dict[str, object]:
         value = getattr(entry, key)
         if value is not None:
             item[key] = value
+    if entry.strip_prefix is False:
+        item["strip_prefix"] = False
     if entry.auto_subdomain:
         item["auto_subdomain"] = True
     return item
@@ -171,13 +191,25 @@ def render_catalog(result: object, *, fmt: CatalogFormat = "text") -> RenderedOu
     return render_catalog_json(result) if fmt == "json" else render_catalog_text(result)
 
 
-def register_renderers(*, fmt: CatalogFormat = "text") -> None:
-    """Зарегистрировать рендер ``ServiceCatalog`` в реестре (composition root).
+def register_renderers(
+    registry: RendererRegistry,
+    *,
+    fmt: CatalogFormat = "text",
+    color_policy: ColorPolicy | None = None,
+    width: int | None = None,
+    compact: bool = False,
+) -> None:
+    """Зарегистрировать рендер ``ServiceCatalog`` в переданном реестре (composition root).
 
-    Временный дом рендеров каталога — этот модуль; канонический перенос в
-    ``ui/renderers/{text,json}.py`` — задача T11 (реестр перезаписывается).
+    Глобального реестра нет: экземпляр ``registry`` создаёт
+    ``cli._build_renderers``/``build_ctx`` и передаёт сюда; команда не
+    импортирует и не мутирует глобальное состояние. ``color_policy``/
+    ``width``/``compact`` принимаются для единой точки применения
+    ``UserPrefs``/``--json``/``--no-color`` (рендер каталога без цвета и не
+    зависит от ширины — параметры зарезервированы контрактом композиции).
     """
-    register_renderer(ServiceCatalog, partial(render_catalog, fmt=fmt))
+    del color_policy, width, compact
+    registry.register(ServiceCatalog, partial(render_catalog, fmt=fmt))
 
 
 # --- Typer-обработчик + регистрация (тонкий; правила — в use case) ---------
@@ -193,7 +225,11 @@ def _make_list_command(make_ctx: Callable[[], Ctx]) -> Callable[..., ServiceCata
         исключительно из ``service.yml`` (§4.4): у порт-сервисов URL нет.
         """
         ctx = make_ctx()
-        return ListServicesUseCase(ctx.discovery, root=ctx.root).run(visibility=visibility)
+        return ListServicesUseCase(
+            ctx.discovery,
+            root=ctx.root,
+            deadline_policy=ctx.deadline_policy,
+        ).run(visibility=visibility)
 
     list_services.__name__ = "list_services"
     return list_services

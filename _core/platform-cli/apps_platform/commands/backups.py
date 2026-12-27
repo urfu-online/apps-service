@@ -28,6 +28,12 @@ from apps_platform.api_client import get_api_client
 app = _cli.app
 
 
+def _platform_error_exit(exc: _cli.PlatformError) -> _cli.typer.Exit:
+    """v1-граница: печать ``PlatformError`` без JSON и exit по compat-адаптеру."""
+    _cli.console.print(f"[red]❌ {exc.message}[/red]")
+    return _cli.typer.Exit(_cli.legacy_exit_code(exc))
+
+
 class _BackupGroup(TyperGroup):
     """Группа backup: подкоманды + legacy-разбор неизвестного одиночного токена."""
 
@@ -67,8 +73,11 @@ def backup_legacy(
 
 async def _ensure_backup_enabled(service_name: str) -> None:
     """Проверка, что бэкапы включены в service.yml."""
-    services = _cli.get_services()
-    service_path = _cli.get_service_or_fail(services, service_name)
+    try:
+        services = _cli.get_services()
+        service_path = _cli.get_service_or_fail(services, service_name)
+    except _cli.PlatformError as exc:
+        raise _platform_error_exit(exc) from exc
     service_yml_path = service_path / "service.yml"
 
     if not service_yml_path.exists():
@@ -101,6 +110,10 @@ async def _backup_create_async(service_name: str) -> None:
             _cli.console.print(f"[green]✅ Бэкап создан: {result.get('snapshot_id', 'N/A')}[/green]")
             if "message" in result:
                 _cli.console.print(f"[blue]ℹ️  {result['message']}[/blue]")
+    except _cli.typer.Exit:
+        raise
+    except _cli.PlatformError as e:
+        raise _platform_error_exit(e) from e
     except Exception as e:
         _cli.console.print(f"[red]❌ Ошибка: {e}[/red]")
         raise _cli.typer.Exit(1) from e
@@ -150,6 +163,10 @@ async def _backup_list_async(service_name: str) -> None:
                 table.add_row(snapshot_id, created_at, size_str, status)
 
             _cli.console.print(table)
+    except _cli.typer.Exit:
+        raise
+    except _cli.PlatformError as e:
+        raise _platform_error_exit(e) from e
     except Exception as e:
         _cli.console.print(f"[red]❌ Ошибка: {e}[/red]")
         raise _cli.typer.Exit(1) from e
@@ -181,6 +198,10 @@ async def _backup_restore_async(
             _cli.console.print(f"[green]✅ Восстановление запущено: {result.get('operation_id', 'N/A')}[/green]")
             if "message" in result:
                 _cli.console.print(f"[blue]ℹ️  {result['message']}[/blue]")
+    except _cli.typer.Exit:
+        raise
+    except _cli.PlatformError as e:
+        raise _platform_error_exit(e) from e
     except Exception as e:
         _cli.console.print(f"[red]❌ Ошибка: {e}[/red]")
         raise _cli.typer.Exit(1) from e
@@ -206,6 +227,10 @@ async def _backup_delete_async(snapshot_id: str) -> None:
         async with get_api_client() as client:
             result = await client.delete_backup(snapshot_id)
             _cli.console.print(f"[green]✅ Снапшот удалён: {result.get('message', 'Успешно')}[/green]")
+    except _cli.typer.Exit:
+        raise
+    except _cli.PlatformError as e:
+        raise _platform_error_exit(e) from e
     except Exception as e:
         _cli.console.print(f"[red]❌ Ошибка: {e}[/red]")
         raise _cli.typer.Exit(1) from e

@@ -9,7 +9,8 @@
 - обёртки конвертируют ``typer.Exit``/``FileNotFoundError`` v1 → ``PlatformError``;
 - скелеты и заготовки бросают ``NotImplementedError``;
 - AST-гигиена ``sources/*.py``: без импортов Typer/Rich/click, без ``print(``,
-  без ``apps_platform.cli``/``commands``, ``legacy_cli`` — только в модулях-обёртках.
+  без ``apps_platform.cli``/``commands``; ``legacy_cli`` — только в v1-обёртке ``compose.py``
+  (8 v2-адаптеров получают ``AppConfig`` из composition root, см. ``test_architecture_imports.py``).
 
 Критерии приёмки T3 (``FilesystemDiscovery`` — манифесты, каталог, §4.4):
 
@@ -37,6 +38,7 @@ from __future__ import annotations
 import ast
 import inspect
 import json
+import os
 import re
 import socket
 import subprocess
@@ -53,13 +55,20 @@ import requests
 import typer
 
 from apps_platform import legacy_cli
+from apps_platform.config import AppConfig, UserPrefs, make_app_config
 from apps_platform.core import docker_parse, ports
 from apps_platform.core.errors import PlatformError
 from apps_platform.core.models import (
+    Deadline,
     DependencyStatus,
+    ExecutionContext,
+    FailedItem,
+    FailureKind,
     HealthResult,
     HealthState,
+    ManifestIssue,
     ObservationSource,
+    OutcomeKind,
     ProbeKind,
     ProbeTarget,
     ResourceRow,
@@ -71,7 +80,6 @@ from apps_platform.core.models import (
     Visibility,
 )
 from apps_platform.sources import compose as compose_source
-from apps_platform.sources import docker as docker_source
 from apps_platform.sources.cache import CacheAdapter
 from apps_platform.sources.caddy import CaddyAdapter
 from apps_platform.sources.docker import DockerAdapter
@@ -93,20 +101,49 @@ from apps_platform.sources.locks import LocksManager
 from apps_platform.sources.master import MasterAdapter
 from apps_platform.sources.probe import ProbeAdapter
 
+
+def _config(root: Path, *, services_root: Path | None = None, core_root: Path | None = None) -> AppConfig:
+    """Тестовый ``AppConfig`` с явными путями (без чтения env ``SERVICES_ROOT``)."""
+    return AppConfig(
+        root=root,
+        ops_config={"core_path": "_core", "services_path": "services"},
+        master_url="http://localhost:8001",
+        ssl_verify=True,
+        api_token=None,
+        user_prefs=UserPrefs(),
+        services_root=services_root,
+        core_root=core_root,
+    )
+
+
+#: Конфиг по умолчанию для адаптеров, которым пути не нужны (docker/probe/locks/cache/journal).
+_DUMMY_CONFIG = _config(Path("/tmp/apps-platform-test"))
+
+
+def _ctx(seconds: float = 30.0) -> ExecutionContext:
+    """Живой ``ExecutionContext`` для вызовов адаптеров в тестах."""
+    return ExecutionContext(deadline=Deadline.after(seconds))
+
+
+def _expired_ctx() -> ExecutionContext:
+    """Истёкший ``ExecutionContext`` (нулевой остаток, без I/O)."""
+    return ExecutionContext(deadline=Deadline(0.0))
+
+
 #: Адаптер (реализация порта) для fake-сборки Ctx: поле Ctx → порт.
 ADAPTER_CASES = [
-    ("discovery", FilesystemDiscovery(), ports.ServiceDiscovery),
-    ("docker", DockerAdapter(), ports.DockerReader),
-    ("caddy", CaddyAdapter(), ports.CaddyReader),
-    ("master", MasterAdapter(), ports.MasterGateway),
-    ("prober", ProbeAdapter(), ports.HealthProber),
-    ("locks", LocksManager(), ports.LockManager),
-    ("cache", CacheAdapter(), ports.CacheStore),
-    ("journal", JournalAdapter(), ports.Journal),
+    ("discovery", FilesystemDiscovery(_DUMMY_CONFIG), ports.ServiceDiscovery),
+    ("docker", DockerAdapter(_DUMMY_CONFIG), ports.DockerReader),
+    ("caddy", CaddyAdapter(_DUMMY_CONFIG), ports.CaddyReader),
+    ("master", MasterAdapter(_DUMMY_CONFIG), ports.MasterGateway),
+    ("prober", ProbeAdapter(_DUMMY_CONFIG), ports.HealthProber),
+    ("locks", LocksManager(_DUMMY_CONFIG), ports.LockManager),
+    ("cache", CacheAdapter(_DUMMY_CONFIG), ports.CacheStore),
+    ("journal", JournalAdapter(_DUMMY_CONFIG), ports.Journal),
 ]
 
-#: Модули ``sources/``, которым разрешён импорт ``legacy_cli`` (обёртки над v1).
-WRAPPER_MODULES = frozenset({"filesystem.py", "compose.py", "docker.py", "locks.py"})
+#: Модули ``sources/``, которым разрешён импорт ``legacy_cli`` (только v1-обёртка compose).
+WRAPPER_MODULES = frozenset({"compose.py"})
 
 #: Ровно 10 модулей пакета (T6: __init__ + 9 адаптеров/обёрток).
 EXPECTED_MODULES = frozenset(
@@ -131,9 +168,9 @@ FORBIDDEN_IMPORT_ROOTS = frozenset({"typer", "rich", "click"})
 #: ``DockerAdapter`` (T4), ``CaddyAdapter`` (T5), ``ProbeAdapter`` (T6) и
 #: ``MasterAdapter`` (T7) исключены: их порты наполнены в P2.
 STUB_CALLS = [
-    (CacheAdapter(), "get", ("key",)),
-    (JournalAdapter(), "record", ("deployed svc",)),
-    (LocksManager(), "acquire", ("global",)),
+    (CacheAdapter(_DUMMY_CONFIG), "get", ("key",)),
+    (JournalAdapter(_DUMMY_CONFIG), "record", ("deployed svc",)),
+    (LocksManager(_DUMMY_CONFIG), "acquire", ("global",)),
 ]
 
 
@@ -183,27 +220,20 @@ def _make_project(root: Path) -> None:
 
 
 @pytest.fixture
-def project_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """Корень tmp-проекта, подставленный в v1-резолвинг (патчим legacy_cli, не internals sources)."""
+def project_root(tmp_path: Path) -> Path:
+    """Корень tmp-проекта; путь передаётся адаптеру явным ``AppConfig``."""
     _make_project(tmp_path)
-    monkeypatch.setattr(legacy_cli, "get_project_root", lambda: tmp_path)
-    monkeypatch.setattr(
-        legacy_cli,
-        "get_config",
-        lambda: {"core_path": "_core", "services_path": "services"},
-    )
     return tmp_path
 
 
 def test_list_services_returns_servicerefs_with_visibility_by_path(project_root: Path) -> None:
-    """``list_services()`` — 3 ``ServiceRef``: visibility по пути; без манифестов routing=None."""
-    refs = FilesystemDiscovery().list_services()
+    """``list_services(ctx)`` — 3 ``ServiceRef``: visibility по пути; без манифестов routing=None."""
+    refs = FilesystemDiscovery(_config(project_root)).list_services(_ctx())
 
     assert len(refs) == 3
     assert all(isinstance(ref, ServiceRef) for ref in refs)
     by_name = {ref.name: ref for ref in refs}
     assert set(by_name) == {"svc1", "svc2", "master"}
-
     assert by_name["svc1"].visibility is Visibility.PUBLIC
     assert by_name["svc1"].path == project_root / "services" / "public" / "svc1"
     assert by_name["svc2"].visibility is Visibility.INTERNAL
@@ -215,32 +245,93 @@ def test_list_services_returns_servicerefs_with_visibility_by_path(project_root:
     assert all(ref.path.is_dir() for ref in refs)
 
 
-def test_list_services_converts_typer_exit_config_not_found(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Отказ резолвинга конфига в v1 (typer.Exit(3)) → PlatformError(config_not_found), exit 3."""
+def test_missing_services_root_raises_config_not_found(tmp_path: Path) -> None:
+    """H8: отсутствие обязательного ``services_root`` → ``config_not_found`` (exit 3), не пустой список."""
+    config = _config(tmp_path)
+    assert not config.services_root.exists()
+    discovery = FilesystemDiscovery(config)
 
-    def _boom() -> dict[str, dict[str, object]]:
-        raise typer.Exit(3)
+    calls = (
+        lambda: discovery.list_services(_ctx()),
+        lambda: discovery.list_manifests(_ctx()),
+        lambda: discovery.manifest_issues(),
+        lambda: discovery.catalog(_ctx()),
+    )
+    for call in calls:
+        with pytest.raises(PlatformError) as excinfo:
+            call()
+        assert excinfo.value.code == "config_not_found"
+        assert excinfo.value.exit_code == 3
 
-    monkeypatch.setattr(legacy_cli, "get_config", _boom)
+
+def test_services_root_not_directory_raises_config_not_found(tmp_path: Path) -> None:
+    """``services_root`` — файл, а не каталог → ``config_not_found`` (exit 3)."""
+    (tmp_path / "services").write_text("not a dir", encoding="utf-8")
+    discovery = FilesystemDiscovery(_config(tmp_path))
+
     with pytest.raises(PlatformError) as excinfo:
-        FilesystemDiscovery().list_services()
-
+        discovery.catalog(_ctx())
     assert excinfo.value.code == "config_not_found"
     assert excinfo.value.exit_code == 3
 
 
-def test_list_services_converts_unexpected_typer_exit(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Прочий typer.Exit из v1 → PlatformError(internal_error), exit 1."""
+def test_unreadable_services_root_raises_config_not_found(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Нечитаемый ``services_root`` (OSError при scandir) → ``config_not_found`` (exit 3)."""
+    _make_project(tmp_path)
+    real_scandir = os.scandir
 
-    def _boom() -> dict[str, dict[str, object]]:
-        raise typer.Exit(1)
+    def _fake_scandir(path: object, *args: object, **kwargs: object) -> object:
+        if Path(str(path)) == tmp_path / "services":
+            raise PermissionError("нет доступа")
+        return real_scandir(path, *args, **kwargs)  # type: ignore[arg-type]
 
-    monkeypatch.setattr(legacy_cli, "get_config", _boom)
+    monkeypatch.setattr("apps_platform.sources.filesystem.os.scandir", _fake_scandir)
+    discovery = FilesystemDiscovery(_config(tmp_path))
+
     with pytest.raises(PlatformError) as excinfo:
-        FilesystemDiscovery().list_services()
+        discovery.list_services(_ctx())
+    assert excinfo.value.code == "config_not_found"
+    assert excinfo.value.exit_code == 3
 
-    assert excinfo.value.code == "internal_error"
-    assert excinfo.value.exit_code == 1
+
+def test_list_services_checks_budget_between_reads(tmp_path: Path) -> None:
+    """``ExecutionContext`` с нулевым остатком не мешает проверить root, но останавливает чтение каталогов."""
+    _make_project(tmp_path)
+    refs = FilesystemDiscovery(_config(tmp_path)).list_services(_expired_ctx())
+    assert refs == []
+
+
+def test_all_adapters_require_app_config() -> None:
+    """Каждый из 8 адаптеров требует обязательный ``AppConfig`` в конструкторе (ADR-007 §1)."""
+    for adapter_cls in (
+        FilesystemDiscovery,
+        DockerAdapter,
+        CaddyAdapter,
+        MasterAdapter,
+        ProbeAdapter,
+        LocksManager,
+        CacheAdapter,
+        JournalAdapter,
+    ):
+        with pytest.raises(TypeError):
+            adapter_cls()  # type: ignore[call-arg]
+
+
+def test_filesystem_discovery_explicit_path_overrides(tmp_path: Path) -> None:
+    """Именованные ``services_root``/``core_root`` переопределяют пути из ``AppConfig``."""
+    _write_service(tmp_path / "alt-services", "public/custom", "name: custom\nvisibility: public\nrouting: none\n")
+    _write_service(tmp_path / "alt-core", "core-svc", "name: core-svc\nvisibility: core\nrouting: none\n")
+
+    discovery = FilesystemDiscovery(
+        _config(tmp_path),
+        services_root=tmp_path / "alt-services",
+        core_root=tmp_path / "alt-core",
+    )
+    refs = discovery.list_services()
+
+    assert {ref.name for ref in refs} == {"custom", "core-svc"}
+    assert next(ref for ref in refs if ref.name == "custom").visibility is Visibility.PUBLIC
+    assert next(ref for ref in refs if ref.name == "core-svc").visibility is Visibility.CORE
 
 
 def test_run_compose_delegates_to_legacy(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -286,52 +377,64 @@ def test_run_compose_converts_filedirectory_error_to_docker_unavailable(monkeypa
     assert excinfo.value.exit_code == 3
 
 
-def test_get_service_status_delegates_to_legacy(monkeypatch: pytest.MonkeyPatch) -> None:
-    """``get_service_status`` — чистый делегат ``legacy_cli.get_service_status``."""
-    monkeypatch.setattr(legacy_cli, "get_service_status", lambda _path: "running (2)")
-    assert docker_source.get_service_status(Path("/srv/svc1")) == "running (2)"
+def test_run_compose_converts_permission_error_to_docker_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
+    """T3.8: PermissionError на docker.sock/CLI → docker_unavailable (exit 3), не internal_error."""
 
+    def _boom(*_args: object, **_kwargs: object) -> object:
+        raise PermissionError(13, "Permission denied", "/var/run/docker.sock")
 
-def test_get_service_status_converts_typer_exit(monkeypatch: pytest.MonkeyPatch) -> None:
-    """typer.Exit из ``get_service_status`` → PlatformError (тип ошибки конвертируется)."""
-
-    def _boom(_path: Path) -> str:
-        raise typer.Exit(1)
-
-    monkeypatch.setattr(legacy_cli, "get_service_status", _boom)
+    monkeypatch.setattr(legacy_cli, "compose_cmd", _boom)
     with pytest.raises(PlatformError) as excinfo:
-        docker_source.get_service_status(Path("/srv/svc1"))
+        compose_source.run_compose(Path("/srv/svc1"), "up", "-d")
 
-    assert excinfo.value.code == "internal_error"
-    assert excinfo.value.exit_code == 1
+    assert excinfo.value.code == "docker_unavailable"
+    assert excinfo.value.exit_code == 3
+    assert "permission denied" in excinfo.value.message.lower()
+    assert "/var/run/docker.sock" not in excinfo.value.message
 
 
-def test_lock_hold_converts_typer_exit_to_lock_busy(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Занятость lock'а (typer.Exit из platform_lock) → PlatformError(lock_busy), exit 3."""
+def test_lock_hold_busy_raises_lock_busy(tmp_path: Path) -> None:
+    """Занятый lock (второй ``hold``) → PlatformError(lock_busy), exit 3."""
+    config = _config(tmp_path)
 
-    @contextmanager
-    def _busy(*, blocking: bool = False, timeout: float = 0.0):
-        raise typer.Exit(1)
-        yield  # pragma: no cover — делает функцию-генератором для @contextmanager
-
-    monkeypatch.setattr(legacy_cli, "platform_lock", _busy)
-    with pytest.raises(PlatformError) as excinfo, LocksManager().hold():
+    with LocksManager(config).hold(), pytest.raises(PlatformError) as excinfo, LocksManager(config).hold():
         pass
 
     assert excinfo.value.code == "lock_busy"
     assert excinfo.value.exit_code == 3
 
 
-def test_lock_hold_does_not_convert_body_exceptions(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_lock_hold_blocking_timeout_raises_lock_busy(tmp_path: Path) -> None:
+    """``blocking=True`` с истёкшим timeout → PlatformError(lock_busy), exit 3."""
+    config = _config(tmp_path)
+
+    with (
+        LocksManager(config).hold(),
+        pytest.raises(PlatformError) as excinfo,
+        LocksManager(config).hold(blocking=True, timeout=0.05),
+    ):
+        pass
+
+    assert excinfo.value.code == "lock_busy"
+    assert excinfo.value.exit_code == 3
+
+
+def test_lock_hold_does_not_convert_body_exceptions(tmp_path: Path) -> None:
     """Исключения тела ``with`` не конвертируются — конверсируется только захват lock'а."""
-
-    @contextmanager
-    def _ok(*, blocking: bool = False, timeout: float = 0.0):
-        yield
-
-    monkeypatch.setattr(legacy_cli, "platform_lock", _ok)
-    with pytest.raises(ValueError, match="boom"), LocksManager().hold():
+    config = _config(tmp_path)
+    with pytest.raises(ValueError, match="boom"), LocksManager(config).hold():
         raise ValueError("boom")
+
+
+def test_lock_hold_creates_locks_dir_and_releases(tmp_path: Path) -> None:
+    """``hold`` создаёт ``config.locks_dir`` и освобождает lock после выхода."""
+    config = make_app_config(root=tmp_path, ops_config={}, user_prefs=UserPrefs())
+    manager = LocksManager(config)
+
+    with manager.hold():
+        assert (config.locks_dir / "platform-cli.lock").exists()
+    with manager.hold():
+        pass
 
 
 @pytest.mark.parametrize(
@@ -348,9 +451,9 @@ def test_skeleton_methods_raise_not_implemented(adapter: object, method: str, ar
 @pytest.mark.parametrize(
     "adapter",
     [
-        CacheAdapter(),
-        JournalAdapter(),
-        LocksManager(),
+        CacheAdapter(_DUMMY_CONFIG),
+        JournalAdapter(_DUMMY_CONFIG),
+        LocksManager(_DUMMY_CONFIG),
     ],
     ids=lambda value: type(value).__name__,
 )
@@ -404,8 +507,8 @@ def test_sources_do_not_import_v2_cli_or_commands() -> None:
         assert "commands" not in from_apps_platform, f"{path.name}: 'from apps_platform import commands' запрещён"
 
 
-def test_legacy_cli_imported_only_in_wrapper_modules() -> None:
-    """``legacy_cli`` импортируют только обёртки (filesystem, compose, docker, locks) — не скелеты."""
+def test_legacy_cli_imported_only_in_v1_compose_wrapper() -> None:
+    """``legacy_cli`` импортирует только v1-обёртка ``compose.py``; v2-адаптеры — никогда."""
     for path in _sources_files():
         _roots, modules, from_apps_platform, _prints = _import_facts(path)
         has_legacy = "apps_platform.legacy_cli" in modules or "legacy_cli" in from_apps_platform
@@ -517,27 +620,16 @@ def _make_prod_project(root: Path) -> None:
     (junk_dir / "garbage.caddy").write_text(_CADDY_JUNK, encoding="utf-8")
 
 
-def _patch_project(monkeypatch: pytest.MonkeyPatch, root: Path) -> None:
-    """Резолвинг корня/ops-конфига v1 → tmp-проект (патчим делегаты legacy_cli)."""
-    monkeypatch.setattr(legacy_cli, "get_project_root", lambda: root)
-    monkeypatch.setattr(
-        legacy_cli,
-        "get_config",
-        lambda: {"core_path": "_core", "services_path": "services"},
-    )
-
-
 @pytest.fixture
-def prod_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+def prod_project(tmp_path: Path) -> Path:
     """Корень tmp-проекта по фикстурам Прил. F (манифесты всех routing-типов + мусор caddy)."""
     _make_prod_project(tmp_path)
-    _patch_project(monkeypatch, tmp_path)
     return tmp_path
 
 
 def test_catalog_prod_fixture_url_table(prod_project: Path) -> None:
     """Каталог по фикстурам Прил. F: URL-таблица §4.4; imap-proxy без http://localhost:8000."""
-    catalog = FilesystemDiscovery().catalog()
+    catalog = FilesystemDiscovery(_config(prod_project)).catalog()
 
     assert catalog.source is ObservationSource.FILESYSTEM
     assert [entry.name for entry in catalog.entries] == PROD_ORDER
@@ -560,21 +652,21 @@ def test_catalog_prod_fixture_url_table(prod_project: Path) -> None:
 
 def test_caddy_garbage_never_becomes_urls(prod_project: Path) -> None:
     """Мусорные строки caddy не влияют на URL: caddy вообще не читается (регрессия ²)."""
-    catalog = FilesystemDiscovery().catalog()
+    catalog = FilesystemDiscovery(_config(prod_project)).catalog()
     rendered = [(entry.url or "") + entry.routing_label for entry in catalog.entries]
     assert not any("https://tls" in item or "@sentry" in item or "localhost:8000" in item for item in rendered)
 
 
 def test_prod_project_manifests_have_no_issues(prod_project: Path) -> None:
     """Фикстуры Прил. F разбираются целиком — маркеров для T8 нет."""
-    discovery = FilesystemDiscovery()
+    discovery = FilesystemDiscovery(_config(prod_project))
     assert discovery.manifest_issues() == []
     assert len(discovery.list_manifests()) == len(PROD_ORDER)
 
 
 def test_list_services_order_and_routing_from_manifest(prod_project: Path) -> None:
     """``list_services()``: порядок v1 (core, public, internal), routing из манифеста."""
-    refs = FilesystemDiscovery().list_services()
+    refs = FilesystemDiscovery(_config(prod_project)).list_services()
 
     assert [ref.name for ref in refs] == PROD_ORDER
     by_name = {ref.name: ref for ref in refs}
@@ -589,11 +681,14 @@ def test_list_services_order_and_routing_from_manifest(prod_project: Path) -> No
 
 def test_name_and_visibility_mismatch_are_not_rejected(prod_project: Path) -> None:
     """name≠каталог и visibility≠каталог проходят разбор — finding'и ``manifest/*`` в T8."""
-    manifests = {ref.name: manifest for ref, manifest in FilesystemDiscovery().list_manifests()}
+    manifests = {ref.name: manifest for ref, manifest in FilesystemDiscovery(_config(prod_project)).list_manifests()}
 
     assert len(manifests) == 6
     assert manifests["master"].name == "platform-master"
-    assert manifests["master"].visibility is Visibility.INTERNAL
+    # T3.2/H1: effective visibility из раскладки (core) — в манифесте; объявленная
+    # visibility сохраняется в declared_visibility для finding manifest/visibility-dir.
+    assert manifests["master"].visibility is Visibility.CORE
+    assert manifests["master"].declared_visibility is Visibility.INTERNAL
 
 
 URL_TABLE = [
@@ -876,50 +971,66 @@ def test_parse_manifest_visibility_closed_values() -> None:
         "None",
         42,
         {"type": "domain"},
-        [{"type": "none"}],
-        [{"type": "domain", "domain": 7}],
-        [{"type": "port", "port": "abc"}],
-        [{"type": "port", "port": True}],
-        [42],
     ],
 )
 def test_parse_manifest_routing_invalid_structures(routing: object) -> None:
-    """Структурно битый ``routing`` — маркер ``invalid-routing``."""
+    """Структурно битый ``routing`` (не список/не ``none``) — маркер ``invalid-routing``."""
     with pytest.raises(ManifestError) as excinfo:
         parse_manifest({"name": "api", "visibility": "public", "routing": routing})
     assert excinfo.value.code == ISSUE_INVALID_ROUTING
 
 
-def test_broken_manifests_skipped_with_markers_for_t8(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    "routing",
+    [
+        [{"type": "none"}],
+        [42],
+        [{"type": "domain", "domain": 7}],
+        [{"type": "port", "port": "abc"}],
+        [{"type": "port", "port": True}],
+    ],
+)
+def test_parse_manifest_invalid_routing_entry_skipped_with_diagnostics(routing: object) -> None:
+    """T3.2: невалидная запись отбрасывается с диагностикой, манифест не падает."""
+    manifest = parse_manifest({"name": "api", "visibility": "public", "routing": routing})
+    assert manifest.routing == []
+    codes = {diag.code for diag in manifest.diagnostics}
+    assert codes & {"manifest/routing-entry", "manifest/unknown-route-type"}
+
+
+def test_broken_manifests_skipped_with_markers_for_t8(tmp_path: Path) -> None:
     """Битый манифест не роняет каталог: сервис пропускается, причина — маркер для T8."""
     _write_service(tmp_path, "services/public/good", "name: good\nvisibility: public\nrouting: none\n")
     _write_service(tmp_path, "services/public/broken-yaml", "routing: [\n")
     _write_service(tmp_path, "services/public/bad-name", "name: Bad_Name\nvisibility: public\n")
     _write_service(tmp_path, "services/public/bad-visibility", "name: bad-visibility\nvisibility: everywhere\n")
-    _write_service(
-        tmp_path, "services/public/bad-routing", "name: bad-routing\nvisibility: public\nrouting: [{type: banana}]\n"
-    )
-    _patch_project(monkeypatch, tmp_path)
-    discovery = FilesystemDiscovery()
+    _write_service(tmp_path, "services/public/bad-routing", "name: bad-routing\nvisibility: public\nrouting: banana\n")
+    discovery = FilesystemDiscovery(_config(tmp_path))
 
     refs = discovery.list_services()
     assert {ref.name for ref in refs} == {"good", "broken-yaml", "bad-name", "bad-visibility", "bad-routing"}
 
     assert [entry.name for entry in discovery.catalog().entries] == ["good"]
     assert [ref.name for ref, _manifest in discovery.list_manifests()] == ["good"]
-    assert {ref.name: code for ref, code in discovery.manifest_issues()} == {
+    issues = {issue.ref.name: issue for issue in discovery.manifest_issues()}
+    assert {name: issue.code for name, issue in issues.items()} == {
         "broken-yaml": ISSUE_INVALID_YAML,
         "bad-name": ISSUE_INVALID_NAME,
         "bad-visibility": ISSUE_INVALID_VISIBILITY,
         "bad-routing": ISSUE_INVALID_ROUTING,
     }
+    # M7: detail различает YAML syntax / not-mapping / no-access; коды не схлопываются.
+    assert isinstance(discovery.manifest_issues()[0], ManifestIssue)
+    assert "YAML syntax" in issues["broken-yaml"].detail
+    assert "name" in issues["bad-name"].detail
+    assert "visibility" in issues["bad-visibility"].detail
+    assert "routing" in issues["bad-routing"].detail
 
 
-def test_missing_manifest_keeps_service_with_marker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_missing_manifest_keeps_service_with_marker(tmp_path: Path) -> None:
     """Нет ``service.yml`` — не «битый»: сервис в каталоге с «URL отсутствует», маркер ``missing``."""
     _write_service(tmp_path, "services/public/lonely")
-    _patch_project(monkeypatch, tmp_path)
-    discovery = FilesystemDiscovery()
+    discovery = FilesystemDiscovery(_config(tmp_path))
 
     entries = discovery.catalog().entries
     assert [entry.name for entry in entries] == ["lonely"]
@@ -927,15 +1038,16 @@ def test_missing_manifest_keeps_service_with_marker(tmp_path: Path, monkeypatch:
     assert entries[0].routing_label == NO_URL_LABEL
     assert entries[0].routes == []
     assert entries[0].manifest_path == tmp_path / "services" / "public" / "lonely" / "service.yml"
-    assert [(ref.name, code) for ref, code in discovery.manifest_issues()] == [("lonely", ISSUE_MISSING)]
+    issues = discovery.manifest_issues()
+    assert [(issue.ref.name, issue.code) for issue in issues] == [("lonely", ISSUE_MISSING)]
+    assert issues[0].detail
     assert discovery.list_manifests() == []
 
 
-def test_forgotten_routing_field_has_no_url(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_forgotten_routing_field_has_no_url(tmp_path: Path) -> None:
     """Забытое поле ``routing`` ≠ ``routing: none``: URL отсутствует, ``ServiceRef.routing is None``."""
     _write_service(tmp_path, "services/public/legacy-app", "name: legacy-app\nvisibility: public\n")
-    _patch_project(monkeypatch, tmp_path)
-    discovery = FilesystemDiscovery()
+    discovery = FilesystemDiscovery(_config(tmp_path))
 
     entry = discovery.catalog().entries[0]
     assert entry.url is None
@@ -944,16 +1056,16 @@ def test_forgotten_routing_field_has_no_url(tmp_path: Path, monkeypatch: pytest.
 
 
 def test_services_root_env_switches_scan_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """``SERVICES_ROOT`` переопределяет корень ``services/``; ядро сканируется как обычно (§18.2)."""
+    """``SERVICES_ROOT`` (config-слой) переопределяет корень ``services/``; ядро — как обычно (§18.2)."""
     _write_service(tmp_path, "_core/master", "name: master\nvisibility: core\nrouting: none\n")
     _write_service(tmp_path, "services/public/legacy", "name: legacy\nvisibility: public\nrouting: none\n")
     alt = tmp_path / "alt-services"
     _write_service(alt, "public/newsvc", "name: newsvc\nvisibility: public\nrouting: none\n")
     _write_service(alt, "internal/hidden", "name: hidden\nvisibility: internal\nrouting: none\n")
-    _patch_project(monkeypatch, tmp_path)
     monkeypatch.setenv("SERVICES_ROOT", str(alt))
+    config = make_app_config(root=tmp_path, ops_config={}, user_prefs=UserPrefs())
 
-    names = [entry.name for entry in FilesystemDiscovery().catalog().entries]
+    names = [entry.name for entry in FilesystemDiscovery(config).catalog().entries]
     assert names == ["master", "newsvc", "hidden"]
     assert "legacy" not in names
 
@@ -978,16 +1090,25 @@ def _fixture(name: str) -> str:
 class FakeRunner:
     """Подмена ``subprocess.run``: stdout docker-подкоманды из фикстур, вызовы записываются."""
 
-    def __init__(self, outputs: Mapping[str, str], *, error: BaseException | None = None) -> None:
+    def __init__(
+        self,
+        outputs: Mapping[str, str],
+        *,
+        error: BaseException | None = None,
+        errors: Mapping[str, BaseException] | None = None,
+    ) -> None:
         self.outputs = dict(outputs)
         self.error = error
+        self.errors = dict(errors or {})
         self.calls: list[list[str]] = []
 
     def __call__(self, argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         self.calls.append(list(argv))
+        subcommand = argv[1] if len(argv) > 1 else ""
+        if subcommand in self.errors:
+            raise self.errors[subcommand]
         if self.error is not None:
             raise self.error
-        subcommand = argv[1] if len(argv) > 1 else ""
         return subprocess.CompletedProcess(argv, 0, stdout=self.outputs.get(subcommand, ""), stderr="")
 
 
@@ -1196,27 +1317,31 @@ def test_parse_server_version() -> None:
 
 
 def test_container_facts_uses_one_batch_invocation_per_command() -> None:
-    """Сбор фактов: ровно 3 вызова docker (ps, один inspect по всем id, один stats) — без N запросов."""
+    """Сбор фактов: ровно 2 вызова docker (ps + один inspect по всем id), без stats (M4/T3.3)."""
     runner = _prod_runner()
-    facts = DockerAdapter(runner=runner).container_facts()
+    outcome = DockerAdapter(_DUMMY_CONFIG, runner=runner).container_facts(_ctx())
 
-    assert len(facts) == 14
-    assert [call[1] for call in runner.calls] == ["ps", "inspect", "stats"]
+    assert outcome.kind is OutcomeKind.SUCCESS
+    facts = outcome.data
+    assert facts is not None and len(facts) == 14
+    assert [call[1] for call in runner.calls] == ["ps", "inspect"]
     assert runner.calls[0] == ["docker", "ps", "-a", "--format", "json"]
     inspect_argv = runner.calls[1]
     assert inspect_argv[:2] == ["docker", "inspect"]
     assert len(inspect_argv) == 2 + 14
     assert set(inspect_argv[2:]) == {fact.id[:12] for fact in facts}
     assert all(len(fact.id) == 64 for fact in facts)
-    assert runner.calls[2] == ["docker", "stats", "--no-stream", "--format", "{{json .}}"]
+    assert all(fact.mem_usage is None and fact.mem_limit is None for fact in facts)
 
 
-def test_container_facts_merges_stats_and_log_sizes() -> None:
-    """Факты адаптера несут mem из stats и log_size по LogPath (регрессия ⁵: память есть у всех контейнеров)."""
+def test_container_facts_reads_log_sizes_without_stats() -> None:
+    """``container_facts`` не запрашивает stats; log_size — по LogPath, память — ``None`` до ``service_stats``."""
     runner = _prod_runner()
-    facts = DockerAdapter(runner=runner, log_size_of=lambda path: len(path)).container_facts()
+    outcome = DockerAdapter(_DUMMY_CONFIG, runner=runner, log_size_of=lambda path: len(path)).container_facts(_ctx())
+    facts = outcome.data
+    assert facts is not None
 
-    assert all(fact.mem_usage is not None for fact in facts)
+    assert all(fact.mem_usage is None for fact in facts)
     assert all(fact.log_size is not None and fact.log_size > 0 for fact in facts)
     assert {fact.compose_project for fact in facts} == {
         "caddy",
@@ -1228,10 +1353,13 @@ def test_container_facts_merges_stats_and_log_sizes() -> None:
     }
 
 
-def test_container_facts_without_containers_makes_single_call() -> None:
-    """Пустой ``docker ps`` → пустой список фактов и без лишних вызовов docker."""
+def test_container_facts_without_containers_is_empty_outcome() -> None:
+    """Пустой ``docker ps`` → ``empty`` outcome и без лишних вызовов docker."""
     runner = FakeRunner({"ps": ""})
-    assert DockerAdapter(runner=runner).container_facts() == []
+    outcome = DockerAdapter(_DUMMY_CONFIG, runner=runner).container_facts(_ctx())
+
+    assert outcome.kind is OutcomeKind.EMPTY
+    assert outcome.data == []
     assert [call[1] for call in runner.calls] == ["ps"]
 
 
@@ -1241,8 +1369,11 @@ def test_service_stats_one_row_per_container_of_every_match() -> None:
     match = _support_match(facts)
     assert len(match.containers) == 6
 
-    rows = DockerAdapter(runner=_prod_runner()).service_stats([match])
+    outcome = DockerAdapter(_DUMMY_CONFIG, runner=_prod_runner()).service_stats([match], _ctx())
 
+    assert outcome.kind is OutcomeKind.SUCCESS
+    rows = outcome.data
+    assert rows is not None
     assert len(rows) == 6
     assert all(isinstance(row, ResourceRow) for row in rows)
     assert {row.service.name for row in rows} == {"support"}
@@ -1254,7 +1385,9 @@ def test_service_stats_merges_mem_cpu_log_and_leaves_disk_without_source() -> No
     """Строки: память/CPU из свежего stats, логи из фактов; ``disk`` без источника — ``None`` (§5.8, §15.3)."""
     facts = _prod_facts(log_size_of=lambda path: 4096)
     match = _support_match(facts)
-    rows = DockerAdapter(runner=_prod_runner()).service_stats([match])
+    outcome = DockerAdapter(_DUMMY_CONFIG, runner=_prod_runner()).service_stats([match], _ctx())
+    rows = outcome.data
+    assert rows is not None
     by_name = {row.container: row for row in rows}
 
     assert by_name["support-zammad-web"].mem_usage == 512 * 1024**2
@@ -1265,47 +1398,158 @@ def test_service_stats_merges_mem_cpu_log_and_leaves_disk_without_source() -> No
 
 
 @pytest.mark.parametrize(
-    "error",
+    ("error", "expected_kind"),
     [
-        FileNotFoundError(2, "No such file or directory", "docker"),
-        subprocess.TimeoutExpired(["docker", "ps"], 10.0),
-        subprocess.CalledProcessError(1, ["docker", "ps"], stderr="Cannot connect to the Docker daemon"),
+        (FileNotFoundError(2, "No such file or directory", "docker"), FailureKind.UNKNOWN),
+        (PermissionError(13, "Permission denied", "docker"), FailureKind.UNKNOWN),
+        (subprocess.TimeoutExpired(["docker", "ps"], 10.0), FailureKind.TIMEOUT),
+        (
+            subprocess.CalledProcessError(1, ["docker", "ps"], stderr="Cannot connect to the Docker daemon"),
+            FailureKind.UNKNOWN,
+        ),
     ],
-    ids=["missing-binary", "timeout", "daemon-down"],
+    ids=["missing-binary", "permission-denied", "timeout", "daemon-down"],
 )
-def test_container_facts_and_service_stats_typed_refusal_when_docker_unavailable(error: BaseException) -> None:
-    """Недоступность docker → ``PlatformError(docker_unavailable)``, exit 3, без traceback (матрица §11.2)."""
-    adapter = DockerAdapter(runner=FakeRunner({}, error=error))
+def test_container_facts_and_service_stats_unavailable_outcome(
+    error: BaseException,
+    expected_kind: FailureKind,
+) -> None:
+    """Недоступность docker → ``SourceOutcome.unavailable`` с причиной/failure_kind, без traceback (§11.2)."""
+    adapter = DockerAdapter(_DUMMY_CONFIG, runner=FakeRunner({}, error=error))
+    match = ServiceMatch(
+        service=ServiceRef(name="support", path=Path("services/public/support"), visibility=Visibility.PUBLIC),
+        containers=[],
+    )
 
-    for call in (adapter.container_facts, lambda: adapter.service_stats([])):
-        with pytest.raises(PlatformError) as excinfo:
-            call()
-        assert excinfo.value.code == "docker_unavailable"
-        assert excinfo.value.exit_code == 3
+    for outcome in (adapter.container_facts(_ctx()), adapter.service_stats([match], _ctx())):
+        assert outcome.kind is OutcomeKind.UNAVAILABLE
+        assert outcome.data is None
+        assert outcome.reason
+        assert outcome.failure_kind is expected_kind
 
 
 @pytest.mark.parametrize(
-    "error",
+    ("error", "expected_kind"),
     [
-        FileNotFoundError(2, "No such file or directory", "docker"),
-        subprocess.TimeoutExpired(["docker", "version"], 10.0),
+        (FileNotFoundError(2, "No such file or directory", "docker"), FailureKind.UNKNOWN),
+        (PermissionError(13, "Permission denied", "docker"), FailureKind.UNKNOWN),
+        (subprocess.TimeoutExpired(["docker", "version"], 10.0), FailureKind.TIMEOUT),
     ],
-    ids=["missing-binary", "timeout"],
+    ids=["missing-binary", "permission-denied", "timeout"],
 )
-def test_engine_info_never_raises_when_docker_unavailable(error: BaseException) -> None:
+def test_engine_info_never_raises_when_docker_unavailable(error: BaseException, expected_kind: FailureKind) -> None:
     """``engine_info()`` при недоступном docker — отчёт ``DependencyStatus(available=False)``, не исключение."""
-    status = DockerAdapter(runner=FakeRunner({}, error=error)).engine_info()
+    status = DockerAdapter(_DUMMY_CONFIG, runner=FakeRunner({}, error=error)).engine_info()
 
     assert isinstance(status, DependencyStatus)
     assert status.name == "docker"
     assert status.available is False
     assert status.version is None
     assert status.note
+    assert status.failure_kind is expected_kind
+
+
+def test_permission_error_is_unavailable_with_permission_denied_reason() -> None:
+    """T3.8: ``PermissionError`` на сокете/CLI → ``unavailable`` с ``permission denied``, без путей/секретов."""
+    error = PermissionError(13, "Permission denied", "/var/run/docker.sock")
+    adapter = DockerAdapter(_DUMMY_CONFIG, runner=FakeRunner({}, error=error))
+    match = ServiceMatch(
+        service=ServiceRef(name="support", path=Path("services/public/support"), visibility=Visibility.PUBLIC),
+        containers=[],
+    )
+
+    for outcome in (adapter.container_facts(_ctx()), adapter.service_stats([match], _ctx())):
+        assert outcome.kind is OutcomeKind.UNAVAILABLE
+        assert outcome.data is None
+        assert outcome.failure_kind is FailureKind.UNKNOWN
+        assert outcome.reason is not None
+        assert "permission denied" in outcome.reason.lower()
+        assert "/var/run/docker.sock" not in outcome.reason
+        assert "PermissionError" not in outcome.reason
+
+
+def test_container_facts_permission_error_on_inspect_is_unavailable() -> None:
+    """T3.8: ``PermissionError`` на втором вызове (inspect) — тоже typed ``unavailable``."""
+    error = PermissionError(13, "Permission denied", "docker")
+    runner = FakeRunner({"ps": _fixture(PROD_PS)}, errors={"inspect": error})
+    outcome = DockerAdapter(_DUMMY_CONFIG, runner=runner).container_facts(_ctx())
+
+    assert outcome.kind is OutcomeKind.UNAVAILABLE
+    assert outcome.data is None
+    assert outcome.reason is not None and "permission denied" in outcome.reason.lower()
+    assert outcome.failure_kind is FailureKind.UNKNOWN
+    assert [call[1] for call in runner.calls] == ["ps", "inspect"]
+
+
+def test_service_stats_permission_error_keeps_partial_rows_m4() -> None:
+    """T3.8 + M4: ``PermissionError`` в stats при непустых сопоставлениях → ``partial`` со строками."""
+    match = _support_match(_prod_facts())
+    error = PermissionError(13, "Permission denied", "docker")
+    outcome = DockerAdapter(_DUMMY_CONFIG, runner=FakeRunner({}, error=error)).service_stats([match], _ctx())
+
+    assert outcome.kind is OutcomeKind.PARTIAL
+    assert outcome.reason is not None and "permission denied" in outcome.reason.lower()
+    assert outcome.failure_kind is FailureKind.UNKNOWN
+    assert outcome.failed_items
+    assert outcome.failed_items[0].failure_kind is FailureKind.UNKNOWN
+    assert outcome.failed_items[0].reason == outcome.reason
+    rows = outcome.data
+    assert rows is not None and len(rows) == len(match.containers) == 6
+    assert all(row.mem_usage is None and row.cpu_pct is None for row in rows)
+
+
+def test_engine_info_permission_error_note_contains_permission_denied() -> None:
+    """T3.8: ``engine_info()`` при ``PermissionError`` → ``DependencyStatus(note='permission denied ...')``."""
+    error = PermissionError(13, "Permission denied", "/var/run/docker.sock")
+    status = DockerAdapter(_DUMMY_CONFIG, runner=FakeRunner({}, error=error)).engine_info()
+
+    assert isinstance(status, DependencyStatus)
+    assert status.name == "docker"
+    assert status.available is False
+    assert status.version is None
+    assert status.failure_kind is FailureKind.UNKNOWN
+    assert status.note is not None
+    assert "permission denied" in status.note.lower()
+    assert "/var/run/docker.sock" not in status.note
+    assert "PermissionError" not in status.note
+
+
+def test_service_stats_failure_returns_partial_rows_with_none_fields() -> None:
+    """M4: отказ stats сохраняет ps/inspect-факты; ``ResourceRow`` поля ``None``, outcome partial."""
+    outputs = {"ps": _fixture(PROD_PS), "inspect": _fixture(PROD_INSPECT)}
+    runner = FakeRunner(
+        outputs,
+        errors={"stats": subprocess.CalledProcessError(1, ["docker", "stats"], stderr="denied")},
+    )
+    adapter = DockerAdapter(_DUMMY_CONFIG, runner=runner)
+
+    facts_outcome = adapter.container_facts(_ctx())
+    assert facts_outcome.kind is OutcomeKind.SUCCESS
+    facts = facts_outcome.data
+    assert facts and len(facts) == 14
+
+    match = _support_match(facts)
+    outcome = adapter.service_stats([match], _ctx())
+
+    assert outcome.kind is OutcomeKind.PARTIAL
+    assert outcome.reason and "denied" in outcome.reason
+    assert outcome.failure_kind is FailureKind.UNKNOWN
+    assert outcome.failed_items and outcome.failed_items[0].failure_kind is FailureKind.UNKNOWN
+    rows = outcome.data
+    assert rows is not None and len(rows) == len(match.containers) == 6
+    assert {row.container for row in rows} == {fact.name for fact in match.containers}
+    for row in rows:
+        assert row.service.name == "support"
+        assert row.mem_usage is None
+        assert row.mem_limit is None
+        assert row.log_size is None
+        assert row.cpu_pct is None
+        assert row.disk is None
 
 
 def test_engine_info_reports_server_version() -> None:
     """``engine_info()``: доступный движок → ``available=True`` с версией сервера."""
-    status = DockerAdapter(runner=_prod_runner()).engine_info()
+    status = DockerAdapter(_DUMMY_CONFIG, runner=_prod_runner()).engine_info()
 
     assert status == DependencyStatus(name="docker", available=True, version="5.0.0", note=None)
 
@@ -1313,21 +1557,43 @@ def test_engine_info_reports_server_version() -> None:
 def test_engine_info_when_server_down() -> None:
     """``docker version`` без ``Server`` (демон мёртв) → ``available=False`` с причиной."""
     runner = FakeRunner({"version": '{"Client": {"Version": "5.0.0"}, "Server": null}'})
-    status = DockerAdapter(runner=runner).engine_info()
+    status = DockerAdapter(_DUMMY_CONFIG, runner=runner).engine_info()
 
     assert status.available is False
     assert status.version is None
     assert status.note
+    assert status.failure_kind is FailureKind.UNKNOWN
 
 
-def test_corrupt_docker_output_is_typed_refusal() -> None:
-    """Испорченный вывод docker — ``PlatformError(internal_error)``, не сырой ``ValueError``."""
-    adapter = DockerAdapter(runner=FakeRunner({"ps": "oops"}))
+def test_corrupt_docker_output_is_unavailable_outcome() -> None:
+    """Испорченный вывод docker → ``unavailable`` (не сырой ``ValueError``/traceback)."""
+    adapter = DockerAdapter(_DUMMY_CONFIG, runner=FakeRunner({"ps": "oops"}))
 
-    with pytest.raises(PlatformError) as excinfo:
-        adapter.container_facts()
+    outcome = adapter.container_facts(_ctx())
 
-    assert excinfo.value.code == "internal_error"
+    assert outcome.kind is OutcomeKind.UNAVAILABLE
+    assert outcome.data is None
+    assert outcome.failure_kind is FailureKind.UNKNOWN
+    assert outcome.reason and "разобрать" in outcome.reason
+
+
+def test_zero_remaining_context_skips_docker_io() -> None:
+    """Адаптер с нулевым остатком возвращает ``unavailable(timeout)`` без вызова subprocess."""
+    runner = FakeRunner({"ps": _fixture(PROD_PS)})
+    adapter = DockerAdapter(_DUMMY_CONFIG, runner=runner)
+    match = ServiceMatch(
+        service=ServiceRef(name="support", path=Path("services/public/support"), visibility=Visibility.PUBLIC),
+        containers=[],
+    )
+
+    facts_outcome = adapter.container_facts(_expired_ctx())
+    stats_outcome = adapter.service_stats([match], _expired_ctx())
+
+    for outcome in (facts_outcome, stats_outcome):
+        assert outcome.kind is OutcomeKind.UNAVAILABLE
+        assert outcome.failure_kind is FailureKind.TIMEOUT
+        assert outcome.reason == "deadline expired"
+    assert runner.calls == []
 
 
 def test_docker_parse_module_is_pure() -> None:
@@ -1443,30 +1709,34 @@ def _t6_tcp_target(host: str, port: int) -> ProbeTarget:
 def test_t6_probe_http_2xx_is_ok() -> None:
     """HTTP 2xx → ``ok`` без причины; ``path`` без ведущего слэша нормализуется."""
     with _t6_http_server(200) as (host, port):
-        assert ProbeAdapter().probe(_t6_http_target(host, port)).state is HealthState.OK
-        assert ProbeAdapter().probe(_t6_http_target(host, port, path="healthz")).state is HealthState.OK
+        ok = ProbeAdapter(_DUMMY_CONFIG).probe(_t6_http_target(host, port))
+        assert ok.state is HealthState.OK
+        assert ok.failure_kind is None
+        assert ProbeAdapter(_DUMMY_CONFIG).probe(_t6_http_target(host, port, path="healthz")).state is HealthState.OK
 
 
 def test_t6_probe_http_5xx_is_failing() -> None:
     """HTTP не-2xx → ``failing`` с причиной-кодом (правило §4.3 п.4)."""
     with _t6_http_server(503) as (host, port):
-        result = ProbeAdapter().probe(_t6_http_target(host, port))
+        result = ProbeAdapter(_DUMMY_CONFIG).probe(_t6_http_target(host, port))
 
     assert result.state is HealthState.FAILING
     assert result.reason == "HTTP 503"
+    assert result.failure_kind is FailureKind.HTTP_NON_2XX
 
 
 def test_t6_probe_http_refused_is_failing() -> None:
     """Отказ соединения (closed loopback-порт) → ``failing`` с причиной ``connection refused``."""
-    result = ProbeAdapter().probe(_t6_http_target("127.0.0.1", _t6_closed_port()))
+    result = ProbeAdapter(_DUMMY_CONFIG).probe(_t6_http_target("127.0.0.1", _t6_closed_port()))
 
     assert result.state is HealthState.FAILING
     assert result.reason == "connection refused"
+    assert result.failure_kind is FailureKind.TRANSPORT_UNREACHABLE
 
 
 def test_t6_probe_http_timeout_is_failing_and_respects_budget() -> None:
     """Молчащий сервер: проба не зависает — ``failing``/``timeout`` в пределах бюджета."""
-    adapter = ProbeAdapter(timeout_s=0.2)
+    adapter = ProbeAdapter(_DUMMY_CONFIG, timeout_s=0.2)
     with _t6_hanging_http_server() as (host, port):
         started = time.monotonic()
         result = adapter.probe(_t6_http_target(host, port))
@@ -1474,80 +1744,132 @@ def test_t6_probe_http_timeout_is_failing_and_respects_budget() -> None:
 
     assert result.state is HealthState.FAILING
     assert result.reason == "timeout"
+    assert result.failure_kind is FailureKind.TIMEOUT
     assert elapsed < 1.0
 
 
 @pytest.mark.parametrize(
-    ("exc", "expected_reason"),
+    ("exc", "expected_reason", "expected_kind"),
     [
-        (ConnectionRefusedError(111, "Connection refused"), "connection refused"),
-        (TimeoutError("timed out"), "timeout"),
-        (OSError(113, "No route to host"), "connection error: No route to host"),
+        (ConnectionRefusedError(111, "Connection refused"), "connection refused", FailureKind.TRANSPORT_UNREACHABLE),
+        (TimeoutError("timed out"), "timeout", FailureKind.TIMEOUT),
+        (
+            OSError(113, "No route to host"),
+            "connection error: No route to host",
+            FailureKind.TRANSPORT_UNREACHABLE,
+        ),
     ],
     ids=["refused", "timeout", "unreachable"],
 )
-def test_t6_probe_http_transport_failures_map_to_failing(exc: BaseException, expected_reason: str) -> None:
-    """Отказ HTTP-транспорта → ``failing`` с причиной (код/отказ/timeout, §4.3 п.4)."""
-    result = ProbeAdapter(http_get=_t6_raiser(exc)).probe(_t6_http_target("172.20.0.2", 8080))
+def test_t6_probe_http_transport_failures_map_to_failing(
+    exc: BaseException, expected_reason: str, expected_kind: FailureKind
+) -> None:
+    """Отказ HTTP-транспорта → ``failing`` с причиной и ``failure_kind`` (код/отказ/timeout, §4.3 п.4)."""
+    result = ProbeAdapter(_DUMMY_CONFIG, http_get=_t6_raiser(exc)).probe(_t6_http_target("172.20.0.2", 8080))
 
     assert result.state is HealthState.FAILING
     assert result.reason == expected_reason
+    assert result.failure_kind is expected_kind
 
 
 def test_t6_probe_http_without_endpoint_is_not_configured() -> None:
     """HTTP-цель без ``path`` (``health.endpoint`` не задан) → ``not_configured``, пробы нет."""
-    adapter = ProbeAdapter(http_get=_t6_raiser(AssertionError("транспорт не должен вызываться")))
+    adapter = ProbeAdapter(_DUMMY_CONFIG, http_get=_t6_raiser(AssertionError("транспорт не должен вызываться")))
     result = adapter.probe(_t6_http_target("127.0.0.1", 8080, path=None))
 
     assert result.state is HealthState.NOT_CONFIGURED
     assert result.reason == "health endpoint not configured"
+    assert result.failure_kind is FailureKind.NOT_CONFIGURED
 
 
 def test_t6_probe_tcp_success_is_not_applicable() -> None:
     """TCP-connect порт-сервиса прошёл → ``not_applicable`` (HTTP-роутинга нет, но порт жив)."""
     with _t6_tcp_listener() as (host, port):
-        result = ProbeAdapter().probe(_t6_tcp_target(host, port))
+        result = ProbeAdapter(_DUMMY_CONFIG).probe(_t6_tcp_target(host, port))
 
     assert result.state is HealthState.NOT_APPLICABLE
     assert result.reason is None
+    assert result.failure_kind is None
 
 
 def test_t6_probe_tcp_refused_is_failing() -> None:
     """TCP-connect к закрытому порту → ``failing`` (правило §4.3 п.5)."""
-    result = ProbeAdapter().probe(_t6_tcp_target("127.0.0.1", _t6_closed_port()))
+    result = ProbeAdapter(_DUMMY_CONFIG).probe(_t6_tcp_target("127.0.0.1", _t6_closed_port()))
 
     assert result.state is HealthState.FAILING
     assert result.reason == "connection refused"
+    assert result.failure_kind is FailureKind.TRANSPORT_UNREACHABLE
 
 
 @pytest.mark.parametrize(
-    ("exc", "expected_reason"),
+    ("exc", "expected_reason", "expected_kind"),
     [
-        (TimeoutError("timed out"), "timeout"),
-        (OSError(101, "Network is unreachable"), "connection error: Network is unreachable"),
+        (TimeoutError("timed out"), "timeout", FailureKind.TIMEOUT),
+        (
+            OSError(101, "Network is unreachable"),
+            "connection error: Network is unreachable",
+            FailureKind.TRANSPORT_UNREACHABLE,
+        ),
     ],
     ids=["timeout", "unreachable"],
 )
-def test_t6_probe_tcp_transport_failures_map_to_failing(exc: BaseException, expected_reason: str) -> None:
-    """Отказ TCP-транспорта → ``failing`` с причиной (§4.3 п.5)."""
-    result = ProbeAdapter(tcp_connect=_t6_raiser(exc)).probe(_t6_tcp_target("172.20.0.2", 5432))
+def test_t6_probe_tcp_transport_failures_map_to_failing(
+    exc: BaseException, expected_reason: str, expected_kind: FailureKind
+) -> None:
+    """Отказ TCP-транспорта → ``failing`` с причиной и ``failure_kind`` (§4.3 п.5)."""
+    result = ProbeAdapter(_DUMMY_CONFIG, tcp_connect=_t6_raiser(exc)).probe(_t6_tcp_target("172.20.0.2", 5432))
 
     assert result.state is HealthState.FAILING
     assert result.reason == expected_reason
+    assert result.failure_kind is expected_kind
 
 
 def test_t6_probe_unexpected_transport_error_is_unknown_with_reason() -> None:
     """Неожиданный сбой транспорта → ``unknown`` с причиной (unknown всегда с причиной, §5.2)."""
-    result = ProbeAdapter(http_get=_t6_raiser(ValueError("boom"))).probe(_t6_http_target("127.0.0.1", 1))
+    result = ProbeAdapter(_DUMMY_CONFIG, http_get=_t6_raiser(ValueError("boom"))).probe(_t6_http_target("127.0.0.1", 1))
 
     assert result.state is HealthState.UNKNOWN
     assert result.reason == "probe error: ValueError"
+    assert result.failure_kind is FailureKind.UNKNOWN
+
+
+def test_t6_probe_zero_remaining_context_skips_io() -> None:
+    """Истёкший ``ExecutionContext`` → ``failing``/``timeout`` без вызова сетевой границы."""
+    called: list[object] = []
+
+    def _raise(*args: object) -> None:
+        called.append(args)
+        raise AssertionError("I/O при нулевом остатке недопустимо")
+
+    result = ProbeAdapter(_DUMMY_CONFIG, http_get=_raise).probe(
+        _t6_http_target("172.20.0.2", 8080),
+        _expired_ctx(),
+    )
+
+    assert called == []
+    assert result.state is HealthState.FAILING
+    assert result.failure_kind is FailureKind.TIMEOUT
+    assert result.reason == "deadline expired"
+
+
+def test_t6_probe_uses_remaining_context_as_timeout() -> None:
+    """Эффективный timeout пробы — ``min(потолок, ctx.remaining())``."""
+    adapter = ProbeAdapter(_DUMMY_CONFIG, timeout_s=5.0)
+    exec_ctx = ExecutionContext(deadline=Deadline.after(0.15))
+    with _t6_hanging_http_server() as (host, port):
+        started = time.monotonic()
+        result = adapter.probe(_t6_http_target(host, port), exec_ctx)
+        elapsed = time.monotonic() - started
+
+    assert result.state is HealthState.FAILING
+    assert result.failure_kind is FailureKind.TIMEOUT
+    assert elapsed < 1.5
 
 
 def test_t6_probe_result_always_carries_provenance() -> None:
     """Любой результат несёт ``source=direct_probe``, timezone-aware ``observed_at`` и ``stale=false``."""
     with _t6_http_server(200) as (host, port):
-        result = ProbeAdapter().probe(_t6_http_target(host, port))
+        result = ProbeAdapter(_DUMMY_CONFIG).probe(_t6_http_target(host, port))
 
     assert result.source is ObservationSource.DIRECT_PROBE
     assert result.stale is False
@@ -1561,8 +1883,10 @@ def test_t6_fallback_to_loopback_published_port_when_primary_ip_unreachable() ->
     """
     with _t6_http_server(200) as (host, port):
         primary = _t6_http_target("172.20.0.2", 8080)
-        primary_result = ProbeAdapter(http_get=_t6_raiser(OSError(113, "No route to host"))).probe(primary)
-        fallback_result = ProbeAdapter().probe(_t6_http_target(host, port))
+        primary_result = ProbeAdapter(_DUMMY_CONFIG, http_get=_t6_raiser(OSError(113, "No route to host"))).probe(
+            primary
+        )
+        fallback_result = ProbeAdapter(_DUMMY_CONFIG).probe(_t6_http_target(host, port))
 
     assert host == "127.0.0.1"
     assert primary_result.state is HealthState.FAILING
@@ -1572,7 +1896,7 @@ def test_t6_fallback_to_loopback_published_port_when_primary_ip_unreachable() ->
 def test_t6_probe_is_read_only_and_carries_no_master_history() -> None:
     """Прямая проба не несёт историю Master (обогащение — T7): ``history`` всегда ``None``."""
     with _t6_http_server(200) as (host, port):
-        result = ProbeAdapter().probe(_t6_http_target(host, port))
+        result = ProbeAdapter(_DUMMY_CONFIG).probe(_t6_http_target(host, port))
 
     assert isinstance(result, HealthResult)
     assert result.history is None
@@ -1642,6 +1966,8 @@ def test_t7_info_reports_version_and_api_compatibility() -> None:
     assert info.api_version == "1.3.0"
     assert info.compatible is True
     assert info.note is None
+    assert info.http_status == 200
+    assert info.failure_kind is None
     assert len(http.calls) == 1
 
 
@@ -1681,30 +2007,45 @@ def test_t7_info_malformed_json_body_degrades_without_raising() -> None:
 
 
 @pytest.mark.parametrize(
-    "error",
+    ("error", "expected_kind"),
     [
-        requests.ConnectionError("connection refused"),
-        requests.Timeout("timed out"),
-        requests.exceptions.ConnectTimeout("connect timed out"),
+        (requests.ConnectionError("connection refused"), FailureKind.TRANSPORT_UNREACHABLE),
+        (requests.Timeout("timed out"), FailureKind.TIMEOUT),
+        (requests.exceptions.ConnectTimeout("connect timed out"), FailureKind.TIMEOUT),
     ],
     ids=["refused", "timeout", "connect-timeout"],
 )
-def test_t7_info_network_failure_typed_degradation(error: BaseException) -> None:
-    """Сеть/DNS/таймаут → ``MasterInfo(available=False, note=…)``, без traceback и без токена."""
+def test_t7_info_network_failure_typed_degradation(error: BaseException, expected_kind: FailureKind) -> None:
+    """Сеть/DNS/таймаут → ``MasterInfo(available=False, note=…)`` + ``failure_kind``, без traceback/токена."""
     info = _t7_adapter(error=error).info()
 
     assert info.available is False
     assert info.note
+    assert info.http_status is None
+    assert info.failure_kind is expected_kind
     assert _T7_TOKEN not in info.note
 
 
 def test_t7_info_http_error_is_degraded() -> None:
-    """HTTP 5xx от Master → ``available=False`` с кодом в причине."""
+    """HTTP 5xx от Master → ``available=False`` с кодом в причине и ``http_status``/``failure_kind``."""
     http = T7FakeHTTP({"/healthz": T7FakeResponse(503, {"status": "fail"})})
     info = MasterAdapter(_t7_config(), http_get=http).info()
 
     assert info.available is False
     assert "503" in (info.note or "")
+    assert info.http_status == 503
+    assert info.failure_kind is FailureKind.HTTP_NON_2XX
+
+
+def test_t7_info_expired_context_skips_http_and_reports_timeout() -> None:
+    """Нулевой остаток ``ExecutionContext`` → ``info`` не делает HTTP-вызовов."""
+    http = T7FakeHTTP({"/healthz": T7FakeResponse(200, {"status": "ok"})})
+    info = MasterAdapter(_t7_config(), http_get=http).info(_expired_ctx())
+
+    assert http.calls == []
+    assert info.available is False
+    assert info.http_status is None
+    assert info.failure_kind is FailureKind.TIMEOUT
 
 
 def test_t7_info_makes_single_attempt_without_retries() -> None:
@@ -1715,23 +2056,33 @@ def test_t7_info_makes_single_attempt_without_retries() -> None:
     assert len(http.calls) == 1
 
 
-def test_t7_health_snapshot_404_returns_none() -> None:
-    """Роут обогащения отсутствует (404) → ``None``, не ошибка команды (§11.6.4)."""
+def test_t7_health_snapshot_404_is_unavailable_with_reason() -> None:
+    """Роут обогащения отсутствует (404) → ``unavailable`` с reason «404», не ошибка команды."""
     http = T7FakeHTTP({"/api/health/snapshot": T7FakeResponse(404, {"detail": "not found"})})
 
-    assert MasterAdapter(_t7_config(), http_get=http).health_snapshot() is None
+    outcome = MasterAdapter(_t7_config(), http_get=http).health_snapshot()
+
+    assert outcome.kind is OutcomeKind.UNAVAILABLE
+    assert outcome.data is None
+    assert outcome.reason and "404" in outcome.reason
+    assert outcome.failure_kind is FailureKind.HTTP_NON_2XX
 
 
 @pytest.mark.parametrize("status", [500, 401, 403])
-def test_t7_health_snapshot_error_status_returns_none(status: int) -> None:
-    """Прочие HTTP-ошибки обогащения → ``None`` (без исключения)."""
+def test_t7_health_snapshot_error_status_is_unavailable(status: int) -> None:
+    """Прочие HTTP-ошибки обогащения → ``unavailable`` с кодом и ``http_non_2xx``."""
     http = T7FakeHTTP({"/api/health/snapshot": T7FakeResponse(status, {"detail": "err"})})
 
-    assert MasterAdapter(_t7_config(), http_get=http).health_snapshot() is None
+    outcome = MasterAdapter(_t7_config(), http_get=http).health_snapshot()
+
+    assert outcome.kind is OutcomeKind.UNAVAILABLE
+    assert outcome.data is None
+    assert outcome.reason and str(status) in outcome.reason
+    assert outcome.failure_kind is FailureKind.HTTP_NON_2XX
 
 
 def test_t7_health_snapshot_parses_enrichment() -> None:
-    """Успешный снапшот: state/history/observed_at/probe_match → ``HealthSnapshot``."""
+    """Успешный снапшот: state/history/observed_at/probe_match → ``SourceOutcome.success``."""
     from apps_platform.core.models import HealthSnapshot, HealthState
 
     payload = {
@@ -1741,8 +2092,10 @@ def test_t7_health_snapshot_parses_enrichment() -> None:
         "probe_match": False,
     }
     http = T7FakeHTTP({"/api/health/snapshot": T7FakeResponse(200, payload)})
-    snapshot = MasterAdapter(_t7_config(), http_get=http).health_snapshot()
+    outcome = MasterAdapter(_t7_config(), http_get=http).health_snapshot()
 
+    assert outcome.kind is OutcomeKind.SUCCESS
+    snapshot = outcome.data
     assert isinstance(snapshot, HealthSnapshot)
     assert snapshot.state is HealthState.FAILING
     assert snapshot.history == "падает 12 мин"
@@ -1750,18 +2103,47 @@ def test_t7_health_snapshot_parses_enrichment() -> None:
     assert snapshot.probe_match is False
 
 
-def test_t7_health_snapshot_empty_payload_returns_none() -> None:
-    """Пустой объект без известных полей → ``None`` (истории без источника нет, §5.8)."""
+def test_t7_health_snapshot_empty_payload_is_empty_outcome() -> None:
+    """Пустой объект без известных полей → ``empty`` (истории без источника нет, §5.8)."""
     http = T7FakeHTTP({"/api/health/snapshot": T7FakeResponse(200, {})})
 
-    assert MasterAdapter(_t7_config(), http_get=http).health_snapshot() is None
+    outcome = MasterAdapter(_t7_config(), http_get=http).health_snapshot()
+
+    assert outcome.kind is OutcomeKind.EMPTY
+    assert outcome.data is None
+    assert outcome.reason
 
 
-def test_t7_health_snapshot_network_failure_returns_none() -> None:
-    """Сетевая ошибка обогащения → ``None`` (деградация, не исключение)."""
-    adapter = _t7_adapter(error=requests.ConnectionError("refused"))
+@pytest.mark.parametrize(
+    ("error", "expected_kind"),
+    [
+        (requests.ConnectionError("refused"), FailureKind.TRANSPORT_UNREACHABLE),
+        (requests.Timeout("timed out"), FailureKind.TIMEOUT),
+    ],
+    ids=["transport", "timeout"],
+)
+def test_t7_health_snapshot_network_failure_is_unavailable(error: BaseException, expected_kind: FailureKind) -> None:
+    """Сетевая ошибка обогащения → ``unavailable`` с transport/timeout failure_kind."""
+    adapter = _t7_adapter(error=error)
 
-    assert adapter.health_snapshot() is None
+    outcome = adapter.health_snapshot()
+
+    assert outcome.kind is OutcomeKind.UNAVAILABLE
+    assert outcome.data is None
+    assert outcome.reason
+    assert outcome.failure_kind is expected_kind
+
+
+def test_t7_health_snapshot_expired_context_skips_http() -> None:
+    """Нулевой остаток ``ExecutionContext`` → ``unavailable(timeout)`` без HTTP-вызовов."""
+    http = T7FakeHTTP({"/api/health/snapshot": T7FakeResponse(200, {"history": "x"})})
+
+    outcome = MasterAdapter(_t7_config(), http_get=http).health_snapshot(_expired_ctx())
+
+    assert http.calls == []
+    assert outcome.kind is OutcomeKind.UNAVAILABLE
+    assert outcome.failure_kind is FailureKind.TIMEOUT
+    assert outcome.reason == "Master недоступен: deadline expired."
 
 
 def test_t7_last_backups_picks_latest_snapshot_per_service() -> None:
@@ -1795,8 +2177,11 @@ def test_t7_last_backups_picks_latest_snapshot_per_service() -> None:
         ),
         "/api/backups/imap-proxy": T7FakeResponse(200, []),
     }
-    rows = MasterAdapter(_t7_config(), http_get=T7FakeHTTP(routes)).last_backups()
+    outcome = MasterAdapter(_t7_config(), http_get=T7FakeHTTP(routes)).last_backups()
 
+    assert outcome.kind is OutcomeKind.SUCCESS
+    rows = outcome.data
+    assert rows is not None
     assert [row.service.name for row in rows] == ["support"]
     row = rows[0]
     assert isinstance(row, BackupRow)
@@ -1807,15 +2192,20 @@ def test_t7_last_backups_picks_latest_snapshot_per_service() -> None:
     assert row.service.visibility is Visibility.PUBLIC
 
 
-def test_t7_last_backups_unavailable_returns_empty() -> None:
-    """Недоступный Master → ``[]`` (секция backups станет unavailable у use case)."""
+def test_t7_last_backups_unavailable_is_unavailable_outcome() -> None:
+    """Недоступный Master → ``unavailable`` (секция backups станет unavailable у use case)."""
     adapter = _t7_adapter(error=requests.ConnectionError("refused"))
 
-    assert adapter.last_backups() == []
+    outcome = adapter.last_backups()
+
+    assert outcome.kind is OutcomeKind.UNAVAILABLE
+    assert outcome.data is None
+    assert outcome.reason
+    assert outcome.failure_kind is FailureKind.TRANSPORT_UNREACHABLE
 
 
-def test_t7_last_backups_skips_service_whose_call_fails() -> None:
-    """Отказ по одному сервису (404) не роняет остальные строки — частичная деградация."""
+def test_t7_last_backups_per_service_failure_is_partial_with_failed_items() -> None:
+    """Отказ по одному сервису (404) → ``partial`` с ``failed_items`` и успешными ``data`` (X10)."""
     routes = {
         "/api/services": T7FakeResponse(
             200,
@@ -1829,16 +2219,76 @@ def test_t7_last_backups_skips_service_whose_call_fails() -> None:
             [{"snapshot_id": "k1", "service_name": "good", "created_at": "2026-10-06T00:00:00Z", "size_bytes": 5}],
         ),
     }
-    rows = MasterAdapter(_t7_config(), http_get=T7FakeHTTP(routes)).last_backups()
+    outcome = MasterAdapter(_t7_config(), http_get=T7FakeHTTP(routes)).last_backups()
 
-    assert [row.service.name for row in rows] == ["good"]
+    assert outcome.kind is OutcomeKind.PARTIAL
+    assert outcome.data is not None
+    assert [row.service.name for row in outcome.data] == ["good"]
+    assert outcome.failed_items == (
+        FailedItem(item_id="gone", reason="HTTP 404", failure_kind=FailureKind.HTTP_NON_2XX),
+    )
+    assert outcome.failure_kind is FailureKind.HTTP_NON_2XX
+    assert outcome.reason and "gone" in outcome.reason
 
 
-def test_t7_last_backups_unparseable_services_returns_empty() -> None:
-    """Ответ ``/api/services`` не список → ``[]`` (испорченный ответ не маскируется)."""
+def test_t7_last_backups_unparseable_services_is_unavailable() -> None:
+    """Ответ ``/api/services`` не список → ``unavailable`` (испорченный ответ не маскируется)."""
     http = T7FakeHTTP({"/api/services": T7FakeResponse(200, {"detail": "nope"})})
 
-    assert MasterAdapter(_t7_config(), http_get=http).last_backups() == []
+    outcome = MasterAdapter(_t7_config(), http_get=http).last_backups()
+
+    assert outcome.kind is OutcomeKind.UNAVAILABLE
+    assert outcome.data is None
+    assert outcome.failure_kind is FailureKind.UNKNOWN
+
+
+def test_t7_last_backups_empty_services_list_is_empty_outcome() -> None:
+    """Пустой список сервисов → успешный ``empty`` (не unavailable)."""
+    http = T7FakeHTTP({"/api/services": T7FakeResponse(200, [])})
+
+    outcome = MasterAdapter(_t7_config(), http_get=http).last_backups()
+
+    assert outcome.kind is OutcomeKind.EMPTY
+    assert outcome.data == []
+
+
+def test_t7_last_backups_expired_context_skips_http() -> None:
+    """Нулевой остаток ``ExecutionContext`` → ``unavailable(timeout)`` без HTTP-вызовов."""
+    http = T7FakeHTTP({"/api/services": T7FakeResponse(200, [])})
+
+    outcome = MasterAdapter(_t7_config(), http_get=http).last_backups(_expired_ctx())
+
+    assert http.calls == []
+    assert outcome.kind is OutcomeKind.UNAVAILABLE
+    assert outcome.failure_kind is FailureKind.TIMEOUT
+
+
+def test_t7_last_backups_context_expiry_between_services_is_partial() -> None:
+    """Истечение бюджета в per-service цикле прекращает новые запросы (partial с данными)."""
+    exec_ctx = ExecutionContext(deadline=Deadline.after(5.0))
+
+    class _CancelAfterServices(T7FakeHTTP):
+        def __call__(self, url: str, **kwargs: object) -> T7FakeResponse:
+            response = super().__call__(url, **kwargs)
+            if url.endswith("/api/services"):
+                exec_ctx.cancel_event.set()
+            return response
+
+    routes = {
+        "/api/services": T7FakeResponse(
+            200,
+            [
+                {"name": "one", "visibility": "public", "version": "1.0", "status": "running"},
+                {"name": "two", "visibility": "public", "version": "1.0", "status": "running"},
+            ],
+        ),
+    }
+    http = _CancelAfterServices(routes)
+    outcome = MasterAdapter(_t7_config(), http_get=http).last_backups(exec_ctx)
+
+    assert outcome.kind is OutcomeKind.UNAVAILABLE
+    assert outcome.failure_kind is FailureKind.TIMEOUT
+    assert all(not url.endswith("/api/backups/one") for url, _ in http.calls)
 
 
 def test_t7_token_is_sent_but_never_leaks() -> None:
@@ -1902,21 +2352,16 @@ def test_t7_master_module_avoids_v1_and_aiohttp() -> None:
     assert not print_calls
 
 
-def test_t7_config_resolution_failure_degrades_without_raising(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Отказ резолвинга ``AppConfig`` (нет ops-конфига) → типизированная деградация, не traceback."""
-    from apps_platform.sources import master as master_source
-
-    def _boom() -> object:
-        raise PlatformError(code="config_not_found", message="нет конфига")
-
-    monkeypatch.setattr(master_source, "make_app_config", _boom)
-    adapter = master_source.MasterAdapter()
+def test_t7_master_adapter_uses_config_from_constructor() -> None:
+    """``MasterAdapter`` использует ``AppConfig`` из конструктора (без lazy-resolver)."""
+    config = _t7_config()
+    http = T7FakeHTTP({"/healthz": T7FakeResponse(200, {"status": "ok", "version": "1.0.0"})})
+    adapter = MasterAdapter(config, http_get=http)
 
     info = adapter.info()
-    assert info.available is False
-    assert info.note
-    assert adapter.health_snapshot() is None
-    assert adapter.last_backups() == []
+    assert info.available is True
+    assert info.version == "1.0.0"
+    assert http.calls[0][0] == "http://master.test:8001/healthz"
 
 
 # --- T5: CaddyReader — маршруты conf.d (core/caddy_parse + sources/caddy) --------------------
@@ -2079,9 +2524,12 @@ def test_t5_caddy_parse_module_is_pure() -> None:
 
 
 def test_t5_routes_reads_prod_slice_conf_d() -> None:
-    """Адаптер читает прод-срез conf.d: все маршруты файлов с domain/path/upstream (§5.1)."""
-    routes = CaddyAdapter(conf_d=_T5_CADDY_CONF_D).routes()
+    """Адаптер читает прод-срез conf.d: ``SourceOutcome.success`` с маршрутами (§5.1)."""
+    outcome = CaddyAdapter(_DUMMY_CONFIG, conf_d=_T5_CADDY_CONF_D).routes(_ctx())
 
+    assert outcome.kind is OutcomeKind.SUCCESS
+    routes = outcome.data
+    assert routes is not None
     assert _t5_keys(routes) == {
         ("apps.example.test", "", ""),
         ("apps.example.test", "/course-archive-explorer/*", "course-archive-explorer-frontend-1:8080"),
@@ -2096,7 +2544,9 @@ def test_t5_routes_reads_prod_slice_conf_d() -> None:
 
 def test_t5_routes_set_source_file_and_keep_cross_file_duplicates() -> None:
     """У каждого маршрута ``source_file`` — его ``.caddy``-файл; дубли между файлами сохраняются (T8)."""
-    routes = CaddyAdapter(conf_d=_T5_CADDY_CONF_D).routes()
+    outcome = CaddyAdapter(_DUMMY_CONFIG, conf_d=_T5_CADDY_CONF_D).routes()
+    routes = outcome.data
+    assert routes is not None
 
     assert [route.source_file.name for route in routes] == [
         "_subfolder_apps.example.test.caddy",
@@ -2113,51 +2563,100 @@ def test_t5_routes_set_source_file_and_keep_cross_file_duplicates() -> None:
     assert {route.source_file.name for route in roots} == {"_subfolder_apps.example.test.caddy", "sentry.caddy"}
 
 
-def test_t5_routes_missing_conf_d_returns_empty() -> None:
-    """Отсутствие каталога conf.d → пустой список (причина Observation — на уровне use case)."""
-    assert CaddyAdapter(conf_d=Path("нет-такого-каталога")).routes() == []
+def test_t5_routes_missing_conf_d_is_unavailable() -> None:
+    """H8/X13: отсутствующий conf.d → ``unavailable`` (failure_kind=unknown, reason с путём)."""
+    outcome = CaddyAdapter(_DUMMY_CONFIG, conf_d=Path("нет-такого-каталога")).routes()
+
+    assert outcome.kind is OutcomeKind.UNAVAILABLE
+    assert outcome.data is None
+    assert outcome.failure_kind is FailureKind.UNKNOWN
+    assert outcome.reason and "conf.d" in outcome.reason
 
 
-def test_t5_routes_resolves_conf_d_from_ops_config(tmp_path: Path) -> None:
-    """Каталог резолвится по ops-конфигу: ``<root>/<core_path>/caddy/conf.d`` (дефолт ``_core``)."""
-    from apps_platform.config import make_app_config
+def test_t5_routes_empty_existing_conf_d_is_empty(tmp_path: Path) -> None:
+    """X13: существующий пустой conf.d → ``empty`` (успешный пустой результат)."""
+    conf_d = tmp_path / "conf.d"
+    conf_d.mkdir()
+    outcome = CaddyAdapter(_DUMMY_CONFIG, conf_d=conf_d).routes()
 
+    assert outcome.kind is OutcomeKind.EMPTY
+    assert outcome.data == []
+
+
+def test_t5_routes_unreadable_conf_d_is_unavailable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Нечитаемый срок conf.d (OSError на glob) → ``unavailable`` (unknown)."""
+    conf_d = tmp_path / "conf.d"
+    conf_d.mkdir()
+
+    def _fake_glob(self: Path, pattern: str) -> object:
+        if self == conf_d:
+            raise PermissionError("нет доступа")
+        raise AssertionError("неожиданный glob")
+
+    monkeypatch.setattr(Path, "glob", _fake_glob)
+    outcome = CaddyAdapter(_DUMMY_CONFIG, conf_d=conf_d).routes()
+
+    assert outcome.kind is OutcomeKind.UNAVAILABLE
+    assert outcome.failure_kind is FailureKind.UNKNOWN
+    assert outcome.reason and "conf.d" in outcome.reason
+
+
+def test_t5_routes_zero_remaining_context_skips_fs_io(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Нулевой остаток ``ExecutionContext`` → ``unavailable(timeout)`` без чтения conf.d."""
+    conf_d = tmp_path / "conf.d"
+    conf_d.mkdir()
+    (conf_d / "api.caddy").write_text(_T5_API_SITE, encoding="utf-8")
+
+    def _forbidden_read(self: Path, *args: object, **kwargs: object) -> str:
+        raise AssertionError("I/O при нулевом остатке недопустимо")
+
+    monkeypatch.setattr(Path, "read_text", _forbidden_read)
+    outcome = CaddyAdapter(_DUMMY_CONFIG, conf_d=conf_d).routes(_expired_ctx())
+
+    assert outcome.kind is OutcomeKind.UNAVAILABLE
+    assert outcome.failure_kind is FailureKind.TIMEOUT
+    assert outcome.reason == "deadline expired"
+
+
+def test_t5_routes_resolves_conf_d_from_app_config(tmp_path: Path) -> None:
+    """Каталог резолвится в ``AppConfig.caddy_conf_d``: ``<root>/<core_path>/caddy/conf.d``."""
     conf_d = tmp_path / "_core" / "caddy" / "conf.d"
     conf_d.mkdir(parents=True)
     (conf_d / "api.caddy").write_text(_T5_API_SITE, encoding="utf-8")
 
-    adapter = CaddyAdapter(config=make_app_config(root=tmp_path, ops_config={"core_path": "_core"}))
+    config = make_app_config(root=tmp_path, ops_config={"core_path": "_core"}, user_prefs=UserPrefs())
+    adapter = CaddyAdapter(config)
 
-    assert _t5_keys(adapter.routes()) == {("api.example.test", "", "api-web:8000")}
+    assert config.caddy_conf_d == conf_d
+    outcome = adapter.routes()
+    assert outcome.data is not None
+    assert _t5_keys(outcome.data) == {("api.example.test", "", "api-web:8000")}
 
 
 def test_t5_routes_respects_core_path_override(tmp_path: Path) -> None:
-    """``core_path`` из ops-конфига переносит каталог caddy (не только дефолтный ``_core``)."""
-    from apps_platform.config import make_app_config
-
+    """``core_path`` из ops-конфига переносит ``AppConfig.caddy_conf_d`` (не только ``_core``)."""
     conf_d = tmp_path / "corex" / "caddy" / "conf.d"
     conf_d.mkdir(parents=True)
     (conf_d / "api.caddy").write_text(_T5_API_SITE, encoding="utf-8")
 
-    adapter = CaddyAdapter(config=make_app_config(root=tmp_path, ops_config={"core_path": "corex"}))
+    config = make_app_config(root=tmp_path, ops_config={"core_path": "corex"}, user_prefs=UserPrefs())
+    adapter = CaddyAdapter(config)
 
-    assert _t5_keys(adapter.routes()) == {("api.example.test", "", "api-web:8000")}
-
-
-def test_t5_routes_config_failure_degrades_to_empty(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Отказ резолвинга ``AppConfig`` (нет ops-конфига) → пустой список, не traceback (матрица §11.2)."""
-    from apps_platform.sources import caddy as caddy_source
-
-    def _boom() -> object:
-        raise PlatformError(code="config_not_found", message="нет конфига")
-
-    monkeypatch.setattr(caddy_source, "make_app_config", _boom)
-
-    assert CaddyAdapter().routes() == []
+    assert config.caddy_conf_d == conf_d
+    outcome = adapter.routes()
+    assert outcome.data is not None
+    assert _t5_keys(outcome.data) == {("api.example.test", "", "api-web:8000")}
 
 
-def test_t5_routes_skips_unreadable_file(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Нечитаемый файл пропускается (как в v1) — маршруты остальных файлов не теряются."""
+def test_t5_routes_missing_config_path_in_appconfig_is_unavailable(tmp_path: Path) -> None:
+    """Отсутствующий ``caddy_conf_d`` из ``AppConfig`` → ``unavailable``, не traceback (матрица §11.2)."""
+    outcome = CaddyAdapter(_config(tmp_path)).routes()
+    assert outcome.kind is OutcomeKind.UNAVAILABLE
+    assert outcome.failure_kind is FailureKind.UNKNOWN
+
+
+def test_t5_routes_unreadable_file_is_partial(monkeypatch: pytest.MonkeyPatch) -> None:
+    """H8: нечитаемый отдельный файл при читаемом каталоге → ``partial`` с ``failed_items``."""
     real_read_text = Path.read_text
 
     def _fake_read_text(self: Path, *args: object, **kwargs: object) -> str:
@@ -2167,11 +2666,14 @@ def test_t5_routes_skips_unreadable_file(monkeypatch: pytest.MonkeyPatch) -> Non
 
     monkeypatch.setattr(Path, "read_text", _fake_read_text)
 
-    routes = CaddyAdapter(conf_d=_T5_CADDY_CONF_D).routes()
-    names = {route.source_file.name for route in routes}
-
+    outcome = CaddyAdapter(_DUMMY_CONFIG, conf_d=_T5_CADDY_CONF_D).routes()
+    assert outcome.kind is OutcomeKind.PARTIAL
+    assert outcome.data is not None
+    names = {route.source_file.name for route in outcome.data}
     assert "sentry.caddy" not in names
     assert "support.caddy" in names
+    assert [item.item_id for item in outcome.failed_items] == ["sentry.caddy"]
+    assert outcome.reason and "sentry.caddy" in outcome.reason
 
 
 def test_t5_routes_ignores_non_caddy_and_inc_files(tmp_path: Path) -> None:
@@ -2182,6 +2684,131 @@ def test_t5_routes_ignores_non_caddy_and_inc_files(tmp_path: Path) -> None:
     (conf_d / "manual.caddy.inc").write_text("inc.example.test {\n}\n", encoding="utf-8")
     (conf_d / "notes.txt").write_text("мусор\n", encoding="utf-8")
 
-    routes = CaddyAdapter(conf_d=conf_d).routes()
+    outcome = CaddyAdapter(_DUMMY_CONFIG, conf_d=conf_d).routes()
 
-    assert _t5_keys(routes) == {("site.example.test", "", "web:80")}
+    assert outcome.data is not None
+    assert _t5_keys(outcome.data) == {("site.example.test", "", "web:80")}
+
+
+# --- T3.2/M7: канонический routing, env-placeholder, synthetic/origin ---------------
+
+
+def test_parse_manifest_accepts_canonical_auto_subdomain_and_legacy(tmp_path: Path) -> None:
+    """H7: CLI принимает type: auto_subdomain и legacy-форму; canonical — type auto_subdomain."""
+    canonical = parse_manifest(
+        {
+            "name": "auto-svc",
+            "visibility": "public",
+            "routing": [{"type": "auto_subdomain", "base_domain": "apps.example.test", "container_name": "auto-web"}],
+        }
+    )
+    assert canonical.routing[0].type is Routing.AUTO_SUBDOMAIN
+    assert canonical.routing[0].base_domain == "apps.example.test"
+
+    legacy = parse_manifest(
+        {
+            "name": "auto-svc",
+            "visibility": "public",
+            "routing": [{"auto_subdomain": True, "auto_subdomain_base": "legacy.example.test"}],
+        }
+    )
+    assert legacy.routing[0].type is Routing.AUTO_SUBDOMAIN
+    assert legacy.routing[0].base_domain == "legacy.example.test"
+
+
+def test_parse_manifest_unknown_type_with_legacy_flag_not_fatal(caplog) -> None:
+    """M2: type: future + auto_subdomain: true → warning+skip, манифест живёт."""
+    manifest = parse_manifest(
+        {
+            "name": "future-svc",
+            "visibility": "public",
+            "routing": [
+                {"type": "domain", "domain": "f.example.test", "container_name": "f-web"},
+                {"type": "future", "auto_subdomain": True, "base_domain": "apps.example.test"},
+            ],
+        }
+    )
+    assert [entry.type for entry in manifest.routing] == [Routing.DOMAIN]
+    assert any(diag.code == "manifest/unknown-route-type" for diag in manifest.diagnostics)
+
+
+def test_manifest_issues_distinguish_no_access_and_not_mapping(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """M7: no-access и not-mapping различаются detail при сохранении кода invalid-yaml."""
+    _write_service(tmp_path, "services/public/not-mapping", "- just\n- a list\n")
+    _write_service(tmp_path, "services/public/no-access", "name: no-access\nvisibility: public\n")
+    real_read_text = Path.read_text
+
+    def _fake_read_text(self: Path, *args: object, **kwargs: object) -> str:
+        if self.parent.name == "no-access":
+            raise PermissionError("нет доступа")
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", _fake_read_text)
+    discovery = FilesystemDiscovery(_config(tmp_path))
+    issues = {issue.ref.name: issue for issue in discovery.manifest_issues()}
+
+    assert issues["not-mapping"].code == ISSUE_INVALID_YAML
+    assert "not-mapping" in issues["not-mapping"].detail
+    assert issues["no-access"].code == ISSUE_INVALID_YAML
+    assert "no-access" in issues["no-access"].detail
+
+
+def test_env_placeholder_resolution_and_unresolved_hidden(tmp_path: Path) -> None:
+    """M7: ${VAR}/${VAR:-default} разрешается через env; неразрешённый → URL None + finding."""
+    _write_service(
+        tmp_path,
+        "services/public/envok",
+        "name: envok\nvisibility: public\nrouting:\n  - type: domain\n    domain: ${PUB_HOST}\n"
+        "    container_name: envok-web\n",
+    )
+    _write_service(
+        tmp_path,
+        "services/public/envdefault",
+        "name: envdefault\nvisibility: public\nrouting:\n  - type: domain\n"
+        "    domain: ${MISSING_HOST:-fallback.example.test}\n    container_name: envdefault-web\n",
+    )
+    _write_service(
+        tmp_path,
+        "services/public/envbad",
+        "name: envbad\nvisibility: public\nrouting:\n  - type: domain\n    domain: ${UNSET_HOST}\n"
+        "    container_name: envbad-web\n",
+    )
+    config = _config(tmp_path)
+    discovery = FilesystemDiscovery(config, env={"PUB_HOST": "pub.example.test"})
+
+    entries = {entry.name: entry for entry in discovery.catalog().entries}
+    assert entries["envok"].url == "https://pub.example.test"
+    assert entries["envdefault"].url == "https://fallback.example.test"
+    assert entries["envbad"].url is None
+    assert entries["envbad"].routing_label == NO_URL_LABEL
+    assert all("${" not in (entry.url or "") for entry in entries.values())
+    assert all("${" not in str(route.domain) for entry in entries.values() for route in entry.routes)
+
+    manifests = {ref.name: manifest for ref, manifest in discovery.list_manifests()}
+    assert "UNSET_HOST" in manifests["envbad"].unresolved_env
+    assert any(diag.code == "manifest/unresolved-env" for diag in manifests["envbad"].diagnostics)
+    assert all("${" not in diag.detail for diag in manifests["envbad"].diagnostics)
+
+
+def test_caddy_parse_origin_and_synthetic_site(tmp_path: Path) -> None:
+    """M7: CaddyRoute.origin/kind — synthetic site не считается proxy-маршрутом."""
+    from apps_platform.core import caddy_parse
+
+    generated = (
+        "# Generated: 2026-10-06 04:12:03\n"
+        "apps.example.test {\n"
+        "    handle /admin/* {\n        reverse_proxy http://master:8001\n    }\n"
+        '    handle {\n        respond "Service not found" 404\n    }\n'
+        "}\n"
+    )
+    routes = caddy_parse.parse_caddy_text(generated)
+    site = next(route for route in routes if route.path == "")
+    handle = next(route for route in routes if route.path == "/admin/*")
+    assert site.kind.value == "synthetic_site"
+    assert site.origin.value == "synthetic"
+    assert handle.kind.value == "proxy_route"
+    assert handle.origin.value == "generated"
+
+    manual = caddy_parse.parse_caddy_text("manual.example.test {\n    reverse_proxy http://web:80\n}\n")
+    assert manual[0].origin.value == "manual"
+    assert manual[0].kind.value == "proxy_route"

@@ -23,9 +23,8 @@
 Фикстуры — манифесты инвентаря Приложения F (F.3): все routing-типы +
 ``routing: none``; мусорные строки caddy (``https://tls``, ``@sentry``,
 ``localhost:8000``) в ``conf.d/`` — они не должны стать URL никогда (§11.6.3
-регрессии ¹⁻²). Discovery сканирует через делегаты ``legacy_cli`` — в тестах
-они подменяются патчем (как в ``test_sources``); порты info подменяются через
-``Ctx``/конструктор (принцип §10.6, без патчей внутренних имён).
+регрессии ¹⁻²). Discovery получает ``AppConfig`` с явными путями; порты info
+подменяются через ``Ctx``/конструктор (принцип §10.6, без патчей внутренних имён).
 """
 
 from __future__ import annotations
@@ -36,7 +35,6 @@ from pathlib import Path
 
 import pytest
 
-from apps_platform import legacy_cli
 from apps_platform.cli import Ctx, GlobalOpts, build_ctx
 from apps_platform.commands.platform_ops import (
     InfoUseCase,
@@ -56,11 +54,12 @@ from apps_platform.commands.service import (
     render_catalog_json,
     render_catalog_text,
 )
-from apps_platform.config import resolve_project_root_source
+from apps_platform.config import AppConfig, UserPrefs, resolve_project_root_source
 from apps_platform.core.errors import PlatformError
 from apps_platform.core.models import (
     DependencyStatus,
     EnvironmentFacts,
+    FailureKind,
     InfoReport,
     MasterInfo,
     ObservationSource,
@@ -69,6 +68,19 @@ from apps_platform.core.models import (
     Visibility,
 )
 from apps_platform.sources.filesystem import NO_HTTP_LABEL, FilesystemDiscovery
+
+
+def _config(root: Path) -> AppConfig:
+    """Тестовый ``AppConfig`` проекта с явными путями (без env ``SERVICES_ROOT``)."""
+    return AppConfig(
+        root=root,
+        ops_config={"core_path": "_core", "services_path": "services"},
+        master_url="http://localhost:8001",
+        ssl_verify=True,
+        api_token=None,
+        user_prefs=UserPrefs(),
+    )
+
 
 #: Мусорные строки caddy (регрессия ² §11.6.3): из них URL не вычисляются никогда.
 _CADDY_JUNK = """\
@@ -172,15 +184,9 @@ def _make_prod_project(root: Path) -> None:
 
 
 @pytest.fixture
-def prod_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """Корень tmp-проекта по фикстурам Прил. F; discovery ходит в этот корень."""
+def prod_project(tmp_path: Path) -> Path:
+    """Корень tmp-проекта по фикстурам Прил. F; discovery получает путь через ``AppConfig``."""
     _make_prod_project(tmp_path)
-    monkeypatch.setattr(legacy_cli, "get_project_root", lambda: tmp_path)
-    monkeypatch.setattr(
-        legacy_cli,
-        "get_config",
-        lambda: {"core_path": "_core", "services_path": "services"},
-    )
     return tmp_path
 
 
@@ -188,7 +194,7 @@ class TestListUseCase:
     """Офлайн-каталог (§4.7, §5.2): только ФС, URL-правило §4.4, фильтр VIS."""
 
     def test_catalog_matches_url_table_and_order(self, prod_project: Path) -> None:
-        result = ListServicesUseCase(FilesystemDiscovery(), root=prod_project).run()
+        result = ListServicesUseCase(FilesystemDiscovery(_config(prod_project)), root=prod_project).run()
 
         assert [entry.name for entry in result.entries] == PROD_ORDER
         entries = {entry.name: entry for entry in result.entries}
@@ -201,7 +207,7 @@ class TestListUseCase:
 
     def test_regressions_caddy_junk_and_imap_proxy(self, prod_project: Path) -> None:
         """Регрессии ²/⁴: мусор caddy не становится URL; imap-proxy — «URL нет»."""
-        result = ListServicesUseCase(FilesystemDiscovery(), root=prod_project).run()
+        result = ListServicesUseCase(FilesystemDiscovery(_config(prod_project)), root=prod_project).run()
 
         imap = next(entry for entry in result.entries if entry.name == "imap-proxy")
         assert imap.url is None
@@ -214,7 +220,7 @@ class TestListUseCase:
             assert "@sentry" not in rendered
 
     def test_visibility_filter(self, prod_project: Path) -> None:
-        use_case = ListServicesUseCase(FilesystemDiscovery(), root=prod_project)
+        use_case = ListServicesUseCase(FilesystemDiscovery(_config(prod_project)), root=prod_project)
 
         public = use_case.run(visibility=Visibility.PUBLIC)
         internal = use_case.run(visibility=Visibility.INTERNAL)
@@ -232,7 +238,7 @@ class TestListUseCase:
 
     def test_paths_are_relative_to_root(self, prod_project: Path) -> None:
         """JSON §7: ``path`` — относительно project root (``services/public/api``)."""
-        result = ListServicesUseCase(FilesystemDiscovery(), root=prod_project).run()
+        result = ListServicesUseCase(FilesystemDiscovery(_config(prod_project)), root=prod_project).run()
 
         entries = {entry.name: entry for entry in result.entries}
         assert entries["support"].path == Path("services/public/support")
@@ -240,34 +246,57 @@ class TestListUseCase:
         assert entries["caddy"].path == Path("_core/caddy")
 
     def test_without_root_paths_stay_absolute(self, prod_project: Path) -> None:
-        result = ListServicesUseCase(FilesystemDiscovery()).run()
+        result = ListServicesUseCase(FilesystemDiscovery(_config(prod_project))).run()
 
         support = next(entry for entry in result.entries if entry.name == "support")
         assert support.path.is_absolute()
 
-    def test_missing_config_raises_config_not_found(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """ФС для ``list`` обязательна (матрица §9): нет конфига → exit 3."""
+    def test_missing_ops_config_fails_in_composition_root(self, tmp_path: Path) -> None:
+        """Нет ops-конфига → ``config_not_found`` (exit 3) на сборке ``Ctx`` (composition root)."""
         empty = tmp_path / "empty"
         empty.mkdir()
-        monkeypatch.setattr(legacy_cli, "get_project_root", lambda: empty)
-        monkeypatch.setattr(legacy_cli, "get_config", _raise_config_not_found)
 
         with pytest.raises(PlatformError) as excinfo:
-            ListServicesUseCase(FilesystemDiscovery()).run()
+            build_ctx(GlobalOpts(project_dir=empty), system_config_paths=())
 
         assert excinfo.value.code == "config_not_found"
         assert excinfo.value.exit_code == 3
 
+    def test_env_placeholder_url_is_resolved_or_hidden(self, tmp_path: Path) -> None:
+        """M7: неразрешённый ${VAR} в домене не выводится сырым; URL None + label."""
+        _write_service(
+            tmp_path,
+            "services/public/envsvc",
+            "name: envsvc\nvisibility: public\nrouting:\n  - type: domain\n"
+            "    domain: ${UNRESOLVED_HOST}\n    container_name: envsvc-web\n",
+        )
+        discovery = FilesystemDiscovery(_config(tmp_path), env={})
+        catalog = ListServicesUseCase(discovery, root=tmp_path).run()
+        payload = catalog_to_json(catalog)
 
-def _raise_config_not_found() -> dict:
-    raise PlatformError(code="config_not_found", message="Конфиг не найден.", object="x")
+        entry = catalog.entries[0]
+        assert entry.url is None
+        assert entry.routing_label == "URL отсутствует"
+        assert "${" not in json.dumps(payload, ensure_ascii=False)
+        manifest = discovery.list_manifests()[0][1]
+        assert "UNRESOLVED_HOST" in manifest.unresolved_env
+
+    def test_env_placeholder_url_resolves_with_env(self, tmp_path: Path) -> None:
+        _write_service(
+            tmp_path,
+            "services/public/envsvc",
+            "name: envsvc\nvisibility: public\nrouting:\n  - type: auto_subdomain\n"
+            "    base_domain: apps.example.test\n    container_name: envsvc-web\n",
+        )
+        catalog = ListServicesUseCase(FilesystemDiscovery(_config(tmp_path), env={}), root=tmp_path).run()
+        assert catalog.entries[0].url == "https://envsvc.apps.example.test"
 
 
 class TestCatalogJsonSchema:
     """JSON-схема ``service list`` §7 tech spec (корень-объект, schema_version)."""
 
     def test_top_level_shape(self, prod_project: Path) -> None:
-        catalog = ListServicesUseCase(FilesystemDiscovery(), root=prod_project).run()
+        catalog = ListServicesUseCase(FilesystemDiscovery(_config(prod_project)), root=prod_project).run()
         payload = catalog_to_json(catalog)
 
         assert payload["schema_version"] == 1
@@ -276,7 +305,7 @@ class TestCatalogJsonSchema:
         assert [item["name"] for item in payload["services"]] == PROD_ORDER  # type: ignore[index]
 
     def test_domain_service_entry(self, prod_project: Path) -> None:
-        catalog = ListServicesUseCase(FilesystemDiscovery(), root=prod_project).run()
+        catalog = ListServicesUseCase(FilesystemDiscovery(_config(prod_project)), root=prod_project).run()
         payload = catalog_to_json(catalog)
         services = {item["name"]: item for item in payload["services"]}  # type: ignore[index]
         support = services["support"]
@@ -295,7 +324,7 @@ class TestCatalogJsonSchema:
         ]
 
     def test_subfolder_and_port_entries(self, prod_project: Path) -> None:
-        catalog = ListServicesUseCase(FilesystemDiscovery(), root=prod_project).run()
+        catalog = ListServicesUseCase(FilesystemDiscovery(_config(prod_project)), root=prod_project).run()
         payload = catalog_to_json(catalog)
         services = {item["name"]: item for item in payload["services"]}  # type: ignore[index]
 
@@ -308,7 +337,7 @@ class TestCatalogJsonSchema:
 
     def test_port_service_none_routing(self, prod_project: Path) -> None:
         """Регрессия ⁴: ``routing: none`` → ``routing: none`` и ``url: null`` (§7)."""
-        catalog = ListServicesUseCase(FilesystemDiscovery(), root=prod_project).run()
+        catalog = ListServicesUseCase(FilesystemDiscovery(_config(prod_project)), root=prod_project).run()
         payload = catalog_to_json(catalog)
         services = {item["name"]: item for item in payload["services"]}  # type: ignore[index]
         imap = services["imap-proxy"]
@@ -317,13 +346,11 @@ class TestCatalogJsonSchema:
         assert imap["url"] is None
         assert imap["routes"] == []
 
-    def test_forgotten_routing_field_omits_routing_key(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_forgotten_routing_field_omits_routing_key(self, tmp_path: Path) -> None:
         """Забытое поле ``routing`` ≠ ``none`` (§5.2): ``routing`` не выдумывается."""
         _write_service(tmp_path, "services/public/legacy", "name: legacy\nvisibility: public\n")
-        monkeypatch.setattr(legacy_cli, "get_project_root", lambda: tmp_path)
-        monkeypatch.setattr(legacy_cli, "get_config", lambda: {"core_path": "_core", "services_path": "services"})
 
-        catalog = ListServicesUseCase(FilesystemDiscovery(), root=tmp_path).run()
+        catalog = ListServicesUseCase(FilesystemDiscovery(_config(tmp_path)), root=tmp_path).run()
         payload = catalog_to_json(catalog)
         legacy = payload["services"][0]  # type: ignore[index]
 
@@ -332,7 +359,7 @@ class TestCatalogJsonSchema:
         assert legacy["url"] is None
 
     def test_render_json_is_single_object_in_stdout(self, prod_project: Path) -> None:
-        catalog = ListServicesUseCase(FilesystemDiscovery(), root=prod_project).run()
+        catalog = ListServicesUseCase(FilesystemDiscovery(_config(prod_project)), root=prod_project).run()
         out = render_catalog(catalog, fmt="json")
 
         assert out.stderr == ""
@@ -345,7 +372,7 @@ class TestCatalogTextRender:
     """Текст-таблица §8: имя, VIS, роутинг/URL (колонка §4.4); без цвета."""
 
     def test_table_lists_all_services_with_labels(self, prod_project: Path) -> None:
-        catalog = ListServicesUseCase(FilesystemDiscovery(), root=prod_project).run()
+        catalog = ListServicesUseCase(FilesystemDiscovery(_config(prod_project)), root=prod_project).run()
         out = render_catalog(catalog)
 
         assert out.stderr == ""
@@ -485,6 +512,9 @@ class TestInfoUseCase:
         assert paths.user_config == tmp_path / "xdg-config" / "platform" / "config.yml"
         assert paths.cache_dir == tmp_path / "xdg-cache" / "platform"
         assert paths.locks_dir == prod_project / ".platform-locks"
+        assert paths.services_root == prod_project / "services"
+        assert paths.core_root == prod_project / "_core"
+        assert paths.caddy_conf_d == prod_project / "_core" / "caddy" / "conf.d"
 
     def test_environment_facts(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("NO_COLOR", "1")
@@ -516,6 +546,18 @@ class TestInfoUseCase:
     def test_master_status_maps_master_info(self) -> None:
         status = master_status(MasterInfo(available=False, note="x"))
         assert status == DependencyStatus(name="master", available=False, note="x")
+
+    def test_master_status_maps_failure_kind_and_http_status(self) -> None:
+        status = master_status(
+            MasterInfo(
+                available=False,
+                note="Master недоступен: HTTP 503.",
+                failure_kind=FailureKind.HTTP_NON_2XX,
+                http_status=503,
+            )
+        )
+        assert status.failure_kind is FailureKind.HTTP_NON_2XX
+        assert status.http_status == 503
 
     def test_project_root_source_levels(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """Источник резолвинга корня (flag|env|marker|config|cwd) — §3.3."""
@@ -554,10 +596,10 @@ class _FakeDocker:
     def __init__(self, status: DependencyStatus) -> None:
         self._status = status
 
-    def container_facts(self) -> list[object]:
+    def container_facts(self, ctx: object = None) -> list[object]:
         return []
 
-    def service_stats(self, matches: list[object]) -> list[object]:
+    def service_stats(self, matches: list[object], ctx: object = None) -> list[object]:
         return []
 
     def engine_info(self) -> DependencyStatus:
@@ -570,13 +612,13 @@ class _FakeMaster:
     def __init__(self, info: MasterInfo) -> None:
         self._info = info
 
-    def info(self) -> MasterInfo:
+    def info(self, ctx: object = None) -> MasterInfo:
         return self._info
 
-    def health_snapshot(self) -> object:
+    def health_snapshot(self, ctx: object = None) -> object:
         return None
 
-    def last_backups(self) -> list[object]:
+    def last_backups(self, ctx: object = None) -> list[object]:
         return []
 
 
@@ -614,8 +656,24 @@ class TestInfoJsonSchema:
     def test_paths_keys(self, prod_project: Path) -> None:
         payload = info_to_json(self._report(prod_project))
 
-        assert set(payload["paths"]) == {"ops_config", "user_config", "cache_dir", "locks_dir"}  # type: ignore[arg-type]
+        assert set(payload["paths"]) == {  # type: ignore[arg-type]
+            "ops_config",
+            "user_config",
+            "cache_dir",
+            "locks_dir",
+            "services_root",
+            "core_root",
+            "caddy_conf_d",
+        }
         assert payload["paths"]["locks_dir"] == (prod_project / ".platform-locks").as_posix()  # type: ignore[index]
+        assert payload["paths"]["services_root"] == (prod_project / "services").as_posix()  # type: ignore[index]
+        assert payload["paths"]["core_root"] == (prod_project / "_core").as_posix()  # type: ignore[index]
+        assert (
+            payload["paths"]["caddy_conf_d"]
+            == (  # type: ignore[index]
+                prod_project / "_core" / "caddy" / "conf.d"
+            ).as_posix()
+        )
 
     def test_dependencies_shape(self, prod_project: Path) -> None:
         payload = info_to_json(self._report(prod_project))
@@ -624,10 +682,34 @@ class TestInfoJsonSchema:
         assert [item["name"] for item in deps] == ["docker", "caddy", "master"]  # type: ignore[index]
         docker, caddy, master = deps  # type: ignore[misc]
         assert docker == {"name": "docker", "version": "27.1.1", "available": True}
-        assert set(caddy) == {"name", "version", "available"}  # note отсутствует без причины (§5.8)
+        assert set(caddy) == {"name", "version", "available"}  # type: ignore[arg-type]
         assert caddy["version"] is None
         assert master["available"] is False
         assert master["note"] == "connection refused"
+
+    def test_dependency_failure_kind_and_http_status_additive(self, prod_project: Path) -> None:
+        report = InfoReport(
+            cli_version="1.0.0",
+            project_root=prod_project,
+            project_root_source=ProjectRootSource.FLAG,
+            dependencies=[
+                DependencyStatus(
+                    name="master",
+                    available=False,
+                    note="Master недоступен: HTTP 503.",
+                    failure_kind=FailureKind.HTTP_NON_2XX,
+                    http_status=503,
+                )
+            ],
+        )
+
+        payload = info_to_json(report)
+        dep = payload["dependencies"][0]  # type: ignore[index]
+        assert dep["failure_kind"] == "http_non_2xx"
+        assert dep["http_status"] == 503
+        out = render_info_text(report)
+        assert "http_non_2xx" in out.stdout
+        assert "Master недоступен: HTTP 503." in out.stdout
 
     def test_environment_keys(self, prod_project: Path) -> None:
         payload = info_to_json(self._report(prod_project))

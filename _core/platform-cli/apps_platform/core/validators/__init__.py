@@ -5,9 +5,10 @@
 модели ``Finding``: в JSON она подставляется рядом с ``check`` из этого реестра
 (§3.4, §7 tech spec P2).
 
-Таблица §3.4 дословно (14 уникальных check-id; ``manifest/routing`` имеет две
-строки-случая: поле отсутствует → warning, ``routing: none`` → note — реестр
-хранит уровень срабатывания warning, note эмитируется тем же check-id):
+Таблица §3.4 (14 базовых check-id + 8 расширений T3.2/M7 для полного
+manifest/routing-контракта; ``manifest/routing`` имеет две строки-случая:
+поле отсутствует → warning, ``routing: none`` → note — реестр хранит уровень
+срабатывания warning, note эмитируется тем же check-id):
 
 | check-id | Уровень | cost | in_problems |
 |---|---|---|---|
@@ -18,6 +19,14 @@
 | ``manifest/routing`` | warning | cheap | да |
 | ``manifest/routing-entry`` | error | cheap | да |
 | ``manifest/health-endpoint`` | warning | cheap | да |
+| ``manifest/invalid-name`` | error | cheap | да |
+| ``manifest/invalid-visibility`` | error | cheap | да |
+| ``manifest/unknown-route-type`` | warning | cheap | да |
+| ``manifest/legacy-auto-subdomain-false`` | warning | cheap | да |
+| ``manifest/legacy-field-ignored`` | warning | cheap | да |
+| ``manifest/path-for-internal`` | error | cheap | да |
+| ``manifest/path-shadow`` | warning | cheap | да |
+| ``manifest/unresolved-env`` | warning | cheap | да |
 | ``runtime/running`` | error | cheap | да |
 | ``runtime/unhealthy`` | warning | cheap | нет (health/P5) |
 | ``network/external`` | error | cheap | нет |
@@ -83,6 +92,14 @@ CHECKS: Final[Mapping[str, CheckSpec]] = MappingProxyType(
         "manifest/routing": CheckSpec(FindingLevel.WARNING, Cost.CHEAP, True),
         "manifest/routing-entry": CheckSpec(FindingLevel.ERROR, Cost.CHEAP, True),
         "manifest/health-endpoint": CheckSpec(FindingLevel.WARNING, Cost.CHEAP, True),
+        "manifest/invalid-name": CheckSpec(FindingLevel.ERROR, Cost.CHEAP, True),
+        "manifest/invalid-visibility": CheckSpec(FindingLevel.ERROR, Cost.CHEAP, True),
+        "manifest/unknown-route-type": CheckSpec(FindingLevel.WARNING, Cost.CHEAP, True),
+        "manifest/legacy-auto-subdomain-false": CheckSpec(FindingLevel.WARNING, Cost.CHEAP, True),
+        "manifest/legacy-field-ignored": CheckSpec(FindingLevel.WARNING, Cost.CHEAP, True),
+        "manifest/path-for-internal": CheckSpec(FindingLevel.ERROR, Cost.CHEAP, True),
+        "manifest/path-shadow": CheckSpec(FindingLevel.WARNING, Cost.CHEAP, True),
+        "manifest/unresolved-env": CheckSpec(FindingLevel.WARNING, Cost.CHEAP, True),
         "runtime/running": CheckSpec(FindingLevel.ERROR, Cost.CHEAP, True),
         "runtime/unhealthy": CheckSpec(FindingLevel.WARNING, Cost.CHEAP, False),
         "network/external": CheckSpec(FindingLevel.ERROR, Cost.CHEAP, False),

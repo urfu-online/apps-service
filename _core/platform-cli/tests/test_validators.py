@@ -16,10 +16,13 @@ import pytest
 from apps_platform.core import validators
 from apps_platform.core.models import (
     CaddyRoute,
+    CaddyRouteKind,
+    CaddyRouteOrigin,
     ComposeFacts,
     ContainerFact,
     Finding,
     FindingLevel,
+    ManifestIssue,
     Routing,
     RoutingEntry,
     ServiceManifest,
@@ -44,6 +47,14 @@ EXPECTED_CHECKS: dict[str, tuple[FindingLevel, Cost, bool]] = {
     "manifest/routing": (FindingLevel.WARNING, Cost.CHEAP, True),
     "manifest/routing-entry": (FindingLevel.ERROR, Cost.CHEAP, True),
     "manifest/health-endpoint": (FindingLevel.WARNING, Cost.CHEAP, True),
+    "manifest/invalid-name": (FindingLevel.ERROR, Cost.CHEAP, True),
+    "manifest/invalid-visibility": (FindingLevel.ERROR, Cost.CHEAP, True),
+    "manifest/unknown-route-type": (FindingLevel.WARNING, Cost.CHEAP, True),
+    "manifest/legacy-auto-subdomain-false": (FindingLevel.WARNING, Cost.CHEAP, True),
+    "manifest/legacy-field-ignored": (FindingLevel.WARNING, Cost.CHEAP, True),
+    "manifest/path-for-internal": (FindingLevel.ERROR, Cost.CHEAP, True),
+    "manifest/path-shadow": (FindingLevel.WARNING, Cost.CHEAP, True),
+    "manifest/unresolved-env": (FindingLevel.WARNING, Cost.CHEAP, True),
     "runtime/running": (FindingLevel.ERROR, Cost.CHEAP, True),
     "runtime/unhealthy": (FindingLevel.WARNING, Cost.CHEAP, False),
     "network/external": (FindingLevel.ERROR, Cost.CHEAP, False),
@@ -62,6 +73,14 @@ PROBLEMS_SUBSET = {
     "manifest/routing",
     "manifest/routing-entry",
     "manifest/health-endpoint",
+    "manifest/invalid-name",
+    "manifest/invalid-visibility",
+    "manifest/unknown-route-type",
+    "manifest/legacy-auto-subdomain-false",
+    "manifest/legacy-field-ignored",
+    "manifest/path-for-internal",
+    "manifest/path-shadow",
+    "manifest/unresolved-env",
     "runtime/running",
     "network/membership",
     "caddy/duplicate-domain",
@@ -99,10 +118,9 @@ def make_route_entry(
     container_name: str | None = "api-web",
     internal_port: int | None = 8000,
     route_type: Routing = Routing.DOMAIN,
+    domain: str = "api.example.com",
 ) -> RoutingEntry:
-    return RoutingEntry(
-        type=route_type, domain="api.example.com", container_name=container_name, internal_port=internal_port
-    )
+    return RoutingEntry(type=route_type, domain=domain, container_name=container_name, internal_port=internal_port)
 
 
 def make_container(
@@ -162,7 +180,7 @@ class TestRegistry:
 
     def test_each_check_id_present_exactly_once(self) -> None:
         assert set(CHECKS) == set(EXPECTED_CHECKS)
-        assert len(CHECKS) == len(EXPECTED_CHECKS) == 14
+        assert len(CHECKS) == len(EXPECTED_CHECKS) == 22
 
     @pytest.mark.parametrize(("check_id", "expected"), sorted(EXPECTED_CHECKS.items()))
     def test_level_and_cost_match_spec_3_4(self, check_id: str, expected: tuple[FindingLevel, Cost, bool]) -> None:
@@ -261,13 +279,20 @@ class TestManifestCheck:
         findings = manifest_validators.check(make_service(), make_manifest(routing=[make_route_entry()]))
         assert [finding.check for finding in findings] == []
 
-    def test_visibility_dir_core_to_services_target(self) -> None:
+    def test_visibility_dir_core_and_internal_are_equivalent(self) -> None:
+        """ADR-008 §3: для _core + internal расхождения нет."""
         service = ServiceRef(name="master", path=Path("_core/master"), visibility=Visibility.CORE)
         manifest = make_manifest("master", visibility=Visibility.INTERNAL, routing=[make_route_entry()])
+        assert manifest_validators.check(service, manifest) == []
+
+    def test_visibility_dir_core_to_services_target(self) -> None:
+        service = ServiceRef(name="master", path=Path("_core/master"), visibility=Visibility.CORE)
+        manifest = make_manifest("master", visibility=Visibility.PUBLIC, routing=[make_route_entry()])
         findings = manifest_validators.check(service, manifest)
+        assert [finding.check for finding in findings] == ["manifest/visibility-dir"]
         fix = findings[0].fix
         assert fix is not None
-        assert fix.commands == (("mv", "_core/master", "services/internal/master"),)
+        assert fix.commands == (("mv", "_core/master", "services/public/master"),)
 
     def test_routing_field_missing_is_warning_with_hint(self) -> None:
         findings = manifest_validators.check(make_service(), make_manifest(routing=None))
@@ -317,9 +342,96 @@ class TestManifestCheck:
         )
         findings = manifest_validators.check(
             make_service("support"),
-            make_manifest("support", routing=[make_route_entry(), entry]),
+            make_manifest("support", routing=[make_route_entry(domain="help.example.test"), entry]),
         )
         assert [finding.check for finding in findings] == []
+
+    def test_path_routing_entry_orphan_domain_is_finding(self) -> None:
+        entry = RoutingEntry(
+            type=Routing.PATH,
+            domain="orphan.example.test",
+            path="/bridges/vk",
+            container_name="vk-bridge",
+            internal_port=8080,
+        )
+        findings = manifest_validators.check(
+            make_service("support"),
+            make_manifest("support", routing=[make_route_entry(domain="help.example.test"), entry]),
+        )
+        entry_findings = [finding for finding in findings if finding.check == "manifest/routing-entry"]
+        assert len(entry_findings) == 1
+        assert "domain-маршрута" in entry_findings[0].message
+
+    def test_path_routing_entry_for_internal_is_finding(self) -> None:
+        path_entry = RoutingEntry(
+            type=Routing.PATH,
+            domain="api.example.com",
+            path="/bridge",
+            container_name="bridge",
+            internal_port=8080,
+        )
+        findings = manifest_validators.check(
+            make_service("bridge", visibility=Visibility.INTERNAL, parent="internal"),
+            make_manifest(
+                "bridge",
+                visibility=Visibility.INTERNAL,
+                routing=[make_route_entry(), path_entry],
+            ),
+        )
+        assert [finding.check for finding in findings] == ["manifest/path-for-internal"]
+        assert findings[0].level is FindingLevel.ERROR
+
+    def test_path_shadow_is_warning_without_dropping(self) -> None:
+        first = RoutingEntry(
+            type=Routing.PATH,
+            domain="api.example.com",
+            path="/api",
+            container_name="api-bridge",
+            internal_port=8080,
+        )
+        nested = RoutingEntry(
+            type=Routing.PATH,
+            domain="api.example.com",
+            path="/api/v2",
+            container_name="api-bridge-v2",
+            internal_port=8080,
+        )
+        findings = manifest_validators.check(
+            make_service("api"),
+            make_manifest("api", routing=[make_route_entry(), first, nested]),
+        )
+        assert [finding.check for finding in findings] == ["manifest/path-shadow"]
+        assert findings[0].level is FindingLevel.WARNING
+
+    def test_unresolved_env_is_warning_without_raw_placeholder(self) -> None:
+        manifest = ServiceManifest(
+            name="api",
+            visibility=Visibility.PUBLIC,
+            routing=[make_route_entry(domain="${API_HOST}")],
+            unresolved_env=("API_HOST",),
+        )
+        findings = manifest_validators.check(make_service("api"), manifest)
+        assert [finding.check for finding in findings] == ["manifest/unresolved-env"]
+        assert findings[0].level is FindingLevel.WARNING
+        assert "API_HOST" in findings[0].message
+        assert "${" not in findings[0].message
+
+    def test_issue_codes_are_preserved(self) -> None:
+        service = make_service("api")
+        invalid_name = ManifestIssue(ref=service, code="invalid-name", detail="поле name отсутствует")
+        invalid_visibility = ManifestIssue(ref=service, code="invalid-visibility", detail="поле visibility вне набора")
+        invalid_routing = ManifestIssue(ref=service, code="invalid-routing", detail="routing не список")
+
+        name_findings = manifest_validators.check(service, None, issue=invalid_name)
+        assert [finding.check for finding in name_findings] == ["manifest/invalid-name"]
+        assert "name" in name_findings[0].message
+
+        visibility_findings = manifest_validators.check(service, None, issue=invalid_visibility)
+        assert [finding.check for finding in visibility_findings] == ["manifest/invalid-visibility"]
+
+        routing_findings = manifest_validators.check(service, None, issue=invalid_routing)
+        assert [finding.check for finding in routing_findings] == ["manifest/routing-entry"]
+        assert "не список" in routing_findings[0].message
 
     def test_routing_none_negative(self) -> None:
         manifest = make_manifest(routing=[make_route_entry()])
@@ -609,6 +721,39 @@ class TestCaddyCheck:
         routes = [make_route("api.example.com", upstream="", source_file=None)]
         findings = caddy_validators.check(routes, [make_service("api")])
         assert findings[0].service is None
+
+    def test_synthetic_site_is_not_orphan_route(self) -> None:
+        """M7: synthetic site (обёртка handle-маршрутов) не даёт ложный orphan-route."""
+        routes = [
+            CaddyRoute(
+                domain="apps.example.com",
+                path="",
+                upstream="",
+                source_file=Path("conf.d/_subfolder_apps.example.com.caddy"),
+                origin=CaddyRouteOrigin.SYNTHETIC,
+                kind=CaddyRouteKind.SYNTHETIC_SITE,
+            ),
+            make_route(
+                "apps.example.com",
+                path="/admin/*",
+                upstream="http://master:8001",
+                source_file=Path("conf.d/_subfolder_apps.example.com.caddy"),
+            ),
+        ]
+        assert caddy_validators.check(routes, [make_service("master")]) == []
+
+    def test_synthetic_site_is_not_duplicate_domain(self) -> None:
+        synthetic = [
+            CaddyRoute(
+                domain="apps.example.com",
+                path="",
+                upstream="",
+                origin=CaddyRouteOrigin.SYNTHETIC,
+                kind=CaddyRouteKind.SYNTHETIC_SITE,
+            )
+            for _ in range(2)
+        ]
+        assert caddy_validators.check(synthetic, []) == []
 
 
 class TestDomainBoundary:

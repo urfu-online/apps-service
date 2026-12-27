@@ -19,7 +19,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from pathlib import Path
 
-from tests.fixtures.support import make_env, run_platform2, run_platform2_tty, strip_ansi
+from tests.fixtures.support import make_env, make_ops_project, run_platform2, run_platform2_tty, strip_ansi
 
 #: Окружение TTY-прогона «цвет разрешён»: NO_COLOR снят, TERM задан.
 _COLOR_OK: dict[str, str | None] = {"NO_COLOR": None, "TERM": "xterm"}
@@ -105,3 +105,59 @@ class TestNonTTY:
         assert result.returncode == 2
         assert "\x1b" not in result.stdout
         assert "\x1b" not in result.stderr
+
+
+class TestTTYStatusIncremental:
+    """T3.5: интерактивный TTY ``status`` идёт через ``IncrementalStatus``-рендерер.
+
+    Внешне финальная страница та же (§9.1), поэтому проверяются: успешный
+    TTY-прогон status, применение цветовой политики (``ColorPolicy``) из
+    композиции к incremental-рендеру и отключение цветов ``--no-color``.
+    """
+
+    @staticmethod
+    def _project(tmp_path: Path) -> Path:
+        project = make_ops_project(tmp_path / "proj")
+        (project / "services" / "public" / "demo" / "service.yml").write_text(
+            "name: demo\n"
+            "visibility: public\n"
+            "routing:\n"
+            "  - type: domain\n"
+            "    domain: demo.example.test\n"
+            "    internal_port: 8000\n"
+            "    container_name: demo-web\n"
+            "health:\n"
+            "  endpoint: /healthz\n",
+            encoding="utf-8",
+        )
+        return project
+
+    def test_status_tty_with_colors_renders_final_page(self, tmp_path: Path) -> None:
+        project = self._project(tmp_path)
+        code, stdout, stderr = tty_cli(
+            tmp_path,
+            "--project-dir",
+            str(project),
+            "status",
+            overrides=_COLOR_OK,
+        )
+        assert code == 0
+        assert stderr == ""
+        assert "Платформа:" in stdout
+        assert "demo" in stdout
+        assert "\x1b[" in stdout  # цветовая политика дошла до incremental-рендера
+
+    def test_status_tty_no_color_flag_disables_ansi(self, tmp_path: Path) -> None:
+        project = self._project(tmp_path)
+        code, stdout, stderr = tty_cli(
+            tmp_path,
+            "--project-dir",
+            str(project),
+            "--no-color",
+            "status",
+            overrides=_COLOR_OK,
+        )
+        assert code == 0
+        assert stderr == ""
+        assert "Платформа:" in stdout
+        assert "\x1b" not in stdout

@@ -18,7 +18,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Final
 
-from apps_platform.core.models import CaddyRoute, Finding, FixSuggestion, ServiceRef
+from apps_platform.core.models import CaddyRoute, CaddyRouteKind, Finding, FixSuggestion, ServiceRef
 from apps_platform.core.validators import make_finding
 
 #: Расширение файлов конфигурации Caddy в ``conf.d`` (§5.1 tech spec P2).
@@ -32,18 +32,23 @@ def check(routes: Sequence[CaddyRoute], services: Sequence[ServiceRef]) -> list[
 
     - ``caddy/duplicate-domain`` (error): домен+путь объявлены более чем одним
       маршрутом (дубли site-блоков и handle-путей в ``conf.d``); fix нет.
-    - ``caddy/orphan-route`` (warning): у маршрута нет бэкенда — ``upstream``
-      пуст (``reverse_proxy`` не найден); fix — добавить бэкенд или удалить
-      маршрут (текстом, без команд).
+    - ``caddy/orphan-route`` (warning): у proxy-маршрута нет бэкенда —
+      ``upstream`` пуст (``reverse_proxy`` не найден); fix — добавить бэкенд
+      или удалить маршрут (текстом, без команд).
+
+    Synthetic site (``CaddyRoute.kind == synthetic_site``) не считается
+    proxy-маршрутом и не участвует ни в ``caddy/orphan-route``, ни в
+    ``caddy/duplicate-domain`` (M7: ложный orphan на ``_subfolder_*.caddy``).
 
     Args:
         routes: маршруты из ``conf.d`` (§5.1 tech spec P2).
         services: каталог сервисов — для атрибуции finding'ов.
     """
     findings: list[Finding] = []
+    proxy_routes = [route for route in routes if route.kind is CaddyRouteKind.PROXY_ROUTE]
 
     grouped: dict[tuple[str, str], list[CaddyRoute]] = {}
-    for route in routes:
+    for route in proxy_routes:
         grouped.setdefault((route.domain, _normalized_path(route)), []).append(route)
 
     for (domain, path), group in grouped.items():
@@ -60,7 +65,7 @@ def check(routes: Sequence[CaddyRoute], services: Sequence[ServiceRef]) -> list[
                 )
             )
 
-    for route in routes:
+    for route in proxy_routes:
         if not route.upstream.strip():
             findings.append(
                 make_finding(

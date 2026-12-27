@@ -39,7 +39,7 @@ from pathlib import Path
 import pytest
 import typer
 
-from apps_platform.cli import GlobalOpts, _fallback_emit, build_ctx, main, run_app
+from apps_platform.cli import GlobalOpts, _fallback_emit, build_ctx, extract_global_opts, main, run_app
 from apps_platform.config import AppConfig, make_app_config
 from apps_platform.core.errors import PlatformError, wrap_unexpected
 
@@ -81,16 +81,32 @@ raise SystemExit(run_app(app, ["hang"], GlobalOpts()))
 
 @pytest.fixture(autouse=True)
 def _isolate_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """Чистое окружение конфига (как в test_ctx/test_config_v2)."""
+    """Чистое окружение конфига/путей (M10; как в ``make_env``)."""
     for var in (
         "OPS_PROJECT_ROOT",
         "OPS_CONFIG_PATH",
         "PLATFORM_ENV",
         "PLATFORM_SSL_VERIFY",
         "PLATFORM_API_TOKEN",
+        "SERVICES_ROOT",
+        "HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_RUNTIME_DIR",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
     ):
         monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg-cache"))
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "xdg-runtime"))
 
 
 def app_with(*, run: Callable[[], None]) -> typer.Typer:
@@ -171,6 +187,234 @@ class TestScenarioTable:
         assert captured.out == ""
         assert "No such command" in captured.err
         assert "Traceback" not in captured.err
+
+
+class TestArgvPreprocessing:
+    """T3.6 (M9a): валидация argv общих опций §7.4 — табличные случаи."""
+
+    @pytest.mark.parametrize(
+        ("argv", "expected", "remainder"),
+        [
+            (["deploy", "api"], GlobalOpts(), ["deploy", "api"]),
+            (
+                ["--project-dir", "/srv/p", "deploy", "api"],
+                GlobalOpts(project_dir=Path("/srv/p")),
+                ["deploy", "api"],
+            ),
+            (
+                ["deploy", "--project-dir", "/srv/p", "api"],
+                GlobalOpts(project_dir=Path("/srv/p")),
+                ["deploy", "api"],
+            ),
+            (
+                ["--project-dir=/srv/p", "deploy", "api"],
+                GlobalOpts(project_dir=Path("/srv/p")),
+                ["deploy", "api"],
+            ),
+            (
+                ["deploy", "api", "--project-dir=/srv/p"],
+                GlobalOpts(project_dir=Path("/srv/p")),
+                ["deploy", "api"],
+            ),
+            (
+                ["--project-dir", "/srv/p", "--json", "deploy", "api"],
+                GlobalOpts(project_dir=Path("/srv/p"), json=True, no_input=True),
+                ["deploy", "api"],
+            ),
+            (
+                ["--json", "--project-dir", "/srv/p", "--no-color", "deploy", "api"],
+                GlobalOpts(project_dir=Path("/srv/p"), json=True, no_input=True, no_color=True),
+                ["deploy", "api"],
+            ),
+            (
+                ["deploy", "--project-dir", "/srv/p", "--verbose", "--yes", "api"],
+                GlobalOpts(project_dir=Path("/srv/p"), verbose=True, yes=True),
+                ["deploy", "api"],
+            ),
+            (
+                ["--verbose", "--yes", "--no-input", "--no-color", "status"],
+                GlobalOpts(verbose=True, yes=True, no_input=True, no_color=True),
+                ["status"],
+            ),
+            (
+                ["status", "--verbose", "--yes", "--no-input", "--no-color"],
+                GlobalOpts(verbose=True, yes=True, no_input=True, no_color=True),
+                ["status"],
+            ),
+            (["deploy", "--", "--json", "--no-color"], GlobalOpts(), ["deploy", "--", "--json", "--no-color"]),
+            (
+                ["--json", "status", "--", "--verbose", "--project-dir"],
+                GlobalOpts(json=True, no_input=True),
+                ["status", "--", "--verbose", "--project-dir"],
+            ),
+            (["--", "--project-dir"], GlobalOpts(), ["--", "--project-dir"]),
+        ],
+        ids=[
+            "defaults",
+            "standalone-before-command",
+            "between-command-args",
+            "equals-before-command",
+            "equals-after-command",
+            "followed-by-json",
+            "json-before-project-dir",
+            "followed-by-bool-flags",
+            "all-bools-before-command",
+            "all-bools-after-command",
+            "double-dash-after-command",
+            "double-dash-after-json",
+            "double-dash-before-project-dir",
+        ],
+    )
+    def test_valid_argv_parse(self, argv: list[str], expected: GlobalOpts, remainder: list[str]) -> None:
+        opts, actual_remainder = extract_global_opts(argv)
+        assert opts == expected
+        assert actual_remainder == remainder
+
+    @pytest.mark.parametrize(
+        ("argv", "code"),
+        [
+            (["--project-dir"], "arg_missing"),
+            (["deploy", "api", "--project-dir"], "arg_missing"),
+            (["--project-dir", "--json", "deploy", "api"], "arg_missing"),
+            (["--project-dir", "--no-color", "deploy", "api"], "arg_missing"),
+            (["--project-dir", "-x", "deploy"], "arg_missing"),
+            (["--project-dir="], "invalid_value"),
+            (["deploy", "--project-dir="], "invalid_value"),
+            (["--project-dir=", "--json", "deploy"], "invalid_value"),
+        ],
+        ids=[
+            "missing-at-end",
+            "missing-at-end-after-command",
+            "next-is-json",
+            "next-is-bool-flag",
+            "next-is-short-flag",
+            "empty-equals",
+            "empty-equals-after-command",
+            "empty-equals-with-json",
+        ],
+    )
+    def test_invalid_project_dir_raises(self, argv: list[str], code: str) -> None:
+        with pytest.raises(PlatformError) as excinfo:
+            extract_global_opts(argv)
+        assert excinfo.value.code == code
+        assert excinfo.value.exit_code == 2
+
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            ["--project-dir", "--json", "deploy", "api"],
+            ["--json", "--project-dir"],
+            ["--json", "--project-dir", "--no-color", "info"],
+        ],
+        ids=["next-json-before-command", "json-before-missing-at-end", "next-json-then-no-color"],
+    )
+    def test_project_dir_error_keeps_json_flag_not_swallowed(
+        self, argv: list[str], capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """``--project-dir --json`` не поглощает ``--json``: ошибка рендерится JSON в stdout."""
+        code = main(argv)
+        captured = capsys.readouterr()
+        assert code == 2
+        assert captured.err == ""
+        payload = json.loads(captured.out)
+        assert payload["schema_version"] == 1
+        assert payload["error"]["code"] == "arg_missing"
+        assert payload["error"]["object"] == "--project-dir"
+
+    def test_project_dir_missing_text_error_exit_2(self, capsys: pytest.CaptureFixture[str]) -> None:
+        code = main(["info", "--project-dir"])
+        captured = capsys.readouterr()
+        assert code == 2
+        assert captured.out == ""
+        assert "Опция --project-dir требует значение пути" in captured.err
+        assert "Traceback" not in captured.err
+
+    @pytest.mark.parametrize(
+        "argv",
+        [["--project-dir="], ["info", "--project-dir="], ["--project-dir=", "--json", "info"]],
+        ids=["alone", "after-command", "with-json"],
+    )
+    def test_project_dir_empty_equals_exit_2(self, argv: list[str], capsys: pytest.CaptureFixture[str]) -> None:
+        code = main(argv)
+        captured = capsys.readouterr()
+        assert code == 2
+        if "--json" in argv:
+            assert captured.err == ""
+            payload = json.loads(captured.out)
+            assert payload["error"]["code"] == "invalid_value"
+        else:
+            assert captured.out == ""
+            assert "непустое значение" in captured.err
+
+    @staticmethod
+    def _project(root: Path) -> Path:
+        root.mkdir(parents=True, exist_ok=True)
+        (root / ".ops-config.yml").write_text("master_url: http://master.test\n", encoding="utf-8")
+        return root
+
+    def test_project_dir_flag_beats_ops_project_root(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        flag_project = self._project(tmp_path / "flag-proj")
+        env_project = self._project(tmp_path / "env-proj")
+        monkeypatch.setenv("OPS_PROJECT_ROOT", str(env_project))
+
+        code = main(["--project-dir", str(flag_project), "info", "--json"])
+        captured = capsys.readouterr()
+
+        assert code == 0
+        assert captured.err == ""
+        payload = json.loads(captured.out)
+        assert payload["project_root"] == flag_project.resolve().as_posix()
+        assert payload["project_root_source"] == "flag"
+
+    @pytest.mark.parametrize(
+        ("args", "code"),
+        [
+            (["--project-dir", "--json", "info"], "arg_missing"),
+            (["--project-dir=", "--json", "info"], "invalid_value"),
+        ],
+        ids=["missing-value", "empty-equals"],
+    )
+    def test_malformed_project_dir_does_not_fall_back_to_env(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        args: list[str],
+        code: str,
+    ) -> None:
+        env_project = self._project(tmp_path / "env-proj")
+        monkeypatch.setenv("OPS_PROJECT_ROOT", str(env_project))
+
+        exit_code = main(args)
+        captured = capsys.readouterr()
+
+        assert exit_code == 2
+        assert captured.err == ""
+        payload = json.loads(captured.out)
+        assert payload["error"]["code"] == code
+
+    def test_nonexistent_project_dir_beats_valid_env_root(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        env_project = self._project(tmp_path / "env-proj")
+        monkeypatch.setenv("OPS_PROJECT_ROOT", str(env_project))
+        missing = tmp_path / "missing"
+
+        exit_code = main(["--project-dir", str(missing), "--json", "info"])
+        captured = capsys.readouterr()
+
+        assert exit_code == 2
+        assert captured.err == ""
+        payload = json.loads(captured.out)
+        assert payload["error"]["code"] == "invalid_value"
 
 
 class TestKeyboardInterrupt:

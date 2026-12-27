@@ -31,8 +31,10 @@ from .models import (
     CaddyRoute,
     ContainerFact,
     DependencyStatus,
+    ExecutionContext,
     HealthResult,
     HealthSnapshot,
+    ManifestIssue,
     MasterInfo,
     ProbeTarget,
     ResourceRow,
@@ -40,6 +42,7 @@ from .models import (
     ServiceManifest,
     ServiceMatch,
     ServiceRef,
+    SourceOutcome,
 )
 
 
@@ -47,46 +50,51 @@ from .models import (
 class ServiceDiscovery(Protocol):
     """Порт discovery сервисов: адаптер ``sources/filesystem.py`` (манифесты + каталог, T3).
 
-    Контракт P2 (§5.1 tech spec, наполнение T3): ``list_services()`` — по §5.1;
-    ``list_manifests()``/``manifest_issues()``/``catalog()`` — разбор манифестов
-    (Приложение B) и офлайн-каталог с URL-правилом §4.4; маркеры ``manifest_issues``
-    — вход проверок ``manifest/*`` (T8). Никакого вывода наружу порт не делает.
+    Контракт §4.3/ADR-007 §2: I/O-методы получают ``ExecutionContext`` и
+    проверяют бюджет между чтениями каталогов; ``list_services()``/``list_manifests()``/
+    ``catalog()`` при отсутствии/нечитаемости обязательного ``services_root``
+    бросают ``PlatformError(config_not_found)`` (exit 3), а не возвращают
+    пустой успешный список. ``manifest_issues()`` — структурированные
+    ``ManifestIssue(ref, code, detail)`` (M7, T8). Никакого вывода наружу порт
+    не делает.
     """
 
-    def list_services(self) -> list[ServiceRef]:
+    def list_services(self, ctx: ExecutionContext) -> list[ServiceRef]:
         """Все сервисы проекта (``services/{public,internal}`` + ядро) как ``ServiceRef``."""
         ...
 
-    def list_manifests(self) -> list[tuple[ServiceRef, ServiceManifest]]:
+    def list_manifests(self, ctx: ExecutionContext) -> list[tuple[ServiceRef, ServiceManifest]]:
         """Разобранные манифесты сервисов: пара ``ServiceRef`` + ``ServiceManifest``."""
         ...
 
-    def manifest_issues(self) -> list[tuple[ServiceRef, str]]:
-        """Маркеры битых/отсутствующих манифестов ``(ref, code)`` — факты для T8."""
+    def manifest_issues(self) -> list[ManifestIssue]:
+        """Структурированные issue битых/отсутствующих манифестов (M7, T8)."""
         ...
 
-    def catalog(self) -> ServiceCatalog:
+    def catalog(self, ctx: ExecutionContext) -> ServiceCatalog:
         """Офлайн-каталог сервисов с URL/меткой роутинга (правило §4.4, только манифест)."""
         ...
 
 
 @runtime_checkable
 class DockerReader(Protocol):
-    """Порт чтения состояния Docker: адаптер ``sources/docker.py`` (T4, P2).
+    """Порт чтения состояния Docker: адаптер ``sources/docker.py`` (T4, P2; §4.3).
 
-    Контракт §5.1 tech spec P2: пакетный сбор фактов контейнеров, stats
-    секции ``resources``, статус движка для ``info``. Сопоставление
-    «сервис ↔ контейнеры» (§11.6.1) — домен ``core/matching`` (T2), не порт:
-    ``service_stats`` получает готовые ``ServiceMatch``, а ``ResourceRow.service``
-    адаптер не выдумывает (§14.1 «ничего не выдумывать»). Мутации
-    (up/down/logs) — P3/P4, в порт не входят.
+    Контракт §4.3/ADR-007 §2: ``container_facts(ctx)`` — ps+inspect без stats,
+    возвращает ``SourceOutcome[list[ContainerFact]]`` (отказ stats не уничтожает
+    факты); ``service_stats(matches, ctx)`` — отдельный вызов stats с
+    ``SourceOutcome[list[ResourceRow]]``; ``engine_info()`` — ``DependencyStatus``.
+    Сопоставление «сервис ↔ контейнеры» (§11.6.1) — домен ``core/matching`` (T2),
+    не порт: ``service_stats`` получает готовые ``ServiceMatch``, а
+    ``ResourceRow.service`` адаптер не выдумывает (§14.1 «ничего не выдумывать»).
+    Мутации (up/down/logs) — P3/P4, в порт не входят.
     """
 
-    def container_facts(self) -> list[ContainerFact]:
-        """Факты всех контейнеров одним батчем (``docker ps`` + один ``inspect`` + ``stats``)."""
+    def container_facts(self, ctx: ExecutionContext) -> SourceOutcome[list[ContainerFact]]:
+        """Факты всех контейнеров одним батчем (``docker ps`` + один ``inspect`` без stats)."""
         ...
 
-    def service_stats(self, matches: list[ServiceMatch]) -> list[ResourceRow]:
+    def service_stats(self, matches: list[ServiceMatch], ctx: ExecutionContext) -> SourceOutcome[list[ResourceRow]]:
         """Строка ресурсов на каждый контейнер каждого сопоставления (регрессия §11.6.3⁵)."""
         ...
 
@@ -97,62 +105,66 @@ class DockerReader(Protocol):
 
 @runtime_checkable
 class CaddyReader(Protocol):
-    """Порт чтения конфигурации Caddy: адаптер ``sources/caddy.py`` (T5, P2; §5.1).
+    """Порт чтения конфигурации Caddy: адаптер ``sources/caddy.py`` (T5, P2; §4.3).
 
-    Контракт P2: ``routes()`` — маршруты ``conf.d/*.caddy`` как
-    ``CaddyRoute(domain, path, upstream, source_file)``; чистый разбор —
-    ``core/caddy_parse`` (перенос логики ``caddy_parser``, §10.5). URL из
-    маршрутов не вычисляются никогда (правило §4.4). Недоступность источника
-    (нет каталога ``conf.d``, конфиг не резолвится) — пустой список, не
-    исключение; причина оформляется ``Observation`` на уровне use case.
-    Admin API Caddy — P6, в порт не входит.
+    Контракт §4.3/ADR-007 §2/ADR-008 §7: ``routes(ctx)`` →
+    ``SourceOutcome[list[CaddyRoute]]``. ``conf.d`` отсутствует/нечитаем →
+    ``unavailable`` (``failure_kind=unknown``, reason); существует и читаем, но
+    ``.caddy``-файлов нет → ``empty``; нечитаемый отдельный файл при читаемом
+    каталоге → ``partial`` (данные остальных файлов + ``failed_items``).
+    Чистый разбор — ``core/caddy_parse`` (перенос логики ``caddy_parser``,
+    §10.5). URL из маршрутов не вычисляются никогда (правило §4.4). Admin API
+    Caddy — P6, в порт не входит.
     """
 
-    def routes(self) -> list[CaddyRoute]: ...
+    def routes(self, ctx: ExecutionContext) -> SourceOutcome[list[CaddyRoute]]: ...
 
 
 @runtime_checkable
 class MasterGateway(Protocol):
-    """Порт Master API: адаптер ``sources/master.py`` на ``requests`` (T7, P2; §5.1).
+    """Порт Master API: адаптер ``sources/master.py`` на ``requests`` (T7, P2; §4.3).
 
     Наполнен в P2: синхронный клиент (ADR-001, без aiohttp), токен только из
     env. Master — **опциональный** источник для ``status``/``info`` (матрица
     §11.2): отказ не бросает наружу и не маскируется под успех.
 
-    Контракт:
+    Контракт §4.3/ADR-007 §2:
 
-    - ``info()`` — ``MasterInfo`` для ``platform2 info`` (§5.2); при недоступном
-      Master — ``MasterInfo(available=False, note=причина)`` (exit 0, это отчёт).
-    - ``health_snapshot()`` — обогащение health/history от Master (§11.6.4,
-      заглушка роута): ``None``, когда роута нет (404) или Master недоступен;
-      история никогда не показывается без источника (§5.8).
-    - ``last_backups()`` — последний снапшот на сервис для секции ``backups``;
-      пустой список при недоступном Master (секция ``unavailable`` у use case).
+    - ``info(ctx)`` — report-модель ``MasterInfo`` с ``http_status``/``failure_kind``
+      (всегда exit 0);
+    - ``health_snapshot(ctx)`` — ``SourceOutcome[HealthSnapshot]``: 404/не-2xx →
+      ``unavailable`` с reason и ``failure_kind``; transport →
+      ``transport_unreachable``/``timeout``;
+    - ``last_backups(ctx)`` — ``SourceOutcome[list[BackupRow]]``: отказ
+      перечисления/транспорта → ``unavailable``; отказ по отдельным сервисам →
+      ``partial`` с ``failed_items`` и успешными ``data``.
     """
 
-    def info(self) -> MasterInfo: ...
+    def info(self, ctx: ExecutionContext) -> MasterInfo: ...
 
-    def health_snapshot(self) -> HealthSnapshot | None: ...
+    def health_snapshot(self, ctx: ExecutionContext) -> SourceOutcome[HealthSnapshot]: ...
 
-    def last_backups(self) -> list[BackupRow]: ...
+    def last_backups(self, ctx: ExecutionContext) -> SourceOutcome[list[BackupRow]]: ...
 
 
 @runtime_checkable
 class HealthProber(Protocol):
-    """Порт прямой health-пробы: адаптер ``sources/probe.py`` (T6, P2).
+    """Порт прямой health-пробы: адаптер ``sources/probe.py`` (T6, P2; §4.3).
 
-    Контракт §5.1 (стратегия Q6, §4.3 tech spec): ``probe`` пробует одну
-    ``ProbeTarget`` и возвращает ``HealthResult`` с ``source=direct_probe`` и
-    ``observed_at``. HTTP 2xx → ``ok``, иначе (код/отказ/timeout) → ``failing``;
-    TCP-connect порт-сервиса: успех → ``not_applicable``, отказ → ``failing``;
-    HTTP-цель без ``path`` → ``not_configured``. Выбор primary/fallback-цели
-    (IP контейнера → published port) — ответственность use case (§4.6, T9):
-    адаптер пробует переданную цель. Обогащение Master (история, §11.6.4) —
-    не в этом порту; результат прямой пробы никогда не выдаётся за кэш Master
-    и ``stale`` всегда ``false`` (§11.3).
+    Контракт §4.3/ADR-007 §3: ``probe(target, ctx)`` пробует одну
+    ``ProbeTarget`` в рамках ``ExecutionContext`` (эффективный timeout
+    ``min(потолок, ctx.remaining())``; нулевой остаток — без I/O) и возвращает
+    ``HealthResult`` с ``source=direct_probe``, ``observed_at`` и ``failure_kind``.
+    HTTP 2xx → ``ok``, иначе (код/отказ/timeout) → ``failing``; TCP-connect
+    порт-сервиса: успех → ``not_applicable``, отказ → ``failing``; HTTP-цель
+    без ``path`` → ``not_configured``. Решение primary/fallback — в use case:
+    fallback только при ``state=failing`` и
+    ``failure_kind in {transport_unreachable, timeout}``. Обогащение Master
+    (история, §11.6.4) — не в этом порту; результат прямой пробы никогда не
+    выдаётся за кэш Master и ``stale`` всегда ``false`` (§11.3).
     """
 
-    def probe(self, target: ProbeTarget) -> HealthResult: ...
+    def probe(self, target: ProbeTarget, ctx: ExecutionContext) -> HealthResult: ...
 
 
 @runtime_checkable

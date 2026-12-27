@@ -96,6 +96,24 @@ platform backup myapp
 platform reload
 ```
 
+## Entrypoints и exit-коды
+
+Устанавливаются два entrypoint:
+
+- `platform` — v1 (`apps_platform/legacy_cli.py`): совместимый контракт exit-кодов `0/1/2/130`, ошибки печатаются текстом (`❌ …`), без JSON;
+- `platform2` — v2 (`apps_platform/cli.py`): строгий контракт `0/1/2/3/4/130` и `--json`-ошибки (спека §12.4, `docs/platform-cli-v2-spec.md`).
+
+| Код | `platform` (v1) | `platform2` (v2) |
+|---|---|---|
+| `0` | успех | успех (для `status` возможен partial) |
+| `1` | операционная/доменная ошибка v1 (`config_not_found`, `docker_unavailable`, `invalid_value`, ошибки API/compose и т.п.) | ошибка выполнения операции (`compose_failed`, `step_failed`, `internal_error`) |
+| `2` | ошибки разбора argv/usage Click/Typer | ошибки аргументов/конфигурации, исправимые пользователем |
+| `3` | — | обязательная зависимость недоступна / `--strict` |
+| `4` | — | findings `diag validate` |
+| `130` | Ctrl-C | Ctrl-C |
+
+v1-контракт сохранён для обратной совместимости существующих скриптов и cron (compat-адаптер `legacy_exit_code`, ADR-009 §3); v2 exit-код выбирается по закрытому реестру `apps_platform/core/errors.py`.
+
 ## Структура проекта
 
 ```
@@ -120,6 +138,20 @@ platform reload
 - Docker и Docker Compose
 - Доступ к `/var/run/docker.sock`
 - Конфигурация `.ops-config.yml`
+
+## Окружение и приоритеты (`platform2`)
+
+- Корень проекта: `--project-dir PATH` > `OPS_PROJECT_ROOT` > маркер `.ops-root`
+  > `project_root` системного конфига > CWD.
+- Общие опции (`--verbose`, `--json`, `--no-input`, `--yes`, `--no-color`,
+  `--project-dir PATH`) работают в любой позиции; `--json` подразумевает
+  `--no-input`. `--project-dir` требует значение (`arg_missing`/`invalid_value`,
+  exit 2), не поглощает следующий флаг; `--` останавливает разбор опций.
+- `SERVICES_ROOT` переопределяет только `services_root` (tests/dev) и читается
+  только config-слоем; остальные адаптеры получают резолвленный `AppConfig` из
+  composition root. Без env путь берётся из `.ops-config.yml` (`services_path`,
+  дефолт `services`); ядро — `core_path` (дефолт `_core`), Caddy — `core_path/caddy/conf.d`.
+- Токен Master API — только `PLATFORM_API_TOKEN` (не конфиг, не печатается).
 
 ## Разработка
 

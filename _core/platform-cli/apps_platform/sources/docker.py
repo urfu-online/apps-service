@@ -1,19 +1,32 @@
-"""Адаптер ``DockerReader`` (T4): пакетный сбор фактов Docker + обёртки над v1.
+"""Адаптер ``DockerReader`` (T4): пакетный сбор фактов Docker.
 
-Часть I — обёртка ``get_service_status`` над ``legacy_cli.get_service_status()``
-(P1, без изменений логики). Часть II — реализация порта ``DockerReader``
-(контракт §5.1 tech spec P2): ``container_facts`` / ``service_stats`` /
-``engine_info``. Сбор — subprocess argv-массивами с timeout (§12, N7);
-чистые парсеры вывода docker живут в ``core/docker_parse.py`` (§10.5:
-перенос логики ``service_inspection`` без правок v1-файла).
+Реализация порта ``DockerReader`` (контракт §4.3/ADR-007 §2):
+``container_facts(ctx)`` / ``service_stats(matches, ctx)`` / ``engine_info``.
+Сбор — subprocess argv-массивами с timeout (§12, N7); чистые парсеры вывода
+docker живут в ``core/docker_parse.py`` (§10.5: перенос логики
+``service_inspection`` без правок v1-файла).
+
+Контракт исходов (ADR-007 §2, §3.3.3):
+
+- ``container_facts(ctx)`` — ``ps`` + один ``inspect`` **без stats** →
+  ``SourceOutcome[list[ContainerFact]]`` (отказ stats не уничтожает факты;
+  stats собирается отдельным ``service_stats``);
+- ``service_stats(matches, ctx)`` — свежий ``docker stats`` →
+  ``SourceOutcome[list[ResourceRow]]``;
+- ``engine_info()`` — ``DependencyStatus`` (отчёт ``info``, всегда exit 0).
 
 Деградация §11.2 (матрица): для ``status``/``info`` docker — опциональный
-источник. Недоступность docker (нет бинаря/демона/timeout) в
-``container_facts``/``service_stats`` → ``PlatformError(code=docker_unavailable)``
-(типизированный отказ, без traceback); use case мапит его в ``Observation``
-(секция ``partial``/``unavailable``, не exit команды). ``engine_info()`` —
-отчёт ``info``: никогда не бросает при недоступном docker, возвращает
-``DependencyStatus(available=False, note=причина)`` (всегда exit 0).
+источник. Недоступность docker (нет бинаря/прав/демона/timeout/испорченный
+вывод) в outcome-методах → ``SourceOutcome.unavailable`` с причиной и
+``failure_kind`` (``timeout`` для таймаута, иначе ``unknown``), без traceback;
+``engine_info()`` никогда не бросает при недоступном docker. Нулевой остаток
+``ExecutionContext`` → ``unavailable(failure_kind=timeout)`` без вызова
+subprocess. ``PermissionError`` (доступ к docker.sock/CLI) классифицируется как
+typed отказ зависимости (T3.8, ADR-009 §4): наружу не выходит — в
+outcome-методах это ``unavailable``/``partial`` (M4) с причиной
+``permission denied ...``, в ``engine_info()`` — ``DependencyStatus(
+available=False, failure_kind=unknown, note="permission denied ...")``;
+``PlatformError(docker_unavailable)`` — только для обязательных Docker-команд.
 """
 
 from __future__ import annotations
@@ -21,42 +34,35 @@ from __future__ import annotations
 import os
 import subprocess
 from collections.abc import Callable, Mapping
-from pathlib import Path
+from datetime import UTC, datetime
 from typing import Any, Final
 
-from apps_platform import legacy_cli
+from apps_platform.config import AppConfig
 from apps_platform.core import docker_parse
-from apps_platform.core.errors import PlatformError, wrap_unexpected
-from apps_platform.core.models import ContainerFact, DependencyStatus, ResourceRow, ServiceMatch
-
-#: ``typer.Exit`` v1 доступен только через ``legacy_cli`` (импорт Typer в ``sources/`` запрещён).
-_Exit = legacy_cli.typer.Exit
+from apps_platform.core.errors import PlatformError
+from apps_platform.core.models import (
+    ContainerFact,
+    DependencyStatus,
+    ExecutionContext,
+    FailedItem,
+    FailureKind,
+    ResourceRow,
+    ServiceMatch,
+    SourceOutcome,
+)
 
 #: Бюджет времени на один subprocess-вызов docker (сек; паритет v1 ``DOCKER_TIMEOUT``).
 DOCKER_TIMEOUT: Final[float] = 10.0
 
+#: Причина отказа при нулевом остатке бюджета (ADR-007 §4).
+_REASON_DEADLINE: Final[str] = "deadline expired"
+
+#: Причина отказа при ``PermissionError`` (docker.sock/CLI): фиксированный текст
+#: без путей и секретов; содержит ``permission denied`` (T3.8, ADR-009 §4).
+_REASON_PERMISSION_DENIED: Final[str] = "Docker недоступен: permission denied (нет прав на доступ к docker.sock/CLI)."
+
 #: Подменяемая граница subprocess: тесты передают fake-runner через конструктор.
 Runner = Callable[..., subprocess.CompletedProcess[str]]
-
-
-def get_service_status(service_path: Path) -> str:
-    """Статус сервиса (``running/stopped/error/...``) — делегат ``legacy_cli.get_service_status``.
-
-    Raises:
-        PlatformError: при отказе резолвинга конфига (``typer.Exit`` v1,
-            exit 3 → ``config_not_found``; прочие → ``internal_error``).
-    """
-    try:
-        return legacy_cli.get_service_status(service_path)
-    except _Exit as exc:
-        if exc.exit_code == 3:
-            raise PlatformError(
-                code="config_not_found",
-                message="Статус сервиса недоступен: конфигурация проекта не прочитана.",
-                object=str(service_path),
-                cause=exc,
-            ) from exc
-        raise wrap_unexpected(exc) from exc
 
 
 def _run_docker_cli(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
@@ -72,59 +78,133 @@ def _file_size(path: str) -> int | None:
         return None
 
 
+def _failure_kind(exc: BaseException) -> FailureKind:
+    """Классификация отказа docker: таймаут → ``timeout``, прочее → ``unknown``.
+
+    ``PermissionError`` (доступ к docker.sock/CLI) попадает в ``unknown``:
+    закрытый ``FailureKind`` (T3.3) отдельного вида для прав не содержит, а
+    ``not_configured``/``transport_unreachable`` исказили бы смысл отказа.
+    """
+    cause = getattr(exc, "cause", None)
+    if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)) or isinstance(
+        cause, (TimeoutError, subprocess.TimeoutExpired)
+    ):
+        return FailureKind.TIMEOUT
+    return FailureKind.UNKNOWN
+
+
+def _reason(exc: BaseException) -> str:
+    """Человекочитаемая причина отказа для outcome/``DependencyStatus``.
+
+    ``PermissionError`` → фиксированный текст с ``permission denied`` (без
+    путей/секретов из исходного исключения); ``PlatformError`` → его
+    ``message``; прочее → ``str(exc)``.
+    """
+    if isinstance(exc, PermissionError):
+        return _REASON_PERMISSION_DENIED
+    if isinstance(exc, PlatformError):
+        return exc.message
+    return str(exc) or type(exc).__name__
+
+
+def _remaining(ctx: ExecutionContext | None) -> float | None:
+    """Остаток бюджета ``ctx``; ``None`` без контекста (только потолок адаптера)."""
+    if ctx is None:
+        return None
+    return ctx.remaining()
+
+
 class DockerAdapter:
     """Адаптер порта ``DockerReader`` (T4): факты, stats, engine-инфо.
 
-    Контракт (§5.1 tech spec P2):
+    Контракт (§4.3/ADR-007 §2):
 
-    - ``container_facts()`` — все контейнеры пакетно: ``docker ps -a`` (список),
-      **один** ``docker inspect`` по всем id и **один** ``docker stats``;
-      per-container запросов нет (батч-инвокации, не N запросов).
-    - ``service_stats(matches)`` — строка ``ResourceRow`` на **каждый** контейнер
-      каждого сопоставления (регрессия §11.6.3⁵: память/логи не «первого»
-      контейнера сервиса). Сопоставление «сервис ↔ контейнеры» приходит готовым
-      (``ServiceMatch``, домен T2 §11.6.1) — адаптер его не вычисляет и
-      ``ResourceRow.service`` не выдумывает (§14.1).
+    - ``container_facts(ctx)`` — все контейнеры пакетно: ``docker ps -a``
+      (список) и **один** ``docker inspect`` по всем id; **без** ``docker stats``
+      (M4: stats отдельным вызовом ``service_stats``). Per-container запросов
+      нет (батч-инвокации, не N запросов). Пустой ``docker ps`` → ``empty``.
+    - ``service_stats(matches, ctx)`` — строка ``ResourceRow`` на **каждый**
+      контейнер каждого сопоставления (регрессия §11.6.3⁵: память/логи не
+      «первого» контейнера сервиса) из свежего ``docker stats``. Сопоставление
+      «сервис ↔ контейнеры» приходит готовым (``ServiceMatch``, домен T2
+      §11.6.1) — адаптер его не вычисляет и ``ResourceRow.service`` не
+      выдумывает (§14.1).
     - ``engine_info()`` — ``DependencyStatus`` для ``platform2 info`` (§9:
-      info — всегда отчёт, exit 0).
+      info — всегда отчёт, exit 0), с ``failure_kind``.
 
-    Бюджет времени: каждый subprocess-вызов ограничен ``DOCKER_TIMEOUT`` (10 с);
-    весь сбор ``container_facts`` — не более трёх батч-вызовов docker плюс
-    ``stat()`` по ``LogPath``. Деградация — см. docstring модуля (§11.2).
+    ``PermissionError`` при доступе к docker.sock/CLI не выходит наружу
+    (T3.8, ADR-009 §4): ``container_facts()``/``service_stats()`` возвращают
+    typed исход (``unavailable``; ``service_stats`` при непустых
+    сопоставлениях — ``partial`` с причиной, M4) с ``reason``, содержащим
+    ``permission denied``; ``engine_info()`` — ``DependencyStatus(available=False,
+    failure_kind=unknown, note="Docker недоступен: permission denied …")`` без
+    путей и секретов. ``PlatformError(docker_unavailable)`` (exit 3) остаётся
+    для команд, где Docker — обязательная зависимость.
+
+    ``config`` обязателен (``AppConfig`` из composition root, ADR-007 §1);
+    бюджет времени: каждый subprocess-вызов ограничен
+    ``min(DOCKER_TIMEOUT, ctx.remaining())`` (потолок 10 с); весь сбор
+    ``container_facts`` — не более двух батч-вызовов docker плюс ``stat()`` по
+    ``LogPath``. Деградация — см. docstring модуля (§11.2).
     """
 
     def __init__(
         self,
+        config: AppConfig,
         *,
         runner: Runner | None = None,
         log_size_of: Callable[[str], int | None] | None = None,
     ) -> None:
-        """Адаптер с подменяемой границей subprocess (``runner``) и размера логов (``log_size_of``).
+        """Адаптер с обязательным ``AppConfig`` и подменяемыми границами subprocess/stat.
 
         По умолчанию — ``subprocess.run`` и ``os.path.getsize``; тесты
         подменяют их через конструктор, не патчами внутренних имён (принцип P1 №6).
         """
+        self._config = config
         self._run: Runner = runner if runner is not None else _run_docker_cli
         self._log_size_of = log_size_of if log_size_of is not None else _file_size
 
-    def container_facts(self) -> list[ContainerFact]:
-        """Факты всех контейнеров: ``ps`` → один ``inspect`` → один ``stats`` (батч).
+    def container_facts(self, ctx: ExecutionContext | None = None) -> SourceOutcome[list[ContainerFact]]:
+        """Факты всех контейнеров: ``ps`` → один ``inspect`` (без stats).
 
-        Память — из ``docker stats`` (момент вызова), логи — по ``LogPath``;
+        Память/CPU не запрашиваются (``mem_usage``/``mem_limit`` — ``None`` до
+        отдельного ``service_stats``); ``log_size`` — по ``LogPath`` из inspect;
         поля без источника — ``None`` (§5.8, регрессии ⁵⁻⁶).
 
-        Raises:
-            PlatformError: ``docker_unavailable`` — docker не найден/не отвечает/
-                превышен таймаут; ``internal_error`` — вывод docker не разобран.
+        Returns:
+            ``SourceOutcome[list[ContainerFact]]``: ``success``/``empty`` или
+            ``unavailable`` с причиной/``failure_kind`` (``timeout`` при
+            исчерпании бюджета), без исключений.
         """
-        entries = parse_ps_safe(self._docker(["ps", "-a", "--format", "json"]))
-        if not entries:
-            return []
-        inspect_text = self._docker(["inspect", *(entry.id for entry in entries)])
-        stats = parse_stats_safe(self._docker(["stats", "--no-stream", "--format", "{{json .}}"]))
-        return parse_inspect_safe(inspect_text, stats=stats, log_size_of=self._log_size_of)
+        now = datetime.now(UTC)
+        remaining = _remaining(ctx)
+        if remaining is not None and remaining <= 0:
+            return SourceOutcome.unavailable(
+                reason=_REASON_DEADLINE,
+                failure_kind=FailureKind.TIMEOUT,
+                observed_at=now,
+            )
+        try:
+            entries = parse_ps_safe(self._docker(["ps", "-a", "--format", "json"], ctx=ctx))
+            if not entries:
+                return SourceOutcome.empty(data=[], observed_at=now)
+            inspect_text = self._docker(["inspect", *(entry.id for entry in entries)], ctx=ctx)
+            facts = parse_inspect_safe(inspect_text, log_size_of=self._log_size_of)
+        except (PlatformError, PermissionError) as exc:
+            return SourceOutcome.unavailable(
+                reason=_reason(exc),
+                failure_kind=_failure_kind(exc),
+                observed_at=now,
+            )
+        if not facts:
+            return SourceOutcome.empty(data=[], observed_at=now)
+        return SourceOutcome.success(facts, observed_at=now)
 
-    def service_stats(self, matches: list[ServiceMatch]) -> list[ResourceRow]:
+    def service_stats(
+        self,
+        matches: list[ServiceMatch],
+        ctx: ExecutionContext | None = None,
+    ) -> SourceOutcome[list[ResourceRow]]:
         """Строки ресурсов: по одной на каждый контейнер каждого сопоставления.
 
         Память/CPU — свежий ``docker stats`` (момент вызова, §11.3), ``log_size``
@@ -132,11 +212,44 @@ class DockerAdapter:
         ``None``, колонка не рисуется (§5.8). ``cpu_pct``/``disk``: CPU — по
         доступности stats, disk без источника остаётся ``None`` (§15.3).
 
-        Raises:
-            PlatformError: ``docker_unavailable`` / ``internal_error`` — как у
-                ``container_facts``.
+        Returns:
+            ``SourceOutcome[list[ResourceRow]]``: ``success``/``empty``;
+            отказ stats при непустых сопоставлениях → ``partial`` со строками
+            контейнеров и всеми ресурсными полями ``None`` (M4: факты
+            ps/inspect сохранены, секция не становится ``complete``); без
+            строк (нет контейнеров/матчей) → ``unavailable``. Причина и
+            ``failure_kind`` сохраняются (``timeout`` при исчерпании бюджета),
+            исключений нет.
         """
-        stats = parse_stats_safe(self._docker(["stats", "--no-stream", "--format", "{{json .}}"]))
+        now = datetime.now(UTC)
+        remaining = _remaining(ctx)
+        if remaining is not None and remaining <= 0:
+            return SourceOutcome.unavailable(
+                reason=_REASON_DEADLINE,
+                failure_kind=FailureKind.TIMEOUT,
+                observed_at=now,
+            )
+        if not matches:
+            return SourceOutcome.empty(data=[], observed_at=now)
+        try:
+            stats = parse_stats_safe(self._docker(["stats", "--no-stream", "--format", "{{json .}}"], ctx=ctx))
+        except (PlatformError, PermissionError) as exc:
+            rows = _resource_rows_without_stats(matches)
+            kind = _failure_kind(exc)
+            reason = _reason(exc)
+            if rows:
+                return SourceOutcome.partial(
+                    data=rows,
+                    reason=reason,
+                    failure_kind=kind,
+                    failed_items=(FailedItem(item_id="docker stats", reason=reason, failure_kind=kind),),
+                    observed_at=now,
+                )
+            return SourceOutcome.unavailable(
+                reason=reason,
+                failure_kind=kind,
+                observed_at=now,
+            )
         rows: list[ResourceRow] = []
         for match in matches:
             for fact in match.containers:
@@ -151,37 +264,52 @@ class DockerAdapter:
                         cpu_pct=sample.cpu_pct if sample is not None else None,
                     )
                 )
-        return rows
+        if not rows:
+            return SourceOutcome.empty(data=[], observed_at=now)
+        return SourceOutcome.success(rows, observed_at=now)
 
     def engine_info(self) -> DependencyStatus:
         """Статус Docker Engine для ``info``: доступность и версия сервера.
 
-        Никогда не бросает при недоступном docker — причина уходит в ``note``
-        (матрица §11.2: ``info`` — отчёт, всегда exit 0).
+        Никогда не бросает при недоступном docker — причина уходит в ``note``,
+        классификация — в ``failure_kind`` (матрица §11.2: ``info`` — отчёт,
+        всегда exit 0).
         """
         try:
             out = self._docker(["version", "--format", "json"], check=False)
             version = docker_parse.parse_server_version(out)
-        except (PlatformError, ValueError) as exc:
-            return DependencyStatus(name="docker", available=False, note=str(exc))
+        except (PlatformError, PermissionError, ValueError) as exc:
+            kind = _failure_kind(exc) if isinstance(exc, (PlatformError, PermissionError)) else FailureKind.UNKNOWN
+            return DependencyStatus(name="docker", available=False, note=_reason(exc), failure_kind=kind)
         if version is None:
             return DependencyStatus(
                 name="docker",
                 available=False,
                 note="Сервер Docker не отвечает: в docker version нет данных Server.",
+                failure_kind=FailureKind.UNKNOWN,
             )
         return DependencyStatus(name="docker", available=True, version=version)
 
-    def _docker(self, args: list[str], *, check: bool = True) -> str:
-        """Один subprocess-вызов docker: argv-массив + timeout; stdout как текст.
+    def _docker(self, args: list[str], *, check: bool = True, ctx: ExecutionContext | None = None) -> str:
+        """Один subprocess-вызов docker: argv-массив + эффективный timeout; stdout как текст.
 
         Raises:
-            PlatformError: ``docker_unavailable`` — бинарь не найден, демон не
-                отвечает (non-zero при ``check=True``) или превышен таймаут.
+            PlatformError: ``docker_unavailable`` — бинарь не найден/нет прав,
+                демон не отвечает (non-zero при ``check=True``), превышен
+                таймаут или истёк бюджет ``ctx``.
         """
+        remaining = _remaining(ctx)
+        if remaining is not None and remaining <= 0:
+            raise PlatformError(
+                code="docker_unavailable",
+                message=f"Docker недоступен: истёк deadline (docker {args[0]}).",
+                object="docker",
+                cause=TimeoutError(_REASON_DEADLINE),
+            )
+        timeout = DOCKER_TIMEOUT if remaining is None else max(0.0, min(DOCKER_TIMEOUT, remaining))
         argv = ["docker", *args]
         try:
-            proc = self._run(argv, capture_output=True, text=True, check=check, timeout=DOCKER_TIMEOUT)
+            proc = self._run(argv, capture_output=True, text=True, check=check, timeout=timeout)
         except FileNotFoundError as exc:
             raise PlatformError(
                 code="docker_unavailable",
@@ -189,10 +317,17 @@ class DockerAdapter:
                 object="docker",
                 cause=exc,
             ) from exc
+        except PermissionError as exc:
+            raise PlatformError(
+                code="docker_unavailable",
+                message=_REASON_PERMISSION_DENIED,
+                object="docker",
+                cause=exc,
+            ) from exc
         except subprocess.TimeoutExpired as exc:
             raise PlatformError(
                 code="docker_unavailable",
-                message=f"Docker недоступен: превышен таймаут {DOCKER_TIMEOUT:g} с (docker {args[0]}).",
+                message=f"Docker недоступен: превышен таймаут {timeout:g} с (docker {args[0]}).",
                 object="docker",
                 cause=exc,
             ) from exc
@@ -205,6 +340,11 @@ class DockerAdapter:
                 cause=exc,
             ) from exc
         return proc.stdout or ""
+
+
+def _resource_rows_without_stats(matches: list[ServiceMatch]) -> list[ResourceRow]:
+    """Строки ресурсов без метрик stats (M4): контейнеры сохраняются, поля ``None``."""
+    return [ResourceRow(service=match.service, container=fact.name) for match in matches for fact in match.containers]
 
 
 def parse_ps_safe(text: str) -> list[docker_parse.PsEntry]:
