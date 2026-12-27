@@ -1,0 +1,5 @@
+tests/unit/test_apprise_notifier.py::TestAppriseNotifier::test_send_with_apprise_success
+tests/unit/test_apprise_notifier.py::TestAppriseNotifier::test_send_backup_completed
+tests/unit/test_apprise_notifier.py::TestAppriseNotifier::test_send_backup_failed
+tests/unit/test_apprise_notifier.py::TestAppriseNotifier::test_send_retention_pruned
+tests/unit/test_service_endpoints.py::TestSharedModelTests::test_backup_response_model_shared

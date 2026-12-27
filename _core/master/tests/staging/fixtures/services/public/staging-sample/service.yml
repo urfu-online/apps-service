@@ -1,0 +1,25 @@
+name: staging-sample
+display_name: "Staging Backup Fixture"
+version: "1.0.0"
+description: "Fixture-сервис staging-харнесса бэкапов (T0.2/T2.8)"
+type: docker-compose
+visibility: public
+
+routing:
+  - type: subfolder
+    base_domain: localhost
+    path: /staging-sample
+    internal_port: 8000
+    container_name: staging-sample
+
+health:
+  enabled: false
+  endpoint: /health
+
+backup:
+  enabled: true
+  schedule: "0 2 * * *"
+  retention_days: 14
+  paths:
+    - .
+  databases: []
