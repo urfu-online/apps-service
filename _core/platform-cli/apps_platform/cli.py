@@ -51,6 +51,7 @@ from pathlib import Path
 from typing import Final, cast
 
 import typer
+from typer import rich_utils
 
 try:  # typer >= 0.16 вендорит click (typer._click); исключения Typer — свои.
     from typer._click.exceptions import ClickException, MissingParameter, UsageError
@@ -74,7 +75,7 @@ from apps_platform.core.ports import (
     MasterGateway,
     ServiceDiscovery,
 )
-from apps_platform.ui.console import ColorPolicy
+from apps_platform.ui.console import ColorPolicy, colors_enabled
 from apps_platform.ui.renderers import RenderedOut, RendererRegistry, RenderFormat, register_defaults
 
 __all__ = [
@@ -308,6 +309,26 @@ def _default_adapters(config: AppConfig) -> dict[str, object]:
     }
 
 
+def _configure_typer_colors(opts: GlobalOpts) -> None:
+    """Привести цвета help/ошибок Typer к политике §12.1 (:class:`ColorPolicy`).
+
+    Typer (``typer.rich_utils``, 0.29.3) на этапе импорта ставит
+    ``FORCE_TERMINAL=True``, если в env есть ``GITHUB_ACTIONS``/
+    ``FORCE_COLOR``/``PY_COLORS``, — в GitHub Actions help рендерится с ANSI
+    даже в пайп, вопреки политике «только TTY + нет NO_COLOR/TERM=dumb/
+    --no-color». ``_get_rich_console()`` читает модульные ``FORCE_TERMINAL``
+    и ``COLOR_SYSTEM`` при каждом рендере, поэтому перезапись здесь (до
+    рендера) достаточна; ``_TYPER_FORCE_DISABLE_TERMINAL`` читается только
+    при импорте и постфактум не действует.
+
+    Вызывается в :func:`create_app` и :func:`run_app` — обоих путях до
+    рендера help/ошибок Typer (реальный entrypoint и in-process CliRunner).
+    """
+    enabled = colors_enabled(sys.stdout, no_color=opts.no_color)
+    rich_utils.FORCE_TERMINAL = enabled
+    rich_utils.COLOR_SYSTEM = "auto" if enabled else None
+
+
 def _stdout_is_tty(policy: ColorPolicy) -> bool:
     """TTY-политика канала stdout (без учёта цвета): интерактивный вывод или пайп.
 
@@ -486,6 +507,7 @@ def create_app(opts: GlobalOpts | None = None) -> typer.Typer:
     (поздняя регистрация Typer перезаписывает одноимённую раннюю).
     """
     active_opts = opts if opts is not None else GlobalOpts()
+    _configure_typer_colors(active_opts)
     app = typer.Typer(
         name="platform",
         help="Управление платформой: status, info, service, diag, backup, proxy (§7.2).",
@@ -605,6 +627,7 @@ def run_app(app: typer.Typer, argv: Sequence[str], opts: GlobalOpts) -> int:
     Exceptions, случившиеся **до** сборки реестра (в ``_build_renderers``)
     или внутри обработчиков, уходят в fallback-boundary :func:`main`.
     """
+    _configure_typer_colors(opts)
     registry = _build_renderers(opts)
     try:
         command = typer.main.get_command(app)

@@ -19,6 +19,10 @@ from __future__ import annotations
 from collections.abc import Mapping
 from pathlib import Path
 
+import pytest
+from typer.testing import CliRunner
+
+from apps_platform.cli import create_app
 from tests.fixtures.support import make_env, make_ops_project, run_platform2, run_platform2_tty, strip_ansi
 
 #: Окружение TTY-прогона «цвет разрешён»: NO_COLOR снят, TERM задан.
@@ -84,6 +88,12 @@ class TestTTYColors:
         assert code == 0
         assert "\x1b" in stdout
 
+    def test_help_colored_on_tty_with_github_actions_env(self, tmp_path: Path) -> None:
+        """``GITHUB_ACTIONS=true`` не отменяет политику на TTY: help цветной."""
+        code, stdout, _ = tty_cli(tmp_path, "--help", overrides={**_COLOR_OK, "GITHUB_ACTIONS": "true"})
+        assert code == 0
+        assert "\x1b" in stdout
+
 
 class TestNonTTY:
     """Перенаправление (pipe) само по себе гасит цвет — даже при ``TERM`` (§12.1)."""
@@ -105,6 +115,27 @@ class TestNonTTY:
         assert result.returncode == 2
         assert "\x1b" not in result.stdout
         assert "\x1b" not in result.stderr
+
+    def test_no_ansi_help_non_tty_with_github_actions_env(self, tmp_path: Path) -> None:
+        """Регрессия CI: ``GITHUB_ACTIONS=true`` без ``NO_COLOR`` в пайпе — без ANSI.
+
+        Typer на импорте ставит ``FORCE_TERMINAL=True`` при ``GITHUB_ACTIONS``
+        в env; политика §12.1 обязана переопределить это до рендера help.
+        """
+        env = make_env(tmp_path, {"NO_COLOR": None, "TERM": "xterm-256color", "GITHUB_ACTIONS": "true"})
+        help_result = run_platform2(("--help",), cwd=tmp_path, env=env)
+        assert help_result.returncode == 0
+        assert "\x1b" not in help_result.stdout
+        assert "\x1b" not in help_result.stderr
+
+    def test_no_ansi_help_in_process_with_github_actions_env(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """In-process CliRunner: ``create_app`` в non-TTY с ``GITHUB_ACTIONS`` — help без ANSI."""
+        monkeypatch.setenv("GITHUB_ACTIONS", "true")
+        monkeypatch.setenv("TERM", "xterm-256color")
+        monkeypatch.delenv("NO_COLOR", raising=False)
+        result = CliRunner().invoke(create_app(), ["--help"], catch_exceptions=False)
+        assert result.exit_code == 0
+        assert "\x1b" not in result.output
 
 
 class TestTTYStatusIncremental:
