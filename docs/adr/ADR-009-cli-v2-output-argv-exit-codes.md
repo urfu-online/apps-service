@@ -1,7 +1,7 @@
 # ADR-009: Выходной registry, argv-валидация и совместимость exit-кодов platform-cli v2
 
 - **Статус**: accepted (2026-12-27, remediation-план ветки `platform-cli-v2`)
-- **Связанные**: уточняет [ADR-003](../../_core/platform-cli/docs/adr/ADR-003-results-presenters-errors.md);
+- **Связанные**: уточняет [ADR-003](https://github.com/urfu-online/apps-service/blob/main/_core/platform-cli/docs/adr/ADR-003-results-presenters-errors.md);
   [ADR-007](ADR-007-cli-v2-port-contracts.md),
   [ADR-008](ADR-008-manifest-routing-contract.md)
 - **Findings**: M8, M9 (три независимых корня, X14)

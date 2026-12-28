@@ -22,16 +22,16 @@
 
 Остаются в силе (не перезаписываются); новые ADR их уточняют в указанных частях:
 
-- [ADR-001: Модель исполнения platform CLI v2](../../_core/platform-cli/docs/adr/ADR-001-runtime-model.md)
+- [ADR-001: Модель исполнения platform CLI v2](https://github.com/urfu-online/apps-service/blob/main/_core/platform-cli/docs/adr/ADR-001-runtime-model.md)
   — синхронное ядро + потоки. **Уточняется ADR-007:** deadline создаётся в
   начале `run` и передаётся в порты/адаптеры как `ExecutionContext`; остальные
   положения (синхронность, ThreadPoolExecutor, `--watch`) без изменений.
-- [ADR-002: Composition и порты](../../_core/platform-cli/docs/adr/ADR-002-composition-and-ports.md)
+- [ADR-002: Composition и порты](https://github.com/urfu-online/apps-service/blob/main/_core/platform-cli/docs/adr/ADR-002-composition-and-ports.md)
   — `Ctx`, закрытый список 8 портов. **Уточняется ADR-007/ADR-009:**
   `AppConfig` обязателен в конструкторах адаптеров (lazy-resolver удаляется),
   сигнатуры портов получают `ExecutionContext`, результат-контракт —
   `SourceOutcome<T>`; реестр рендереров принадлежит composition root.
-- [ADR-003: Результат → рендер → ошибки](../../_core/platform-cli/docs/adr/ADR-003-results-presenters-errors.md)
+- [ADR-003: Результат → рендер → ошибки](https://github.com/urfu-online/apps-service/blob/main/_core/platform-cli/docs/adr/ADR-003-results-presenters-errors.md)
   — результаты/рендереры/ошибки. **Уточняется ADR-009:** реестр рендереров —
   экземпляр в `Ctx` (без глобального `RENDERERS`), `UserPrefs`/`compact`
   передаются в рендеры; закрытый реестр ошибок §12.4 не меняется.

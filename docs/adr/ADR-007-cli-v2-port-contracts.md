@@ -1,9 +1,9 @@
 # ADR-007: Контракты портов platform-cli v2 — AppConfig из composition root, SourceOutcome, health failure taxonomy и сквозной ExecutionContext
 
 - **Статус**: accepted (2026-12-27, remediation-план ветки `platform-cli-v2`)
-- **Связанные**: уточняет [ADR-001](../../_core/platform-cli/docs/adr/ADR-001-runtime-model.md),
-  [ADR-002](../../_core/platform-cli/docs/adr/ADR-002-composition-and-ports.md),
-  [ADR-003](../../_core/platform-cli/docs/adr/ADR-003-results-presenters-errors.md);
+- **Связанные**: уточняет [ADR-001](https://github.com/urfu-online/apps-service/blob/main/_core/platform-cli/docs/adr/ADR-001-runtime-model.md),
+  [ADR-002](https://github.com/urfu-online/apps-service/blob/main/_core/platform-cli/docs/adr/ADR-002-composition-and-ports.md),
+  [ADR-003](https://github.com/urfu-online/apps-service/blob/main/_core/platform-cli/docs/adr/ADR-003-results-presenters-errors.md);
   [ADR-008](ADR-008-manifest-routing-contract.md),
   [ADR-009](ADR-009-cli-v2-output-argv-exit-codes.md)
 - **Findings**: H6, H8, H9, H10, M4–M7, X11, X12 (M8/M9 — в ADR-009)
