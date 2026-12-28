@@ -114,3 +114,29 @@
 2. совместимость `platform2` с Docker CLI 20.10 (HIGH/MEDIUM);
 3. `manifest/name-mismatch` core, health-placeholder, `master_url` CLI, watchfiles-спам (MEDIUM);
 4. зелёный CI PR #62 (3 job'а).
+
+---
+
+## 5. Повторная приёмка после исправлений — `5d4a2ae` (2026-12-28)
+
+**SHA:** `5d4a2ae713b1e3823d4d12d874a317a0021bc10f` (PR #62, CI: все 5 проверок SUCCESS).
+**Стенд:** yoga, обновлён с `3f6e3b4` fast-forward; бэкап `20261228-pre-5d4a2ae`.
+
+### Подтверждено PASS
+
+- `/admin` через Caddy: `/admin` и `/admin/` → 200 (форма входа, `action="/admin/login"`); `POST /admin/login` → 303 на `https://localhost/admin/`; с cookie `/admin/`, `/admin/services`, `/admin/logs`, `/admin/backups` → 200; `/admin/_nicegui/...` → 200, корневой `/_nicegui/...` → 404; WebSocket upgrade `/admin/_nicegui_ws/socket.io/...` → 101; polling → 200; анонимный Socket.IO → 401.
+- Визуальный осмотр: форма входа и главная страница отрисованы в headless Chrome (карточки, таблица сервисов). На скриншоте в headless был баннер «Connection lost» — артефакт virtual-time; через Caddy WebSocket upgrade 101 и polling 200 проверены отдельно.
+- `manifest/name-mismatch` исчез; логи после рестарта без ошибок. При первом старте после переименования — один WARNING `config sync: service=platform-master отсутствует в FS-каталоге — удаляется из проекции` (миграция старой SQL-проекции), далее чисто.
+- Health placeholder не утекает: ошибка core `Cannot connect to host localhost:443 ...` (на стенде `PLATFORM_DOMAIN=localhost`; ожидаемо, не `${...}`).
+- `watchfiles`: 0 строк за 2 минуты при активных записях support.
+- CLI: `service list` → 5 сервисов (master, support, test-*), core-каталоги без `service.yml` отфильтрованы; `master_url` из `.ops-config.local.yml` работает (`info`: master доступен при `PLATFORM_SSL_VERIFY=false`); Docker в `info` читается через fallback (20.10.24).
+- Kopia staging на `5d4a2ae`: `smoke`, `fresh-db`, `existing-db`, `scheduled` — PASS.
+- Support-интеграция после рестарта: `help.openedu.urfu.ru/` 200, `vk/health` 200, `max/health` 503 `not_configured`, `examurfu/tickets {}` 400, внешний `internal/zammad-outbound` 404, `help.urfu.online/` 200.
+
+### Остаточные находки (не блокеры прода; передано ответственному за ревью)
+
+1. **UI показывает сырой placeholder**: в колонке «Маршруты» Platform Master отображается `📁 ${PLATFORM_DOMAIN:-localhost}/admin` вместо `https://localhost/admin` (env-резолв добавлен в HealthChecker, но не в UI-представление routing). Воспроизводится в HTML таблицы (`&#36;{PLATFORM_DOMAIN:-localhost}/admin`).
+2. **CLI `status` на Docker CLI 20.10.24**: fallback `docker ps -a --format "{{json .}}"` на стенде занимает 20–31 сек (обычный `docker ps -a` — 0.05 сек), deadline CLI 10 сек истёк → `Docker недоступен`, health «дедлайн исчерпан», 0 из 5; `info` (fallback version) и `service list` работают. На проде Docker 29.8.2 (`--format json`) проблемы нет; если fallback для старого CLI нужен — заменить команду ps; мелочь: `InsecureRequestWarning` при `PLATFORM_SSL_VERIFY=false`.
+3. LOW: `platform2 status` дергает `/api/health/snapshot` (заглушка, эндпоинта нет) → в логе master WARNING `nicegui: http://localhost/api/health/snapshot not found`; CLI обрабатывает как unavailable.
+4. LOW (pre-existing): при рестарте master `shutdown step health_checker.close failed: 'coroutine' object is not callable`.
+5. UI-статусы сервисов `unknown`, карточки «Запущено 0 / Остановлено 0» — контейнеры без label `platform.service` (известный S-14 backlog, вне текущего набора).
