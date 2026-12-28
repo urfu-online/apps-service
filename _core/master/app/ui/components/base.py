@@ -1,8 +1,10 @@
 """Базовые UI компоненты для Platform Manager."""
 from nicegui import ui
+from collections.abc import Mapping
 from typing import Callable, Optional
 
 from app.core.access import authorized_callback
+from app.core.env_resolver import resolve_env_placeholder
 
 
 async def _logout_click() -> None:
@@ -158,30 +160,59 @@ def create_empty_state(icon: str, message: str, action_label: Optional[str] = No
             ).props('unelevated').classes('mt-4')
 
 
-def format_routing(service) -> str:
+def format_routing(service, env: Optional[Mapping[str, str]] = None) -> str:
     """Форматирование маршрутов сервиса для отображения в UI.
 
     Поддерживает все типы маршрутов из RoutingConfigModel:
     domain, subfolder, port, auto_subdomain, path.
+
+    ``domain``/``base_domain`` проходят общий env-резолвер
+    ``${VAR}``/``${VAR:-default}`` (``app.core.env_resolver``, как
+    HealthChecker): показывается resolved URL (``https://host``,
+    ``https://host/path``, ``https://{service}.{base}``,
+    ``https://{domain}{path}/*``); неразрешённый placeholder никогда не
+    отдаётся сырым ``${...}`` — вместо него ``—`` с warning-иконкой.
     """
     routing = getattr(service, 'routing', None) or []
     if not routing:
         return '—'
 
+    def _resolve(value: Optional[str]) -> Optional[str]:
+        if not value:
+            return None
+        return resolve_env_placeholder(value, env) or None
+
+    def _with_leading_slash(path: Optional[str]) -> str:
+        if not path:
+            return ''
+        return path if path.startswith('/') else f'/{path}'
+
     parts = []
     for route in routing:
         rtype = route.type
         if rtype == 'domain':
-            parts.append(f"🌐 {route.domain}")
+            host = _resolve(route.domain)
+            parts.append(f"🌐 https://{host}" if host else "⚠️ —")
         elif rtype == 'subfolder':
-            parts.append(f"📁 {route.base_domain}{route.path}")
+            host = _resolve(route.base_domain)
+            if host:
+                parts.append(f"📁 https://{host}{_with_leading_slash(route.path)}")
+            else:
+                parts.append("⚠️ —")
         elif rtype == 'port':
             parts.append(f"🔌 :{route.port}")
         elif rtype == 'auto_subdomain':
-            base = route.base_domain or 'apps.urfu.online'
-            parts.append(f"🤖 {service.name}.{base}")
+            base = _resolve(route.base_domain or 'apps.urfu.online')
+            parts.append(f"🤖 https://{service.name}.{base}" if base else "⚠️ —")
         elif rtype == 'path':
-            parts.append(f"🧩 {route.domain}{route.path}/*" if route.domain else f"🧩 {route.path}/*")
+            if route.domain:
+                host = _resolve(route.domain)
+                if host:
+                    parts.append(f"🧩 https://{host}{_with_leading_slash(route.path)}/*")
+                else:
+                    parts.append("⚠️ —")
+            else:
+                parts.append(f"🧩 {route.path}/*")
 
     return ' • '.join(parts) if parts else '—'
 

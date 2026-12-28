@@ -1,54 +1,17 @@
 import asyncio
-import os
-import re
-from collections.abc import Mapping
 import aiohttp
 from typing import Dict, Optional
 import logging
 from datetime import datetime, timezone
 
+from app.core.env_resolver import resolve_env_placeholder, unresolved_placeholder_names
 from app.services.discovery import ServiceManifest
 
 # Настройка логирования
 logger = logging.getLogger(__name__)
 
-# Env-placeholder вида ${VAR} / ${VAR:-default} в routing.domain/base_domain
-# (как в CaddyManager._replace_env_vars / platform-cli manifest_contract).
-_ENV_PLACEHOLDER_RE = re.compile(r"\$\{([A-Za-z0-9_]+)(?::-([^}]*))?\}")
-
-
-def resolve_env_placeholder(
-    value: str,
-    env: Optional[Mapping[str, str]] = None,
-) -> Optional[str]:
-    """Безопасно разрешить ``${VAR}``/``${VAR:-default}`` в строке.
-
-    Семантика ``:-`` (shell): непустое значение переменной окружения;
-    иначе непустой ``default``; иначе placeholder неразрешён — возвращается
-    ``None``, и сырой ``${...}`` вызывающему отдавать нельзя.
-    """
-    environ: Mapping[str, str] = os.environ if env is None else env
-    unresolved = False
-
-    def _replace(match: re.Match[str]) -> str:
-        nonlocal unresolved
-        var_name = match.group(1)
-        default = match.group(2)
-        current = environ.get(var_name)
-        if current:
-            return current
-        if default:
-            return default
-        unresolved = True
-        return ""
-
-    resolved = _ENV_PLACEHOLDER_RE.sub(_replace, value)
-    return None if unresolved else resolved
-
-
-def _unresolved_placeholder_names(value: str) -> list[str]:
-    """Имена переменных placeholder'ов (без сырого ``${...}``) для сообщений."""
-    return [match.group(1) for match in _ENV_PLACEHOLDER_RE.finditer(value)]
+# ``resolve_env_placeholder`` реэкспортируется для обратной совместимости
+# импортов из этого модуля; реализация — общий резолвер app.core.env_resolver.
 
 
 def _parse_timeout(timeout_str: str) -> float:
@@ -184,7 +147,7 @@ class HealthChecker:
     @staticmethod
     def _unresolved_env_error(service: ServiceManifest, raw_value: str) -> str:
         """Понятная причина неразрешённого placeholder'а (без ``${...}``)."""
-        names = ", ".join(sorted(set(_unresolved_placeholder_names(raw_value))))
+        names = ", ".join(sorted(set(unresolved_placeholder_names(raw_value))))
         detail = f" (variables: {names})" if names else ""
         return (
             f"Unresolved env placeholder in health-check domain "

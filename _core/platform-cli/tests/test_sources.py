@@ -1229,6 +1229,26 @@ def test_parse_ps_rejects_missing_id_and_corrupt_output() -> None:
         docker_parse.parse_ps("not json\n")
 
 
+def test_parse_ps_ids_short_and_full_hex() -> None:
+    """``docker ps -a -q``: короткие (12) и полные (64) hex-ID по строкам; пустые строки пропускаются."""
+    full_id = "a" * 64
+    text = f"abc123def456\n\n  {full_id}  \n"
+    assert docker_parse.parse_ps_ids(text) == ["abc123def456", full_id]
+    assert docker_parse.parse_ps_ids("") == []
+    assert docker_parse.parse_ps_ids("\n\n") == []
+
+
+@pytest.mark.parametrize(
+    "garbage",
+    ["json", "oops", "abc123", "g" * 12, "a" * 13, "a" * 63, "abc123def45!"],
+    ids=["legacy-literal", "word", "too-short", "non-hex", "13-chars", "63-chars", "punctuation"],
+)
+def test_parse_ps_ids_rejects_garbage(garbage: str) -> None:
+    """Мусор в ``docker ps -a -q`` (в т.ч. литерал ``json`` CLI 20.10) — строгий ``ValueError``."""
+    with pytest.raises(ValueError):
+        docker_parse.parse_ps_ids(f"{garbage}\n")
+
+
 def test_parse_inspect_prod_slice() -> None:
     """``docker inspect`` прод-среза: compose-метки, ``platform.*``, сети→IP, порты, restart, health, mem."""
     facts = _prod_facts()
@@ -1644,8 +1664,10 @@ def test_corrupt_docker_output_is_unavailable_outcome() -> None:
 class _FormatRunner:
     """FakeRunner по ключу «(подкоманда, ``--format``)» — сценарии legacy Docker CLI 20.10.
 
-    CLI 20.10 на ``--format json`` печатает литерал ``json``; универсальный
-    ``--format '{{json .}}'`` понимают и старый, и новый CLI.
+    CLI 20.10 на ``--format json`` печатает литерал ``json``. Для ``ps``
+    fallback — быстрый ``docker ps -a -q`` (ключ ``("ps", "")``, без
+    ``--format``): ``{{json .}}`` на стенде занимает 20–31 с. Для
+    ``version`` остаётся универсальный ``--format '{{json .}}'``.
     """
 
     def __init__(
@@ -1672,12 +1694,17 @@ class _FormatRunner:
 _LEGACY_JSON_LITERAL = "json\n"
 
 
-def test_container_facts_legacy_cli_falls_back_to_universal_format() -> None:
-    """Приёмка yoga: CLI 20.10 печатает ``json`` → повтор с ``{{json .}}``, факты собраны."""
+def _prod_ps_ids_text() -> str:
+    """Строки ``docker ps -a -q`` для прод-среза (ID из JSONL-вывода ps)."""
+    return "".join(f"{entry.id}\n" for entry in docker_parse.parse_ps(_fixture(PROD_PS)))
+
+
+def test_container_facts_legacy_cli_falls_back_to_ps_q_ids() -> None:
+    """Приёмка yoga: CLI 20.10 печатает ``json`` → быстрый ``ps -a -q`` → ``inspect`` по ID."""
     runner = _FormatRunner(
         {
             ("ps", "json"): _LEGACY_JSON_LITERAL,
-            ("ps", "{{json .}}"): _fixture(PROD_PS),
+            ("ps", ""): _prod_ps_ids_text(),
             ("inspect", ""): _fixture(PROD_INSPECT),
         }
     )
@@ -1686,9 +1713,10 @@ def test_container_facts_legacy_cli_falls_back_to_universal_format() -> None:
     assert outcome.kind is OutcomeKind.SUCCESS
     facts = outcome.data
     assert facts is not None and len(facts) == 14
+    assert runner.calls[0] == ["docker", "ps", "-a", "--format", "json"]
+    assert runner.calls[1] == ["docker", "ps", "-a", "-q"]
     assert [call[1] for call in runner.calls] == ["ps", "ps", "inspect"]
-    assert runner.calls[0][-1] == "json"
-    assert runner.calls[1][-1] == "{{json .}}"
+    assert set(runner.calls[2][2:]) == {entry.id for entry in docker_parse.parse_ps(_fixture(PROD_PS))}
 
 
 def test_engine_info_legacy_cli_falls_back_to_universal_format() -> None:
@@ -1705,16 +1733,18 @@ def test_engine_info_legacy_cli_falls_back_to_universal_format() -> None:
     assert [call[-1] for call in runner.calls] == ["json", "{{json .}}"]
 
 
-def test_container_facts_both_formats_invalid_is_typed_unavailable() -> None:
-    """Оба формата невалидны → typed ``unavailable`` (не сырой ``ValueError``), вызовы видны."""
-    runner = _FormatRunner({("ps", "json"): _LEGACY_JSON_LITERAL, ("ps", "{{json .}}"): "oops\n"})
+def test_container_facts_both_ps_outputs_invalid_is_typed_unavailable() -> None:
+    """Primary и ``-q`` fallback невалидны → typed ``unavailable`` (не сырой ``ValueError``)."""
+    runner = _FormatRunner({("ps", "json"): _LEGACY_JSON_LITERAL, ("ps", ""): "oops\n"})
     outcome = DockerAdapter(_DUMMY_CONFIG, runner=runner).container_facts(_ctx())
 
     assert outcome.kind is OutcomeKind.UNAVAILABLE
     assert outcome.data is None
     assert outcome.failure_kind is FailureKind.UNKNOWN
     assert outcome.reason and "разобрать" in outcome.reason
-    assert [call[-1] for call in runner.calls] == ["json", "{{json .}}"]
+    assert runner.calls[0] == ["docker", "ps", "-a", "--format", "json"]
+    assert runner.calls[1] == ["docker", "ps", "-a", "-q"]
+    assert len(runner.calls) == 2
 
 
 def test_engine_info_both_formats_invalid_is_report_not_exception() -> None:
@@ -1734,10 +1764,10 @@ def test_engine_info_both_formats_invalid_is_report_not_exception() -> None:
 
 
 def test_container_facts_fallback_timeout_is_typed_unavailable() -> None:
-    """Испорченный primary-вывод + timeout на fallback-попытке → typed ``unavailable(timeout)``."""
+    """Испорченный primary-вывод + timeout на ``-q`` fallback → typed ``unavailable(timeout)``."""
     runner = _FormatRunner(
         {("ps", "json"): _LEGACY_JSON_LITERAL},
-        errors={("ps", "{{json .}}"): subprocess.TimeoutExpired(["docker", "ps"], 10.0)},
+        errors={("ps", ""): subprocess.TimeoutExpired(["docker", "ps"], 10.0)},
     )
     outcome = DockerAdapter(_DUMMY_CONFIG, runner=runner).container_facts(_ctx())
 
@@ -1745,12 +1775,27 @@ def test_container_facts_fallback_timeout_is_typed_unavailable() -> None:
     assert outcome.data is None
     assert outcome.failure_kind is FailureKind.TIMEOUT
     assert outcome.reason and "таймаут" in outcome.reason
-    assert [call[-1] for call in runner.calls] == ["json", "{{json .}}"]
+    assert runner.calls[0] == ["docker", "ps", "-a", "--format", "json"]
+    assert runner.calls[1] == ["docker", "ps", "-a", "-q"]
+    assert len(runner.calls) == 2
+
+
+def test_container_facts_primary_transport_error_is_not_retried() -> None:
+    """Транспортный отказ primary ``ps`` не дублируется fallback-вызовом."""
+    runner = _FormatRunner(
+        {},
+        errors={("ps", "json"): subprocess.TimeoutExpired(["docker", "ps"], 10.0)},
+    )
+    outcome = DockerAdapter(_DUMMY_CONFIG, runner=runner).container_facts(_ctx())
+
+    assert outcome.kind is OutcomeKind.UNAVAILABLE
+    assert outcome.failure_kind is FailureKind.TIMEOUT
+    assert runner.calls == [["docker", "ps", "-a", "--format", "json"]]
 
 
 def test_container_facts_fallback_respects_context_budget() -> None:
     """Fallback уважает ``ctx``: нулевой остаток — ни одного вызова subprocess, typed timeout."""
-    runner = _FormatRunner({("ps", "json"): _LEGACY_JSON_LITERAL, ("ps", "{{json .}}"): _fixture(PROD_PS)})
+    runner = _FormatRunner({("ps", "json"): _LEGACY_JSON_LITERAL, ("ps", ""): _prod_ps_ids_text()})
 
     expired = DockerAdapter(_DUMMY_CONFIG, runner=runner).container_facts(_expired_ctx())
 
@@ -2513,6 +2558,46 @@ def test_t7_request_uses_timeout_and_tls_policy() -> None:
     _url, kwargs = http.calls[0]
     assert kwargs["timeout"] == master_source.MASTER_TIMEOUT
     assert kwargs["verify"] is False
+
+
+def _warning_http_get() -> Callable[..., T7FakeResponse]:
+    """Fake ``requests.get``, эмулирующий urllib3 ``InsecureRequestWarning``."""
+    import warnings as _warnings
+
+    from urllib3.exceptions import InsecureRequestWarning
+
+    def _get(url: str, **kwargs: object) -> T7FakeResponse:
+        _warnings.warn(InsecureRequestWarning("unverified HTTPS request"), stacklevel=2)
+        return T7FakeResponse(200, {"status": "ok"})
+
+    return _get
+
+
+def test_t7_insecure_warning_suppressed_when_ssl_verify_off() -> None:
+    """``PLATFORM_SSL_VERIFY=false``: urllib3 warning не печатается наружу."""
+    import warnings
+
+    adapter = MasterAdapter(_t7_config(ssl_verify=False), http_get=_warning_http_get())
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        info = adapter.info()
+
+    assert info.available is True
+
+
+def test_t7_insecure_warning_not_suppressed_when_ssl_verify_on() -> None:
+    """При включённой проверке warning не скрывается (только узкое подавление)."""
+    import warnings
+
+    from urllib3.exceptions import InsecureRequestWarning
+
+    adapter = MasterAdapter(_t7_config(ssl_verify=True), http_get=_warning_http_get())
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        info = adapter.info()
+
+    assert info.available is True
+    assert any(issubclass(item.category, InsecureRequestWarning) for item in caught)
 
 
 def test_t7_default_http_getter_is_requests_get(monkeypatch: pytest.MonkeyPatch) -> None:

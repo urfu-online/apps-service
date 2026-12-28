@@ -16,10 +16,13 @@ docker живут в ``core/docker_parse.py`` (§10.5: перенос логик
 - ``engine_info()`` — ``DependencyStatus`` (отчёт ``info``, всегда exit 0).
 
 Формат JSON-вывода (находка приёмки yoga): ``--format json`` понимают свежие
-Docker CLI, а CLI 20.10 печатает литерал ``json`` — для ``ps`` и ``version``
-есть fallback на универсальный ``--format '{{json .}}'`` (поддерживается и
-старым, и новым CLI); ``stats`` изначально вызывает ``{{json .}}``. Fallback
-только при неразобранном выводе; транспортные отказы не повторяются.
+Docker CLI, а CLI 20.10 печатает литерал ``json``. Для ``version`` fallback —
+универсальный ``--format '{{json .}}'`` (быстрый и на старом CLI). Для ``ps``
+fallback ``{{json .}}`` на стенде занимает 20–31 с и не укладывается в
+deadline — вместо него быстрый ``docker ps -a -q`` (строки ID, строгая
+валидация в ``parse_ps_ids``) и далее обычный ``docker inspect`` по ID;
+``stats`` изначально вызывает ``{{json .}}``. Fallback только при
+неразобранном выводе; транспортные отказы не повторяются.
 
 Деградация §11.2 (матрица): для ``status``/``info`` docker — опциональный
 источник. Недоступность docker (нет бинаря/прав/демона/timeout/испорченный
@@ -73,9 +76,12 @@ Runner = Callable[..., subprocess.CompletedProcess[str]]
 #: Результат разбора JSON-вывода docker (``_docker_json``).
 _ParseResult = TypeVar("_ParseResult")
 
-#: Кандидаты ``--format`` по порядку: ``json`` (новый Docker CLI) и универсальный
-#: ``{{json .}}`` (поддерживается и старым CLI 20.10, печатающим литерал ``json``,
-#: и новым). Fallback — только при неразобранном выводе, не при отказе транспорта.
+#: Кандидаты ``--format`` для ``docker version``: ``json`` (новый Docker CLI)
+#: и универсальный ``{{json .}}`` (поддерживается и старым CLI 20.10,
+#: печатающим литерал ``json``, и новым; на стенде этот fallback быстрый).
+#: Для ``ps`` fallback другой — быстрый ``docker ps -a -q`` (см. ``_ps_entries``):
+#: ``{{json .}}`` на CLI 20.10 стенда занимает 20–31 с сверх deadline.
+#: Fallback — только при неразобранном выводе, не при отказе транспорта.
 _JSON_FORMAT_CANDIDATES: Final[tuple[str, ...]] = ("json", "{{json .}}")
 
 
@@ -158,7 +164,8 @@ class DockerAdapter:
     ``config`` обязателен (``AppConfig`` из composition root, ADR-007 §1);
     бюджет времени: каждый subprocess-вызов ограничен
     ``min(DOCKER_TIMEOUT, ctx.remaining())`` (потолок 10 с); весь сбор
-    ``container_facts`` — не более двух батч-вызовов docker плюс ``stat()`` по
+    ``container_facts`` — батч-вызовы ``ps`` (+ быстрый ``ps -a -q`` при
+    неразобранном legacy-выводе) и один ``inspect`` плюс ``stat()`` по
     ``LogPath``. Деградация — см. docstring модуля (§11.2).
     """
 
@@ -199,7 +206,7 @@ class DockerAdapter:
                 observed_at=now,
             )
         try:
-            entries = self._docker_json(["ps", "-a"], docker_parse.parse_ps, label="ps", ctx=ctx)
+            entries = self._ps_entries(ctx)
             if not entries:
                 return SourceOutcome.empty(data=[], observed_at=now)
             inspect_text = self._docker(["inspect", *(entry.id for entry in entries)], ctx=ctx)
@@ -303,6 +310,39 @@ class DockerAdapter:
             )
         return DependencyStatus(name="docker", available=True, version=version)
 
+    def _ps_entries(self, ctx: ExecutionContext | None = None) -> list[docker_parse.PsEntry]:
+        """Записи ``docker ps -a``: primary JSON, при неразобранном выводе — быстрый ``-q``.
+
+        CLI 20.10 на ``--format json`` печатает литерал ``json``; повтор
+        ``--format '{{json .}}'`` на стенде занимает 20–31 с и не укладывается
+        в deadline CLI, поэтому fallback — ``docker ps -a -q`` (строки ID,
+        строгая валидация ``parse_ps_ids``): вызывающий далее делает один
+        ``docker inspect`` по этим ID, имена/состояния берутся из inspect.
+        Fallback срабатывает только на испорченном выводе: транспортный
+        отказ (бинарь/права/deadline/timeout/non-zero) повтору не подлежит.
+        Бюджет ``ctx`` уважается на каждой попытке (см. ``_docker``).
+
+        Raises:
+            PlatformError: ``docker_unavailable`` — транспортный отказ любой
+                попытки; ``internal_error`` — вывод не разобран ни primary-,
+                ни fallback-командой.
+        """
+        text = self._docker(["ps", "-a", "--format", "json"], ctx=ctx)
+        try:
+            return docker_parse.parse_ps(text)
+        except ValueError:
+            ids_text = self._docker(["ps", "-a", "-q"], ctx=ctx)
+        try:
+            ids = docker_parse.parse_ps_ids(ids_text)
+        except ValueError as exc:
+            raise PlatformError(
+                code="internal_error",
+                message=f"Не удалось разобрать вывод docker ps: {exc}",
+                object="docker",
+                cause=exc,
+            ) from exc
+        return [docker_parse.PsEntry(id=container_id, name="", state=None) for container_id in ids]
+
     def _docker(self, args: list[str], *, check: bool = True, ctx: ExecutionContext | None = None) -> str:
         """Один subprocess-вызов docker: argv-массив + эффективный timeout; stdout как текст.
 
@@ -365,6 +405,8 @@ class DockerAdapter:
     ) -> _ParseResult:
         """Docker-вызов с JSON-разбором и fallback-форматом для старого CLI.
 
+        Используется только для ``docker version``: его fallback
+        ``--format '{{json .}}'`` на стенде быстрый (подтверждено приёмкой).
         ``--format json`` понимают свежие Docker CLI; CLI 20.10 печатает литерал
         ``json`` вместо разбора — при неразобранном выводе повтор с универсальным
         ``--format '{{json .}}'`` (поддерживается и старым, и новым CLI). Fallback
@@ -372,6 +414,7 @@ class DockerAdapter:
         (бинарь/права/deadline/timeout/non-zero) повтору не подлежит. Бюджет
         ``ctx`` уважается на каждой попытке (см. ``_docker``); при истечении
         бюджета между попытками отказ типизирован (``timeout``).
+        Для ``ps`` — свой быстрый fallback на ``-q`` (см. ``_ps_entries``).
 
         Raises:
             PlatformError: ``docker_unavailable`` — транспортный отказ любой

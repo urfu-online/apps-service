@@ -36,7 +36,7 @@ connection refused / timeout / HTTP-ошибка / битый JSON) не бро�
   честные ``None`` (ничего не выдумываем). ``compatible`` — сравнение
   major-версии API с ``SUPPORTED_MASTER_API_MAJOR`` (§15 tech spec P2).
 - ``health_snapshot()`` — ``GET /api/health/snapshot`` (заглушка §11.6.4):
-  конкретного роута у Master пока нет → 404 → ``unavailable`` с reason «404»;
+  у Master явный роут-заглушка → 404 → ``unavailable`` с reason «404»;
   это не ошибка команды.
 - ``last_backups()`` — перечисляет сервисы через ``GET /api/services`` и берёт
   последний снапшот каждого через ``GET /api/backups/{service}`` (роут v1
@@ -48,6 +48,7 @@ connection refused / timeout / HTTP-ошибка / битый JSON) не бро�
 from __future__ import annotations
 
 import logging
+import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -56,6 +57,7 @@ from typing import Any, Final
 from urllib.parse import quote
 
 import requests
+from urllib3.exceptions import InsecureRequestWarning
 
 from apps_platform.config import AppConfig
 from apps_platform.core.models import (
@@ -455,12 +457,26 @@ class MasterAdapter:
             headers["Authorization"] = f"Bearer {config.api_token}"
         getter = self._http_get if self._http_get is not None else requests.get
         try:
-            response = getter(url, headers=headers, timeout=timeout, verify=config.ssl_verify)
+            response = self._call_getter(getter, url, headers=headers, timeout=timeout, verify=config.ssl_verify)
         except Exception as exc:  # сетевые/транспортные ошибки → типизированный отказ
             logger.debug("Master request failed: GET %s: %s", url, exc)
             kind = _classify_error(exc)
             return _Fetch(failure_kind=kind, error=_request_error(exc, kind))
         return _Fetch(status=response.status_code, payload=self._json_payload(response))
+
+    def _call_getter(self, getter: Getter, url: str, **kwargs: Any) -> Any:
+        """Один GET; при выключенной проверке TLS подавить только ``InsecureRequestWarning``.
+
+        ``PLATFORM_SSL_VERIFY=false`` — осознанная политика оператора:
+        urllib3-предупреждение о непроверенном сертификате только шумит в
+        выводе CLI. Подавляется узко вокруг запроса и только этот класс
+        warning; прочие предупреждения не скрываются.
+        """
+        if self._config.ssl_verify:
+            return getter(url, **kwargs)
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", category=InsecureRequestWarning)
+            return getter(url, **kwargs)
 
     @staticmethod
     def _json_payload(response: Any) -> _Json:

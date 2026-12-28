@@ -9,6 +9,9 @@ published-порты из ``docker inspect``) в доменный слой: фу
 Входные форматы (stdout команд docker, срез прод-базы Приложение F):
 
 - ``docker ps -a --format json`` — JSONL, объект на контейнер;
+- ``docker ps -a -q`` — по одному идентификатору контейнера на строку
+  (быстрый fallback для старого Docker CLI 20.10, печатающего литерал
+  ``json`` на ``--format json``);
 - ``docker inspect <id…>`` — JSON-массив инспекций одним батчем;
 - ``docker stats --no-stream --format '{{json .}}'`` — JSONL потребления;
 - ``docker version --format json`` — клиент/сервер Docker Engine.
@@ -52,6 +55,9 @@ _SIZE_UNITS: Mapping[str, int] = {
 
 _SIZE_RE = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*([a-zA-Z]*)\s*$")
 _CPU_RE = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*%?\s*$")
+
+#: Идентификатор контейнера docker: короткий (12 hex) или полный (64 hex) ID.
+_CONTAINER_ID_RE = re.compile(r"^(?:[0-9a-fA-F]{12}|[0-9a-fA-F]{64})$")
 
 
 class PsEntry(NamedTuple):
@@ -156,6 +162,31 @@ def parse_ps(text: str) -> list[PsEntry]:
             )
         )
     return entries
+
+
+def parse_ps_ids(text: str) -> list[str]:
+    """``docker ps -a -q`` → идентификаторы контейнеров по строкам.
+
+    Быстрый fallback старого Docker CLI (20.10): ``--format '{{json .}}'``
+    на стенде занимает 20–31 с и не укладывается в deadline, а обычный
+    ``docker ps -a -q`` отвечает за миллисекунды; дальше вызывающий делает
+    один ``docker inspect`` по этим ID.
+
+    Строгая валидация: каждая непустая строка — hex-идентификатор длиной
+    12 (короткий) или 64 (полный) символа; пустой вывод → ``[]``.
+
+    Raises:
+        ValueError: строка — не hex-ID контейнера (мусор/литерал ``json`` и т.п.).
+    """
+    ids: list[str] = []
+    for line in text.splitlines():
+        container_id = line.strip()
+        if not container_id:
+            continue
+        if _CONTAINER_ID_RE.match(container_id) is None:
+            raise ValueError(f"docker ps -q: строка — не идентификатор контейнера: {line!r}")
+        ids.append(container_id)
+    return ids
 
 
 def _labels(entry: Mapping[str, Any]) -> dict[str, str]:

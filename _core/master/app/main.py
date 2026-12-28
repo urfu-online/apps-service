@@ -334,7 +334,7 @@ async def shutdown_tasks(app: FastAPI):
 
     # 4. HealthChecker
     if hasattr(app.state, "health_checker") and app.state.health_checker is not None:
-        await _safe(app.state.health_checker.close(), "health_checker.close")
+        await _safe(app.state.health_checker.close, "health_checker.close")
 
     # 5. Kopia: общий AsyncSession процесса не используется — операции
     # открывают короткоживущие сессии через BackupRepository/фабрику.
