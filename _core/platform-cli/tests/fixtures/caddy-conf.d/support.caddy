@@ -1,0 +1,17 @@
+# Service: support | Version: 2.11.0
+# Generated: 2026-10-06 04:12:03
+
+support.example.test {
+    import common_headers
+    import logging support domain
+
+    reverse_proxy http://support-zammad-web:80 {
+        health_uri /healthz
+        health_interval 30s
+
+        header_up X-Real-IP {remote_host}
+        header_up X-Forwarded-For {remote_host}
+        header_up X-Forwarded-Proto {scheme}
+        header_up X-Service-Name support
+    }
+}

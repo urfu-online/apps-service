@@ -23,12 +23,46 @@ cd _core/platform-cli && ./install.sh
 | `platform reload` | Перезагрузить Caddy |
 | `platform info` | Общая информация о платформе |
 
+### CLI → Master (`master_url`)
+
+Команды, ходящие в Master API (`info`, `status`, `backup`), берут адрес из
+`master_url` (`.ops-config.yml` / `.ops-config.local.yml`); дефолт —
+`http://localhost:8001`.
+
+В production порт Master на хост **не публикуется**, поэтому адрес идёт
+через Caddy `/admin`:
+
+```yaml
+# .ops-config.local.yml (gitignored; CLI deep-merge'ит его поверх .ops-config.yml)
+master_url: https://<PLATFORM_DOMAIN>/admin
+```
+
+`install-server.sh` (и `update-platform.sh`) прописывают это значение
+идемпотентно в `.ops-config.local.yml`; тот же `MASTER_URL` фиксируется в
+`.platform-credentials` (внутренний адрес `http://platform-master:8000`
+доступен внутри `platform_network` и указан там комментарием). Caddy-роут
+subfolder снимает префикс (`uri strip_prefix /admin`), так что
+`https://<domain>/admin/api/...` приходит в Master как `/api/...`; action
+формы логина строится из `X-Forwarded-Prefix`.
+
+!!! note "Self-signed сертификат (стенды)"
+    На стендах с внутренним CA Caddy / self-signed TLS верификация
+    отключается переменной окружения `PLATFORM_SSL_VERIFY=false`
+    (в `PLATFORM_ENV=production` верификация принудительна).
+
 ## Веб-интерфейс (NiceGUI)
 
-Master Service запускает UI на порту **8001** (маппинг `8001:8000`):
+Master Service запускает UI внутри контейнера на порту **8000**; в production порт на хост не публикуется.
 
-```
-http://localhost:8001
+- **Production:** UI доступен только через Caddy — `https://<PLATFORM_DOMAIN>/admin` (логин обязателен).
+- **Dev-профиль** (`docker-compose.dev.yml`): порт проброшен только на loopback — `http://127.0.0.1:8001`.
+
+```bash
+# production (через Caddy)
+https://<PLATFORM_DOMAIN>/admin
+
+# локальная разработка (dev compose)
+http://127.0.0.1:8001
 ```
 
 ### Страницы
@@ -51,7 +85,7 @@ http://localhost:8001
 
 ## API
 
-FastAPI API доступно на `http://localhost:8000`:
+FastAPI API слушает порт **8000** внутри контейнера Master (в production напрямую на хосте не публикуется — доступ через Caddy `/admin` или `docker exec platform-master curl ...`; в dev-профиле — `http://127.0.0.1:8001`):
 
 - **Swagger UI** → `/docs`
 - **ReDoc** → `/redoc`

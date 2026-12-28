@@ -6,8 +6,54 @@
 3. CaddyManager генерирует конфиги
 4. DockerManager подготавливает команды деплоя (dry-run)
 """
+from pathlib import Path
+
 import pytest
 from unittest.mock import AsyncMock, patch
+
+#: Пути фикстур/шаблонов — от файла теста (без абсолютных путей, M11).
+_FIXTURES_ROOT = Path(__file__).resolve().parents[2] / "test-fixtures"
+_CORE_TEMPLATES_DIR = Path(__file__).resolve().parents[3] / "caddy" / "templates"
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _require_integration_inputs() -> None:
+    """Fail fast: без фикстур и шаблонов Caddy сценарии не выполнимы."""
+    for path, label in (
+        (_FIXTURES_ROOT / "services", "Фикстуры сервисов"),
+        (_FIXTURES_ROOT / "caddy", "Фикстуры Caddy"),
+        (_CORE_TEMPLATES_DIR, "Шаблоны Caddy"),
+    ):
+        if not path.is_dir():
+            pytest.fail(f"{label} не найдены: {path}")
+
+
+class _MockCaddyResponse:
+    """Async-контекст ответа Caddy Admin API /load (без unawaited coroutine)."""
+
+    status = 200
+
+    async def text(self):
+        return '{"result":"ok"}'
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return False
+
+
+class _MockCaddySession:
+    """Async-контекст aiohttp.ClientSession без RuntimeWarning."""
+
+    def post(self, *args, **kwargs):
+        return _MockCaddyResponse()
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return False
 
 
 @pytest.mark.asyncio
@@ -61,6 +107,7 @@ class TestServiceDiscoveryFullCycle:
         manifest = {
             "name": "override-test",
             "version": "1.0.0",
+            "visibility": "public",
             "routing": [
                 {"type": "port", "internal_port": 8000}
             ],
@@ -111,6 +158,7 @@ class TestServiceDiscoveryFullCycle:
         manifest = {
             "name": "bad-override",
             "version": "1.0.0",
+            "visibility": "public",
             "routing": [{"type": "port", "internal_port": 8000}],
         }
         (service_dir / "service.yml").write_text(yaml.dump(manifest))
@@ -177,7 +225,11 @@ class TestServiceDiscoveryFullCycle:
                 assert services["test-domain"].routing[0].type == "domain"
                 assert services["test-subfolder"].routing[0].type == "subfolder"
                 assert services["test-multi-container"].routing[0].container_name == "test-multi-container-web"
-                assert len(services["test-multi-route"].routing) == 3
+                multi_route = services["test-multi-route"].routing
+                assert len(multi_route) == 4
+                assert multi_route[3].type == "path"
+                assert multi_route[3].path == "/bridge"
+                assert multi_route[3].container_name == "test-bridge"
                 assert services["test-api"].visibility == "internal"
                 assert len(services["test-health-only"].routing) == 0
                 assert services["test-port-internal"].routing[0].type == "port"
@@ -187,12 +239,16 @@ class TestServiceDiscoveryFullCycle:
 class TestCaddyManagerFullCycle:
     """Тестирование генерации Caddy конфигов."""
 
-    async def test_regenerate_all_domain_routing(self, test_fixtures_path, sample_service_manifest):
+    async def test_regenerate_all_domain_routing(self, test_fixtures_path, sample_service_manifest, tmp_path):
         """CaddyManager генерирует конфиг для domain-маршрутизации."""
         from app.services.caddy_manager import CaddyManager
+        import shutil
 
-        caddy_path = test_fixtures_path["caddy"]
-        manager = CaddyManager(str(caddy_path))
+        # Копируем фикстуры во временную директорию: regenerate_all пишет в
+        # conf.d, иначе тест грязнит tracked test-fixtures/caddy/
+        dst_caddy = tmp_path / "caddy"
+        shutil.copytree(test_fixtures_path["caddy"], dst_caddy)
+        manager = CaddyManager(str(dst_caddy))
 
         services = {
             "test-web-app": sample_service_manifest,
@@ -264,7 +320,6 @@ class TestCaddyManagerFullCycle:
 
     async def test_regenerate_all_routing_types(self, temp_services_dir):
         """CaddyManager генерирует конфиги для всех типов маршрутизации."""
-        from pathlib import Path
         from app.services.caddy_manager import CaddyManager
         from app.services.discovery import ServiceDiscovery
         import shutil
@@ -277,15 +332,8 @@ class TestCaddyManagerFullCycle:
         (tmp_caddy / "conf.d").mkdir()
         (tmp_caddy / "templates").mkdir()
         
-        # Копируем шаблоны из реальных шаблонов Caddy (гарантированно все есть)
-        core_templates = Path("/projects/apps-service-opus/_core/caddy/templates")
-        if core_templates.exists():
-            shutil.copytree(core_templates, tmp_caddy / "templates", dirs_exist_ok=True)
-        else:
-            # Fallback: копируем из фикстур
-            src_templates = Path(__file__).parent.parent / "test-fixtures" / "caddy" / "templates"
-            if src_templates.exists():
-                shutil.copytree(src_templates, tmp_caddy / "templates", dirs_exist_ok=True)
+        # Копируем шаблоны Caddy (путь от файла теста; отсутствие — fail fast выше)
+        shutil.copytree(_CORE_TEMPLATES_DIR, tmp_caddy / "templates", dirs_exist_ok=True)
 
         with patch.object(ServiceDiscovery, "_get_docker_status", new_callable=AsyncMock) as mock_status:
             mock_status.return_value = "unknown"
@@ -293,15 +341,8 @@ class TestCaddyManagerFullCycle:
                 discovery = ServiceDiscovery(str(temp_services_dir))
                 services = await discovery.scan_all()
 
-                # Мокаем Caddy API
-                with patch("aiohttp.ClientSession") as mock_session_class:
-                    mock_session = AsyncMock()
-                    mock_response = AsyncMock()
-                    mock_response.status = 200
-                    mock_response.text = AsyncMock(return_value='{"result":"ok"}')
-                    mock_session.post.return_value.__aenter__ = AsyncMock(return_value=mock_response)
-                    mock_session.post.return_value.__aexit__ = AsyncMock(return_value=None)
-                    mock_session_class.return_value = mock_session
+                # Мокаем Caddy API корректным async-контекстом (без RuntimeWarning)
+                with patch("aiohttp.ClientSession", return_value=_MockCaddySession()):
 
                     caddy = CaddyManager(config_path=str(tmp_caddy))
 

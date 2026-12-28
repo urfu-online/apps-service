@@ -37,7 +37,7 @@ jobs:
 
       - name: Установка зависимостей MkDocs
         run: |
-          pip install mkdocs mkdocs-material pymdown-extensions
+          pip install mkdocs mkdocs-material pymdown-extensions mkdocs-mermaid2-plugin
           mkdocs --version
 
       - name: Проверка сборки документации (строгий режим)

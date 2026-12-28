@@ -1,0 +1,84 @@
+name: master CI
+
+# CI-гейт Master/Caddy: запускает unit-тесты Master и сверяет множество
+# упавших node ID с явным baseline (.github/ci/master-test-baseline.txt).
+# Допустимы только перечисленные в baseline падения:
+#   - новое падение валит job;
+#   - исправленное падение (ID остался в baseline) валит job — удалите
+#     исправленный ID из .github/ci/master-test-baseline.txt;
+#   - skipped-тесты и collection/error — отдельная ошибка.
+# Расширять baseline запрещено. Формат baseline: один pytest node ID на строку,
+# без комментариев. Caddy-тесты (tests/unit/test_caddy_path_routes.py,
+# tests/unit/test_routing_path.py) входят в общий unit-прогон, поэтому
+# изменения _core/caddy/** проверяются этим же job.
+# Unit-прогон идёт с `-W error::RuntimeWarning`: незавершённые корутины
+# (например, неверный AsyncMock) валят тест, а не только печатают warning.
+# Дополнительно job запускает contract-тесты Kopia (tests/contract, T2.7)
+# отдельным шагом: они не входят в baseline и должны быть зелёными.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "_core/master/**"
+      - "_core/caddy/**"
+      - "_core/backup/scripts/**"
+      - "_core/contracts/**"
+      - ".github/workflows/master-ci.yml"
+      - ".github/scripts/compare_master_baseline.py"
+      - ".github/ci/master-test-baseline.txt"
+  pull_request:
+    branches: [main]
+    paths:
+      - "_core/master/**"
+      - "_core/caddy/**"
+      - "_core/backup/scripts/**"
+      - "_core/contracts/**"
+      - ".github/workflows/master-ci.yml"
+      - ".github/scripts/compare_master_baseline.py"
+      - ".github/ci/master-test-baseline.txt"
+
+defaults:
+  run:
+    working-directory: _core/master
+
+jobs:
+  unit-tests:
+    name: Master unit tests (baseline)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Poetry
+        # Версия согласована с _core/master/poetry.lock (lock-version 2.0).
+        run: pip install "poetry==1.8.3"
+
+      - name: Install dependencies
+        run: poetry install --no-interaction --no-ansi
+
+      - name: Run unit tests
+        id: pytest
+        shell: bash
+        run: |
+          set +e
+          poetry run pytest tests/unit -W error::RuntimeWarning --junitxml="${{ runner.temp }}/master-junit.xml"
+          exit_code=$?
+          echo "pytest_exit_code=${exit_code}" >> "$GITHUB_OUTPUT"
+          echo "pytest exit code: ${exit_code}"
+          exit 0
+
+      - name: Compare failures with baseline
+        run: |
+          python "${{ github.workspace }}/.github/scripts/compare_master_baseline.py" \
+            --junit-xml "${{ runner.temp }}/master-junit.xml" \
+            --baseline "${{ github.workspace }}/.github/ci/master-test-baseline.txt" \
+            --rootdir "${{ github.workspace }}/_core/master" \
+            --pytest-exit-code "${{ steps.pytest.outputs.pytest_exit_code }}"
+
+      # Contract-тесты Kopia (T2.7): реальные bash-скрипты + gateway с
+      # фейковым kopia в PATH. Не входят в baseline — должны быть зелёными.
+      - name: Run contract tests
+        run: poetry run pytest tests/contract

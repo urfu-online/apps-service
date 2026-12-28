@@ -6,6 +6,7 @@
 ![Status](https://img.shields.io/badge/status-beta-yellow)
 
 ![platform-cli CI](https://github.com/Kilo-Org/apps-service-opus/actions/workflows/platform-cli-ci.yml/badge.svg)
+![master CI](https://github.com/Kilo-Org/apps-service-opus/actions/workflows/master-ci.yml/badge.svg)
 
 Управление сервисами через манифесты. Положил `service.yml` и `docker-compose.yml` — платформа обнаружит сервис, сгенерирует роутинг, начнёт проверять здоровье и бэкапить по расписанию.
 
@@ -27,6 +28,7 @@
     - [4. Деплой сервиса](#4-деплой-сервиса)
   - [Что работает](#что-работает)
     - [⚠️ Важные ограничения](#️-важные-ограничения)
+  - [Доступ к Master и сетевая политика](#доступ-к-master-и-сетевая-политика)
   - [Манифест сервиса](#манифест-сервиса)
   - [Local override](#local-override)
   - [Структура проекта](#структура-проекта)
@@ -121,8 +123,8 @@ cd apps-service
 
 Эта команда запустит два основных контейнера:
 
-- **Master Service** (API + UI) на портах 8000 (API) и 8001 (UI)
-- **Caddy** (reverse proxy) на портах 80 и 443
+- **Master Service** (API + UI) внутри сети `platform_network` (порт 8000; на хост в production не публикуется)
+- **Caddy** (reverse proxy) на портах 80 и 443 — публикует Master по `/admin`
 
 ### 3. Добавление первого сервиса
 
@@ -180,7 +182,7 @@ networks:
 platform deploy hello-world
 ```
 
-Или через UI: откройте <http://localhost:8001>, перейдите в раздел "Сервисы" и нажмите "Деплой".
+Или через UI: откройте `https://<PLATFORM_DOMAIN>/admin`, перейдите в раздел "Сервисы" и нажмите "Деплой". В production порт `:8001` больше не публикуется; в dev-профиле Master доступен только на loopback — <http://127.0.0.1:8001>.
 
 ## Что работает
 
@@ -206,6 +208,15 @@ platform deploy hello-world
 - **Monitoring stack** (Loki/Prometheus/Grafana) не установлен — требуется ручная настройка
 - **Детальная страница сервиса** в UI перенаправляет на общий список сервисов
 - **Alembic миграции** не настроены — изменения моделей БД требуют ручного обновления схемы
+
+## Доступ к Master и сетевая политика
+
+- **Production compose** (`_core/master/docker-compose.yml`) не публикует порты Master на хост: используется `expose: ["8000"]` внутри `platform_network`. Наружу API/UI доступны только через Caddy (subfolder `/admin`) и проходят `AccessGuard`.
+- **Dev compose** (`_core/master/docker-compose.dev.yml`) публикует порт только на loopback: `127.0.0.1:8001:8000` (не `0.0.0.0`).
+- **HTTP API**: без валидного `Authorization: Bearer <token>` любой не-allowlist `/api/*` получает `401` до обработчика. Публичный allowlist: `/healthz`, `/readyz`, `/metrics`, `/api/tls/validate`, маршруты входа/статики логина.
+- **UI-логин**: NiceGUI-страницы требуют сессию (`MASTER_UI_AUTH_MODE=required`): `/login` проверяет credentials через `AuthProvider.authenticate()` и сохраняет `Principal` в подписанной `app.storage.user` (подпись `SECRET_KEY`); `POST /login/logout` завершает сессию. Все страницы и event-callbacks/Socket.IO-события проходят `AccessGuard`/`authorized_page`/`authorized_callback`; анонимный Socket.IO handshake отклоняется.
+- **`MASTER_UI_AUTH_MODE`**: `required` (по умолчанию) — логин обязателен; `read_only` — временный режим для ограниченного rollout: страницы без логина, но все мутации (UI/event/Socket.IO и мутирующие HTTP API) запрещены (`403`). Если auth-провайдер не сконфигурирован/недоступен, фактический режим — `read_only` (fail-closed).
+- **Логи и аудит**: UI/API логов работают через прикладной фасад `LogOperations`; экспорт пишет событие `logs.export` с `Principal`. Привилегированные операции пишут JSON-события в логгер `master.audit` (без секретов, best-effort).
 
 ## Манифест сервиса
 
@@ -238,11 +249,6 @@ backup:
     - type: postgres
       container: db
       database: mydb
-  kopia_policy:
-    keep-daily: 7
-    keep-weekly: 4
-    keep-monthly: 6
-    keep-annual: 2
   storage_type: filesystem
 ```
 
@@ -367,5 +373,13 @@ make test
 ```bash
 pytest tests/integration/test_full_deploy_cycle.py -v --asyncio-mode=auto
 ```
+
+### CI-гейт Master/Caddy
+
+Workflow `.github/workflows/master-ci.yml` запускает unit-тесты `_core/master` (включая Caddy-тесты) на изменения `_core/master/**`, `_core/caddy/**`, `_core/backup/scripts/**`. Допускаются только известные падения из `.github/ci/master-test-baseline.txt` (один pytest node ID на строку, без комментариев):
+
+- новое падение, `skipped`-тест или collection error валят job;
+- если падение исправлено, job тоже падает с подсказкой — удалите исправленный node ID из baseline-файла;
+- расширять baseline запрещено: обновление baseline — только удалением исправленных ID.
 
 Подробнее о тестировании: [docs/development/testing.md](docs/development/testing.md).

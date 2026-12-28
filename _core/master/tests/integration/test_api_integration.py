@@ -151,15 +151,46 @@ async def test_services_api_with_routing_types(client, temp_services_dir):
     """Тестирование API /api/services с разными типами сервисов."""
     from app.services.discovery import ServiceDiscovery
     from app.main import app
+    from app.core.access import AccessGuard, AuthMode
     from app.core.security import get_current_user
     from app.models.user import User
-    
+    import app.core.security as security_module
+
+    class _StubAuthProvider:
+        provider_name = "builtin"
+        available = True
+
+        async def get_current_user(self, token):
+            if token != "valid-token":
+                return None
+            return {
+                "sub": "1",
+                "username": "test",
+                "is_active": True,
+                "roles": ["admin"],
+            }
+
+        async def authenticate(self, username, password):
+            return None
+
+        async def create_user(self, username, password, roles):
+            return None
+
     # Переопределяем зависимость get_current_user
     async def mock_get_current_user():
         return User(username="test", is_superuser=True, id=1)
-    
+
     app.dependency_overrides[get_current_user] = mock_get_current_user
-    
+
+    # ADR-004 (H2): /api/* требует валидный Bearer через middleware и AccessGuard.
+    stub_provider = _StubAuthProvider()
+    saved_provider = security_module.auth_provider
+    had_guard = hasattr(app.state, "access_guard")
+    saved_guard = getattr(app.state, "access_guard", None)
+    security_module.auth_provider = stub_provider
+    app.state.access_guard = AccessGuard(auth_provider=stub_provider, auth_mode=AuthMode.REQUIRED)
+    auth_headers = {"Authorization": "Bearer valid-token"}
+
     try:
         # Мокаем ServiceDiscovery в состоянии приложения
         with patch.object(ServiceDiscovery, "_get_docker_status", new_callable=AsyncMock) as mock_status:
@@ -183,7 +214,7 @@ async def test_services_api_with_routing_types(client, temp_services_dir):
                 assert len(routes) > 0, f"Route /api/services not found in app.routes. Available routes: {all_routes}"
                 
                 # Делаем запрос к /api/services (со слэшем, как в маршруте)
-                response = await client.get("/api/services/")
+                response = await client.get("/api/services/", headers=auth_headers)
                 assert response.status_code == 200, f"Expected 200, got {response.status_code}. Response: {response.text}"
                 data = response.json()
                 
@@ -206,8 +237,13 @@ async def test_services_api_with_routing_types(client, temp_services_dir):
                     assert "type" in service
                     # Поле routing не возвращается API, поэтому не проверяем
     finally:
-        # Очищаем переопределения
+        # Очищаем переопределения и восстанавливаем auth-состояние приложения
         app.dependency_overrides.clear()
+        security_module.auth_provider = saved_provider
+        if had_guard:
+            app.state.access_guard = saved_guard
+        elif hasattr(app.state, "access_guard"):
+            delattr(app.state, "access_guard")
 
 
 @pytest.mark.asyncio

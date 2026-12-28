@@ -1,0 +1,11 @@
+name: support
+visibility: public
+routing:
+  - type: domain
+    domain: support.example.test
+    internal_port: 80
+    container_name: support-zammad-web
+health:
+  endpoint: /healthz
+backup:
+  enabled: false

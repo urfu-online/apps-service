@@ -1,9 +1,23 @@
 """
 Модели конфигурации резервного копирования для Kopia.
+
+``retention_days`` (``1..3650``) — единственная семантика хранения
+(ADR-005 §4): снапшоты старше ``now_utc - retention_days`` удаляются, минимум
+один самый свежий сохраняется.
+
+``kopia_policy`` — deprecated и игнорируется: поле принимается без ошибки
+(совместимость существующих ``service.yml``) с warning
+``backup.kopia_policy is deprecated and ignored`` и в модели отсутствует.
+Legacy-ключ ``retention`` (переименование в ``retention_days``) также
+принимается с warning.
+
+``enabled`` — декларативное значение из FS-манифеста (ADR-005 §1): модель не
+читает переменные окружения Kopia. Отсутствие Kopia-конфига обнаруживается
+только в ``KopiaConnectionConfig``/gateway и возвращается типизированным
+``not_configured`` при операции (ADR-006 §1).
 """
-import os
 import logging
-from typing import Optional, List, Dict, Any
+from typing import Optional, List
 from pydantic import BaseModel, Field, field_validator, model_validator, ConfigDict
 import croniter
 import datetime
@@ -16,17 +30,10 @@ class BackupConfig(BaseModel):
     
     enabled: bool = False
     schedule: str = "0 2 * * *"  # cron-выражение
+    # Единственная семантика retention (ADR-005 §4); маппится в backup_configs.retention.
     retention_days: int = Field(default=7, ge=1, le=3650)
     paths: List[str] = []
     databases: List[str] = []
-    kopia_policy: Dict[str, Any] = Field(
-        default_factory=lambda: {
-            "keep-daily": 7,
-            "keep-weekly": 4,
-            "keep-monthly": 6,
-            "keep-annual": 2,
-        }
-    )
     storage_type: str = "filesystem"
     s3_endpoint: Optional[str] = None
     s3_bucket: Optional[str] = None
@@ -43,17 +50,31 @@ class BackupConfig(BaseModel):
                 "retention_days": 30,
                 "paths": ["/data", "/config"],
                 "databases": ["postgresql://localhost/mydb"],
-                "kopia_policy": {
-                    "keep-daily": 7,
-                    "keep-weekly": 4,
-                    "keep-monthly": 6,
-                },
                 "storage_type": "filesystem",
                 "s3_endpoint": None,
                 "s3_bucket": None,
             }
         }
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _handle_deprecated_keys(cls, data):
+        """Deprecated-ключи: ``kopia_policy`` игнорируется, ``retention`` → ``retention_days``."""
+        if not isinstance(data, dict):
+            return data
+        data = dict(data)
+        if "retention" in data:
+            logger.warning(
+                "backup.retention is deprecated; use backup.retention_days instead"
+            )
+            if "retention_days" not in data:
+                data["retention_days"] = data["retention"]
+            data.pop("retention", None)
+        if "kopia_policy" in data:
+            logger.warning("backup.kopia_policy is deprecated and ignored")
+            data.pop("kopia_policy", None)
+        return data
     
     @field_validator("schedule")
     @classmethod
@@ -63,26 +84,6 @@ class BackupConfig(BaseModel):
             croniter.croniter(v, datetime.datetime.now())
         except (croniter.CroniterBadCronError, croniter.CroniterBadDateError) as e:
             raise ValueError(f"Invalid cron expression '{v}': {e}")
-        return v
-    
-    @field_validator("enabled")
-    @classmethod
-    def validate_env_vars(cls, v: bool, info) -> bool:
-        """Если enabled=True, проверяем наличие переменных окружения KOPIA.
-
-        Раньше отсутствие переменных вызывало ValueError, из-за которого ВЕСЬ
-        манифест не загружался discovery'ем и сервис пропадал из маршрутов.
-        Теперь бэкап мягко отключается с предупреждением, а сервис работает.
-        """
-        if v:
-            repo = os.getenv("KOPIA_REPOSITORY")
-            password = os.getenv("KOPIA_REPOSITORY_PASSWORD")
-            if not repo or not password:
-                logger.warning(
-                    "backup.enabled=true, но KOPIA_REPOSITORY/KOPIA_REPOSITORY_PASSWORD "
-                    "не заданы — резервное копирование отключено, сервис остаётся в работе"
-                )
-                return False
         return v
     
     @field_validator("storage_type")

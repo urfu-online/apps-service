@@ -10,11 +10,25 @@
     # Service: {{ service.name }} ({{ service.version }})
     import logging {{ service.name }} subfolder
     @{{ service.name }} {
+        path {{ route.path }}
         path {{ route.path }}/*
         path /{{ service.name }}-assets/*
     }
 
     handle @{{ service.name }} {
+        {% if route.strip_prefix %}
+        # Снять префикс подпапки: /admin/... -> /..., точный /admin -> / (остаток
+        # пуст, reverse_proxy отправляет бэкенду "/"). Матчер исключает assets-
+        # запросы (и исходные /{{ service.name }}-assets/*, и уже переписанные
+        # {{ route.path }}/{{ service.name }}-assets/*), чтобы strip не съедал
+        # путь обратно независимо от порядка rewrite/strip в chain.
+        @strip_path {
+            path {{ route.path }} {{ route.path }}/*
+            not path {{ route.path }}/{{ service.name }}-assets/*
+        }
+        uri @strip_path strip_prefix {{ route.path }}
+        {% endif %}
+
         @assets {
             path /{{ service.name }}-assets/*
         }
@@ -22,7 +36,7 @@
         # Rewrite /{{ service.name }}-assets/* -> {{ route.path }}/{{ service.name }}-assets/*
         rewrite @assets {{ route.path }}{uri}
 
-        {% if service.visibility == 'internal' %}
+        {% if service.visibility != 'public' %}
         import internal_only
         {% endif %}
 

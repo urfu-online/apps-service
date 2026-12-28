@@ -1,4 +1,4 @@
-name: platform-master
+name: master
 display_name: Platform Master
 version: "1.0.0"
 description: Центральный сервис управления платформой
@@ -8,7 +8,7 @@ routing:
   - type: subfolder
     base_domain: ${PLATFORM_DOMAIN:-localhost}
     path: /admin
-    internal_port: 8001
+    internal_port: 8000
     container_name: platform-master
     strip_prefix: true
 health:
@@ -20,7 +20,7 @@ health:
 backup:
   enabled: true
   schedule: "0 2 * * *"
-  retention: 7
+  retention_days: 7
   paths:
     - /app/master.db
   databases: []

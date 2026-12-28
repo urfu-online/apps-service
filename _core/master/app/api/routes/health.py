@@ -64,6 +64,20 @@ async def get_system_health(
     )
 
 
+@router.get("/snapshot")
+async def get_health_snapshot(
+    current_user = Depends(get_current_user)
+):
+    """Заглушка CLI-контракта ``health_snapshot`` (§11.6.4): явный 404.
+
+    CLI ``platform2 status`` дёргает ``GET /api/health/snapshot``; роута у
+    Master нет. Явный роут не даёт запросу провалиться в NiceGUI catch-all
+    (WARNING ``.../api/health/snapshot not found`` в логе): CLI получает
+    JSON 404 и обрабатывает его как ``unavailable``.
+    """
+    raise HTTPException(status_code=404, detail="health snapshot not implemented")
+
+
 @router.get("/service/{service_name}", response_model=HealthResponse)
 async def get_service_health(
     service_name: str,

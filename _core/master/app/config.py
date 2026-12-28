@@ -20,6 +20,13 @@ class Settings(BaseSettings):
     SERVICES_PATH: Path = Field(
         ROOT_DIR / "services", description="Путь к каталогу сервисов"
     )
+    CORE_PATH: Optional[Path] = Field(
+        None,
+        description=(
+            "Путь к каталогу core-сервисов (_core); по умолчанию "
+            "<SERVICES_PATH>.parent / '_core' (единый резолвер app.core.paths)"
+        ),
+    )
     CADDY_CONFIG_PATH: Path = Field(
         ROOT_DIR / "_core/caddy", description="Путь к конфигурации Caddy"
     )
@@ -46,6 +53,14 @@ class Settings(BaseSettings):
     AUTH_PROVIDER: str = Field(
         "keycloak", description="Провайдер аутентификации: keycloak или builtin"
     )
+    MASTER_UI_AUTH_MODE: Literal["required", "read_only"] = Field(
+        "required",
+        description=(
+            "Режим UI-аутентификации Master: required — логин обязателен; "
+            "read_only — страницы без логина, мутации запрещены (fail-closed). "
+            "При недоступном auth-провайдере фактически используется read_only."
+        ),
+    )
 
     # Telegram
     TELEGRAM_BOT_TOKEN: str = Field(
@@ -64,6 +79,68 @@ class Settings(BaseSettings):
     )
     RESTIC_PASSWORD: Optional[str] = Field(
         None, description="Пароль для репозитория Restic"
+    )
+
+    # Kopia (бэкапы, ADR-006 / §7.1 спеки remediation).
+    # KOPIA_* читаются только при построении KopiaConnectionConfig в
+    # composition root; методы/скрипты получают env через env_builder.
+    KOPIA_HOST: str = Field(
+        "", description="Адрес Kopia-сервера (иначе host из KOPIA_SERVER_URL, иначе kopia)"
+    )
+    KOPIA_PORT: Optional[int] = Field(
+        None, description="Порт Kopia-сервера (иначе port из KOPIA_SERVER_URL, иначе 51515)"
+    )
+    KOPIA_USER: str = Field("admin", description="Пользователь Kopia-сервера")
+    KOPIA_SERVER_PASSWORD: str = Field(
+        "",
+        description="Пароль Kopia-сервера; при пустом — fallback на пароль репозитория",
+    )
+    KOPIA_REPOSITORY_PASSWORD: str = Field(
+        "", description="Пароль репозитория Kopia (обязателен для реальных операций)"
+    )
+    KOPIA_REPOSITORY: Optional[str] = Field(
+        None, description="Путь/URL репозитория Kopia (инфо/диагностика)"
+    )
+    KOPIA_CONFIG_PATH: Optional[Path] = Field(
+        None,
+        description=(
+            "Путь к готовому Kopia client config (repository.config) с "
+            "подключением к Kopia server; если не задан — CLI использует "
+            "свой default/локальный config"
+        ),
+    )
+    KOPIA_SERVER_URL: Optional[str] = Field(
+        None, description="Legacy/fallback источник host/port Kopia-сервера"
+    )
+    KOPIA_TIMEOUT_CREATE_S: float = Field(
+        1800.0, description="Timeout операции create (секунды)"
+    )
+    KOPIA_TIMEOUT_RESTORE_S: float = Field(
+        1800.0, description="Timeout операции restore (секунды)"
+    )
+    KOPIA_TIMEOUT_DELETE_S: float = Field(
+        300.0, description="Timeout операции delete (секунды)"
+    )
+    KOPIA_TIMEOUT_RETENTION_S: float = Field(
+        300.0, description="Timeout операции retention (секунды)"
+    )
+    KOPIA_LOCK_TIMEOUT_S: float = Field(
+        5.0, description="Ожидание lock UI/API (секунды); планировщик ждёт 0"
+    )
+
+    # Планировщик бэкапов (T2.6, X9/B1–B7)
+    BACKUP_SCHEDULER_POLL_INTERVAL_S: float = Field(
+        60.0, description="Интервал опроса планировщика бэкапов (секунды)"
+    )
+    BACKUP_SCHEDULER_MAX_CONCURRENCY: int = Field(
+        2, ge=1, description="Максимум одновременно выполняемых scheduled-бэкапов"
+    )
+    BACKUP_SCHEDULER_BACKOFF_BASE_S: float = Field(
+        60.0,
+        description="Базовый backoff цикла при ошибке каталога/цикла (секунды)",
+    )
+    BACKUP_SCHEDULER_BACKOFF_MAX_S: float = Field(
+        300.0, description="Потолок backoff цикла планировщика (секунды)"
     )
 
     # Apprise notification URLs (for backup notifications)
@@ -111,6 +188,21 @@ class Settings(BaseSettings):
             )
         if len(v) < 32:
             raise ValueError("SECRET_KEY must be at least 32 characters")
+        return v
+
+    @field_validator("MASTER_UI_AUTH_MODE", mode="before")
+    @classmethod
+    def _normalize_ui_auth_mode(cls, v):
+        if isinstance(v, str):
+            return v.strip().lower()
+        return v
+
+    @field_validator("KOPIA_PORT", mode="before")
+    @classmethod
+    def _empty_kopia_port_to_none(cls, v):
+        # compose может передать пустую строку (KOPIA_PORT=${KOPIA_PORT:-})
+        if isinstance(v, str) and not v.strip():
+            return None
         return v
 
     @staticmethod

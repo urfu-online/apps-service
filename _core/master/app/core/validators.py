@@ -28,8 +28,9 @@ SERVICE_NAME_HINT = (
     "первый символ — буква или цифра."
 )
 
-# Snapshot_id Kopia: k[alphanumeric], минимум 1 символ после k
-SNAPSHOT_ID_RE = re.compile(r"^k[a-zA-Z0-9]+$")
+# Snapshot_id Kopia: manifest ID (16 байт hex = 32 hex-символа) либо
+# legacy-формат k[alphanumeric] (root/object ID, совместимость).
+SNAPSHOT_ID_RE = re.compile(r"^(?:k[a-zA-Z0-9]+|[0-9a-f]{32})$")
 
 # Домен: только буквы/цифры/точки/дефисы, без слэшей и протоколов
 DOMAIN_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9.-]*[a-zA-Z0-9]$")
@@ -54,7 +55,8 @@ def validate_snapshot_id_field(v: str) -> str:
     """Валидатор snapshot_id для Pydantic v2 field_validator."""
     if not isinstance(v, str) or not SNAPSHOT_ID_RE.fullmatch(v):
         raise ValueError(
-            "Invalid snapshot_id format. Expected: k[alphanumeric], e.g. k1a2b3c4"
+            "Invalid snapshot_id format. Expected: Kopia manifest ID "
+            "(32 hex) or k[alphanumeric], e.g. 0123456789abcdef0123456789abcdef"
         )
     return v
 

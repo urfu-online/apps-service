@@ -1,26 +1,26 @@
 """Главная страница дашборда Platform Manager."""
-import asyncio
 from nicegui import ui
 
+from app.application.service_operations import get_service_operations
+from app.core.access import authorized_callback, get_current_principal
 from app.ui.components.base import (
     create_header,
     create_stat_card,
     create_empty_state,
+    format_routing,
 )
 
 
 async def render_main_page():
     """Рендер главной страницы дашборда."""
-    from app.main import app
-
-    discovery = app.state.discovery
-    services = discovery.services
+    operations = get_service_operations()
+    services = operations.list_services() if operations is not None else []
 
     # Статистика
     total = len(services)
-    running = sum(1 for s in services.values() if s.status == "running")
-    stopped = sum(1 for s in services.values() if s.status == "stopped")
-    public = sum(1 for s in services.values() if s.visibility == "public")
+    running = sum(1 for s in services if s.status == "running")
+    stopped = sum(1 for s in services if s.status == "stopped")
+    public = sum(1 for s in services if s.visibility == "public")
 
     # Заголовок
     create_header()
@@ -43,14 +43,14 @@ async def render_main_page():
 
         with ui.tab_panels(tabs, value=tab_all).classes('w-full'):
             with ui.tab_panel(tab_all):
-                _render_services_table(services.values())
+                _render_services_table(services)
 
             with ui.tab_panel(tab_public):
-                public_services = [s for s in services.values() if s.visibility == "public"]
+                public_services = [s for s in services if s.visibility == "public"]
                 _render_services_table(public_services)
 
             with ui.tab_panel(tab_internal):
-                internal_services = [s for s in services.values() if s.visibility == "internal"]
+                internal_services = [s for s in services if s.visibility == "internal"]
                 _render_services_table(internal_services)
 
 
@@ -61,7 +61,7 @@ def _render_services_table(services):
             icon='📭',
             message='Нет сервисов для отображения',
             action_label='Обновить',
-            on_action=lambda: ui.navigate.reload()
+            on_action=authorized_callback(lambda: ui.navigate.reload(), mutation=False),
         )
         return
 
@@ -80,7 +80,7 @@ def _render_services_table(services):
             'name': service.display_name or service.name,
             'version': service.version or '—',
             'visibility': service.visibility,
-            'routing': _format_routing(service.routing),
+            'routing': format_routing(service),
             'service_name': service.name,
             'status': service.status,
         })
@@ -132,62 +132,74 @@ def _render_services_table(services):
         </q-td>
     ''')
 
-    table.on('view', lambda e: ui.navigate.to(f'/services/{e.args["service_name"]}'))
-    table.on('restart', lambda e: asyncio.ensure_future(_handle_action(e.args["service_name"], 'restart')))
-    table.on('toggle', lambda e: _handle_toggle(e.args))
+    table.on(
+        'view',
+        authorized_callback(
+            lambda e: ui.navigate.to(f'/services/{e.args["service_name"]}'),
+            mutation=False,
+        ),
+    )
+    table.on(
+        'restart',
+        authorized_callback(
+            lambda e: _handle_action(e.args["service_name"], 'restart'),
+            mutation=True,
+        ),
+    )
+    table.on(
+        'toggle',
+        authorized_callback(lambda e: _handle_toggle(e.args), mutation=True),
+    )
 
 
-def _handle_toggle(args: dict):
+async def _handle_toggle(args: dict):
     """Обработка кнопки запуска/остановки."""
     service_name = args["service_name"]
     status = args.get("status", "unknown")
     action = 'deploy' if status != 'running' else 'stop'
-    asyncio.ensure_future(_handle_action(service_name, action))
-
-
-def _format_routing(routing) -> str:
-    """Форматирование информации о маршрутизации."""
-    if not routing:
-        return "—"
-
-    parts = []
-    for route in routing:
-        if route.type == 'domain':
-            parts.append(f"🌐 {route.domain}")
-        elif route.type == 'subfolder':
-            parts.append(f"📁 {route.base_domain}{route.path}")
-        elif route.type == 'port':
-            parts.append(f"🔌 :{route.port}")
-
-    return " • ".join(parts) if parts else "—"
+    await _handle_action(service_name, action)
 
 
 async def _handle_action(service_name: str, action: str):
-    """Обработка действий с сервисом."""
-    from app.main import app
-
-    service = app.state.discovery.get_service(service_name)
-    if not service:
-        ui.notify(f'Сервис {service_name} не найден', type='negative')
+    """Обработка действий с сервисом через прикладной фасад."""
+    operations = get_service_operations()
+    if operations is None:
+        ui.notify('Сервисный фасад недоступен', type='negative')
         return
 
-    actions = {
-        'deploy': ('Запуск...', app.state.docker.deploy_service),
-        'restart': ('Перезапуск...', app.state.docker.restart_service),
-        'stop': ('Остановка...', app.state.docker.stop_service),
+    action_labels = {
+        'deploy': 'Запуск...',
+        'restart': 'Перезапуск...',
+        'stop': 'Остановка...',
     }
-
-    action_label, action_func = actions.get(action, ('Действие...', None))
-    if not action_func:
+    action_label = action_labels.get(action)
+    if action_label is None:
         return
 
     ui.notify(f'{action_label} {service_name}...', type='info')
-    result = await action_func(service)
+    principal = get_current_principal()
+    if action == 'deploy':
+        result = await operations.deploy(service_name, principal=principal, build=True, pull=False)
+    elif action == 'restart':
+        result = await operations.restart(service_name, principal=principal)
+    else:
+        result = await operations.stop(service_name, principal=principal)
 
-    if result.get('success'):
+    payload = result.ok if result.is_ok else None
+    success = (
+        bool(payload.get('success')) or bool(payload.get('partial_success'))
+        if isinstance(payload, dict)
+        else False
+    )
+    if success:
         action_done = {'deploy': 'запущен', 'restart': 'перезапущен', 'stop': 'остановлен'}.get(action, 'готово')
         ui.notify(f'{service_name} {action_done}', type='positive')
         ui.navigate.reload()
     else:
-        msg = result.get('message', 'Неизвестная ошибка')
+        if result.error is not None and result.error.reason:
+            msg = result.error.reason
+        elif isinstance(payload, dict):
+            msg = payload.get('message', 'Неизвестная ошибка')
+        else:
+            msg = 'Неизвестная ошибка'
         ui.notify(f'Ошибка: {msg}', type='negative')

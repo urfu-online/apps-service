@@ -1,0 +1,13 @@
+# Service: caddy | Version: 2.11.2
+# Generated: 2026-10-06 04:12:03
+import logging caddy port
+
+:443 {
+    import common_headers
+
+    reverse_proxy http://caddy:80 {
+        header_up X-Real-IP {remote_host}
+        header_up X-Forwarded-For {remote_host}
+        header_up X-Service-Name caddy
+    }
+}

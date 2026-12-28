@@ -87,8 +87,9 @@ docker logs platform-master --tail 20
 ### Шаг 5: Проверка
 
 ```bash
-# Master UI
-curl -s http://localhost:8001/healthz
+# Master health (в prod порт Master на хост не публикуется — через Caddy /admin
+# или изнутри контейнера; dev-профиль слушает только loopback 127.0.0.1:8001)
+docker exec platform-master curl -s http://127.0.0.1:8000/healthz
 
 # Caddy
 curl -s http://localhost:80/ -o /dev/null -w "%{http_code}"

@@ -90,7 +90,7 @@ Docker используется для контейнеризации всех �
 
 - **Дедупликация** — экономия места за счет хранения только уникальных блоков данных
 - **Шифрование** — все данные шифруются на клиенте перед отправкой в хранилище
-- **Гибкие политики хранения** — автоматическое удаление старых снапшотов по правилам (keep-daily, keep-weekly, keep-monthly, keep-annual)
+- **Политика хранения** — `backup.retention_days` (`1..3650`): снапшоты старше `now_utc - retention_days` удаляются, самый свежий сохраняется (поле `kopia_policy` deprecated и игнорируется)
 - **Уведомления** — интеграция с ntfy.sh/Apprise для отправки уведомлений о статусе бэкапов
 - **Веб-интерфейс** — встроенный UI Kopia для просмотра и управления бэкапами
 
@@ -99,12 +99,12 @@ Docker используется для контейнеризации всех �
 - **Kopia Server** — отдельный контейнер (`_core/kopia/`), предоставляет API для операций с бэкапами
 - **Kopia CLI** — используется скриптами бэкапа для создания и восстановления снапшотов
 - **Хранилище** — по умолчанию локальная файловая система (`/repository`), поддерживается S3, SFTP и другие бэкенды
-- **Политики** — настраиваются через `kopia_policy` в конфигурации сервиса
+- **Политики** — `backup.retention_days` в `service.yml` (FS-манифест — источник истины); `kopia_policy` deprecated/ignored
 
 Интеграция с платформой:
 
 - Расположение: `_core/kopia/`
-- Скрипты: `_core/backup/scripts/kopia_*.sh` (backup, restore, policy)
+- Скрипты: `_core/backup/scripts/kopia_backup.sh`, `kopia_restore.sh` (`kopia_policy.sh` deprecated и вне runtime)
 - Переменные окружения: `KOPIA_REPOSITORY`, `KOPIA_REPOSITORY_PASSWORD`, `KOPIA_STORAGE_TYPE`
 - Запускается как отдельный сервис через `docker-compose.yml`
 
@@ -288,7 +288,7 @@ install.sh                       # Скрипт установки
 
 ## 8. Управление
 
-CLI — `platform` (Python/Typer). Веб — NiceGUI на порту 8001.
+CLI — `platform` (Python/Typer). Веб — NiceGUI внутри контейнера Master (:8000; в production наружу только через Caddy `/admin`, в dev — loopback `127.0.0.1:8001`).
 
 ```bash
 platform list            # сервисы со статусом

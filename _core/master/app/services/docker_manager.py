@@ -5,6 +5,7 @@ from typing import Any, Dict, Optional
 
 from app.services.discovery import ServiceManifest
 from app.services.notifier import TelegramNotifier
+from app.services.tail_spec import TailSpec
 from app.utils.docker_client import docker_client
 
 # Настройка логирования
@@ -12,7 +13,12 @@ logger = logging.getLogger(__name__)
 
 
 class DockerManager:
-    """Управление Docker контейнерами и compose проектами"""
+    """Управление Docker контейнерами и compose проектами.
+
+    Чтение логов принимает типизированный ``TailSpec`` (ADR-006 §9):
+    ``TailSpec.All`` транслируется в Docker SDK ``tail="all"``,
+    ``TailSpec.Lines(n)`` — в ``n``; ``tail=0`` не передаётся никогда.
+    """
 
     def __init__(self, notifier: TelegramNotifier):
         self.notifier = notifier
@@ -234,25 +240,39 @@ class DockerManager:
         }
     
     def get_logs(
-        self, 
-        service: ServiceManifest, 
-        tail: int = 100,
-        since: Optional[str] = None
+        self,
+        service: ServiceManifest,
+        tail: TailSpec,
+        since: Optional[str] = None,
     ) -> str:
-        """Получение логов сервиса (синхронный метод для вызова через asyncio.to_thread)
-        
-        ⚠️ КРИТИЧНО: Docker SDK синхронный. Этот метод должен вызываться через 
-        await asyncio.to_thread() чтобы не блокировать event loop.
+        """Получить логи контейнеров сервиса (синхронный метод для ``asyncio.to_thread``).
+
+        Parameters
+        ----------
+        service:
+            Манифест сервиса (контейнеры ищутся по label ``platform.service``).
+        tail:
+            ``TailSpec.All`` → Docker SDK ``tail="all"``; ``TailSpec.Lines(n)`` →
+            ``tail=n`` (``n >= 1``). ``tail=0`` не передаётся никогда.
+        since:
+            Необязательное время начала выборки (ISO 8601) для Docker SDK.
+
+        ⚠️ КРИТИЧНО: Docker SDK синхронный. Этот метод должен вызываться через
+        ``await asyncio.to_thread()``, чтобы не блокировать event loop.
         """
+        if not isinstance(tail, TailSpec):
+            raise TypeError("tail must be a TailSpec (TailSpec.All or TailSpec.Lines(n))")
+
+        docker_tail = tail.docker_tail()
         logs = []
 
         with docker_client() as client:
             containers = client.containers.list(all=True, filters={"label": f"platform.service={service.name}"})
 
             for container in containers:
-                container_logs = container.logs(tail=tail, since=since, timestamps=True).decode("utf-8")
+                container_logs = container.logs(tail=docker_tail, since=since, timestamps=True).decode("utf-8")
                 logs.append(f"=== {container.name} ===\n{container_logs}")
-        
+
         return "\n\n".join(logs)
     
     async def get_stats(self, service: ServiceManifest) -> Dict[str, Any]:

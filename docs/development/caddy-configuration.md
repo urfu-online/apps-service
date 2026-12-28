@@ -71,7 +71,7 @@ environment:
 
 ```python
 class RoutingConfigModel(BaseModel):
-    type: str  # domain, subfolder, port
+    type: str  # domain, subfolder, port, auto_subdomain, path
     domain: Optional[str] = None
     base_domain: Optional[str] = None
     path: Optional[str] = None
@@ -79,16 +79,48 @@ class RoutingConfigModel(BaseModel):
     strip_prefix: bool = True
     internal_port: int = 8000
     container_name: Optional[str] = None
-    auto_subdomain: bool = False  # Автоматический поддомен {name}.apps.urfu.online
-    auto_subdomain_base: str = "apps.urfu.online"  # Базовый домен для auto_subdomain
 ```
+
+Канонический тип `auto_subdomain` — отдельный `type`; legacy-форма
+(`auto_subdomain: true` без `type`, `auto_subdomain_base`) нормализуется до
+валидации (см. [`docs/reference/service-yml.md`](../reference/service-yml.md)).
 
 **Логика формирования домена:**
 
-- Если `auto_subdomain: true` → домен = `{service_name}.{auto_subdomain_base}` (поле `type` игнорируется)
-- Если `type: domain` → домен = `domain` (явно заданный)
-- Если `type: subfolder` → маршрут = `{base_domain}{path}`
-- Если `type: port` → доступ по `:{port}` без домена
+- `type: auto_subdomain` → домен = `{service_name}.{base_domain}` (по умолчанию `apps.urfu.online`); legacy `auto_subdomain: true` без `type` нормализуется в этот тип
+- `type: domain` → домен = `domain` (явно заданный)
+- `type: subfolder` → маршрут = `{base_domain}{path}`
+- `type: port` → доступ по `:{port}` без домена
+- `type: path` → `handle <path>/*` внутри site-блока домена `domain` (до fallback reverse_proxy того же site). Ограничения: `domain` обязателен, в манифесте сервиса должен быть `domain`-маршрут на тот же домен, формат `path` — `/prefix` без хвостового `/`, дубли (domain, path) запрещены. Effective visibility `internal`/`core` для path запрещена: handle-маршруты исполняются до IP-ограничений.
+
+**Защита internal path (X4, fail-closed):**
+
+- path-маршрут в модели генерации несёт владельца
+  (`DomainSite`/`OwnedPathRoute`: `owner_service` + effective visibility);
+- генератор **не рендерит** path-маршрут владельца `internal`/`core`:
+  запись пропускается с warning `caddy/path-route-skipped` — в конфиге нет
+  ни одного `handle`-блока этого сервиса;
+- шаблон `templates/domain.caddy.j2` дополнительно добавляет
+  `import internal_only` внутрь path-`handle`-блока для не-public владельца,
+  поэтому защита не зависит от порядка директив Caddy (`handle` vs
+  `respond @blocked 403`).
+
+### Пример: мосты на домене (type: path)
+
+```yaml
+routing:
+  - type: domain
+    domain: help.openedu.urfu.ru
+    internal_port: 3000
+    container_name: support-zammad-web
+  - type: path
+    domain: help.openedu.urfu.ru
+    path: /bridges/vk
+    internal_port: 8080
+    container_name: support-vk-bridge
+```
+
+Генерируется в `support_help_openedu_urfu_ru.caddy`: `handle /bridges/vk/*` → `support-vk-bridge:8080`, остальные запросы домена — fallback на `support-zammad-web:3000`.
 
 ### Эндпоинт валидации TLS
 
@@ -193,10 +225,10 @@ name: my-service
 visibility: public
 
 routing:
-  type: auto_subdomain
-  base_domain: apps.urfu.online
-  internal_port: 8000
-  container_name: my-service
+  - type: auto_subdomain
+    base_domain: apps.urfu.online
+    internal_port: 8000
+    container_name: my-service
 
 health:
   enabled: true

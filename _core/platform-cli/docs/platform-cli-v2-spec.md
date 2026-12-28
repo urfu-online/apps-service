@@ -1,6 +1,6 @@
 # Platform CLI v2: сводный дизайн-документ
 
-> Версия: 1.2 — итоговое ТЗ, **УТВЕРЖДЕНО оператором 2026-10-06**
+> Версия: 1.3 — итоговое ТЗ, **УТВЕРЖДЕНО оператором 2026-10-06**
 > Дата: 2026-10-06
 > Статус: единственный авторитетный документ для бранча `feature/cli-v2`.
 > Источники: [`redesign-v2.md`](redesign-v2.md) (техдизайн),
@@ -19,6 +19,10 @@
 спеки — Прил. A14–A17), дополнения Master API разрешены (§1.3, §11.6.4),
 добавлена производственная база среза 2026-10-06 (§11.6, Прил. F), PRD влит
 (Прил. G, H) и больше не редактируется — этот документ стал итоговым ТЗ.
+
+Ревизия 1.3: в реестр кодов ошибок (§12.4) добавлен `command_moved` (exit 2)
+для заглушек старых команд §7.5 — ранее §7.5 требовал exit 2 без кода в
+реестре.
 
 ---
 
@@ -357,7 +361,7 @@ platform info
 
 | Команда | Опции | Определение |
 |---|---|---|
-| `status` | `--sections LIST`, `--watch [N]`, `--strict` | §8; `--watch N` — интервал таблицы в секундах (дефолт 1); `--strict` — недоступность секции → exit 3 |
+| `status` | `--sections LIST`, `--watch [N]`, `--strict` | §8; `--watch N` — интервал таблицы в секундах (дефолт 1); `--strict` — недоступность секции → exit 3; `--sections` дедуплицируется в каноническом порядке, пустое значение/`,`/пробелы → exit 2 (`invalid_value`), неизвестная секция → `section_unknown`; явный `SERVICE` — флаг `explicit_service` (не `len(scope)==1`) |
 | `service list` | `--visibility {public,internal,core}` | офлайн-каталог (§7.2) |
 | `service create` | `--name --visibility --routing {domain,subfolder,port,none} --domain --path --port --container-name --internal-port --health-endpoint --backup {on,off} --dry-run` | §13.3; `--dry-run` — печатает генерируемые файлы, не пишет |
 | `service deploy` | `--build`, `--pull`, `--dry-run`, `--quiet` | `--quiet` — подавляет сырой вывод compose под шагами; без подтверждения |
@@ -372,7 +376,31 @@ platform info
 
 Общие опции работают **в любой позиции** (`platform status --verbose` —
 валидно): CLI-adapter собирает их до и после подкоманды (ограничение Click
-обходится явно).
+обходится явно). `--json` ⇒ `no_input=true`. `--project-dir` требует значение
+и не поглощает следующий флаг:
+
+| Argv | Результат preprocessing |
+|---|---|
+| `--project-dir` в конце argv | `PlatformError(arg_missing)`, exit 2 |
+| `--project-dir --json` (следующее значение начинается с `-`) | `arg_missing`, exit 2; `--json` не поглощается и продолжает действовать |
+| `--project-dir=` (пустое значение) | `invalid_value`, exit 2 (никогда не `.`) |
+| `--project-dir PATH` / `--project-dir=PATH` с несуществующим каталогом | `invalid_value`, exit 2 на резолве корня (§11.1) |
+
+Разделитель `--` останавливает preprocessing: он и всё после него — позиционные
+значения для Typer, а не общие опции (`status -- --json` не включает JSON).
+Ошибка argv рендерится с учётом уже разобранных булевых флагов (включая
+`--json`/`--verbose`), закрытый реестр §12.4 не меняется.
+
+Вывод полностью принадлежит composition root (`cli.build_ctx`): один экземпляр
+`RendererRegistry` на контекст/запуск, `register_defaults(...)` и регистраторы
+рендереров команд (`service`, `platform_ops`, `status`) вызываются только в
+композиции. Формат (`--json`), цвет (`--no-color`/TTY-политика), ширина и
+`compact`/`sections`/deadline из `UserPrefs` применяются там же; команды
+получают реестр/рендерер через `Ctx` и не импортируют глобальный реестр.
+Глобального изменяемого `RENDERERS` нет; отсутствие рендера типа — ошибка
+сборки (`AssertionError`). Для интерактивного TTY текстовый `status`
+(включая `--watch`) выбирается композицией как `IncrementalStatus`-путь;
+non-TTY и `--json` — batch-рендер.
 
 ### 7.5 Заглушки старых команд
 
@@ -399,6 +427,9 @@ exit 2
 - **Человеческий текст** — русский (язык существующей кодовой базы и примеров).
 - **Длительности** — человеко-формат (`1.4s`, `31.2s`, `8s назад`); в JSON —
   ISO-8601 UTC timestamps + секунды числом.
+- **Формат и prefs** — `--json`/`--no-color`/ширина/`UserPrefs`
+  (`compact`, `sections`, `deadline`, `stale_after`) применяются в одном месте
+  (composition root) до выбора рендера; `compact` меняет текстовый `status`.
 - Флаги и значения опций — английские.
 
 ---
@@ -746,6 +777,12 @@ DeploymentResult:
 | `docs/diagnostics/diagnose-client.sh`, `diagnose-all.sh` | **не портируются** — решение §15.4 | остаётся вне CLI |
 | `tests/test_cli.py` и др. | тесты на портах/adapters | патчи `apps_platform.cli.<helper>` запрещены |
 
+> Примечание (ревизия 1.3): в бранше v1-модуль `apps_platform/cli.py`
+> переименован в `legacy_cli.py` (entry `platform`); «cli.py» в §10.3 — это
+> новый v2 composition root (entry `platform2`). Exit-коды entrypoints
+> различаются: `platform` — `0/1/2/130` (compat-адаптер
+> `legacy_exit_code`), `platform2` — `0/1/2/3/4/130` (§12.4, ADR-009 §3).
+
 ---
 
 ## 11. Источники данных, деградация и среда
@@ -760,6 +797,13 @@ DeploymentResult:
 4. `project_root` из системного конфига;
 5. CWD (совместимость).
 
+`--project-dir` валидируется в argv preprocessing (§7.4): без значения
+(конец argv или следующее значение начинается с `-`) → `arg_missing`/exit 2,
+пустое `--project-dir=` → `invalid_value`/exit 2; несуществующий каталог →
+`invalid_value`/exit 2 при резолве корня. Ошибка `--project-dir` не откатывается
+к `OPS_PROJECT_ROOT`/маркеру/CWD; при валидном флаге он по-прежнему выше env и
+маркера.
+
 **Приоритет настроек**: CLI-флаг > env > user config (`~/.config/platform/…`,
 только preferences) > `.ops-config.yml` проекта (source of truth платформы).
 
@@ -769,11 +813,36 @@ DeploymentResult:
 |---|---|
 | `OPS_PROJECT_ROOT` | явный project root (dev/CI) |
 | `OPS_CONFIG_PATH` | путь к ops-конфигу |
+| `SERVICES_ROOT` | переопределение `services_root` (tests/dev); читается **только** в `make_app_config` (config-слой), не адаптерами |
 | `PLATFORM_API_TOKEN` | Bearer-токен Master API (только env, не конфиг) |
 | `PLATFORM_ENV` | `production` — TLS verify принудительно |
 | `PLATFORM_SSL_VERIFY` | `false` — отключить verify вне production |
 | `NO_COLOR`, `TERM` | отключение цветов (§12.1) |
 | `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, `XDG_RUNTIME_DIR` | стандартные пути |
+
+**`AppConfig` (composition root, ADR-007 §1)**:
+
+- Резолвится **один раз** в `cli.build_ctx()` через `make_app_config()` и
+  передаётся обязательным аргументом конструктора во все 8 адаптеров:
+  `FilesystemDiscovery(config)`, `CaddyAdapter(config)`, `MasterAdapter(config)`,
+  `DockerAdapter(config)`, `ProbeAdapter(config)`, `LocksManager(config)`,
+  `CacheAdapter(config)`, `JournalAdapter(config)`. Адаптеры не вызывают
+  `make_app_config`/`_resolve_config`, не импортируют `legacy_cli` и не читают
+  `SERVICES_ROOT`/`OPS_PROJECT_ROOT` из окружения (архитектурный AST-тест).
+- Резолвленные пути в `AppConfig`:
+
+  | Поле | Значение |
+  |---|---|
+  | `services_root` | `SERVICES_ROOT` env (tests/dev), иначе `root / ops_config.services_path` (дефолт `services`) |
+  | `core_root` | `root / ops_config.core_path` (дефолт `_core`) |
+  | `caddy_conf_d` | `core_root / caddy / conf.d` |
+  | `locks_dir` | `root / .platform-locks` (§13.4) |
+  | `cache_dir` | `${XDG_CACHE_HOME:-~/.cache}/platform` |
+  | `user_config_path` | `${XDG_CONFIG_HOME:-~/.config}/platform/config.yml` |
+
+- `--project-dir` остаётся авторитарным для `root` (§11.1); `SERVICES_ROOT`
+  переопределяет только `services_root`; тесты могут явно переопределять
+  путь/`conf_d` именованным параметром адаптера, но не отсутствие конфига.
 
 **Master API**: URL — `master_url` из `.ops-config.yml` (дефолт
 `http://localhost:8001`); TLS — verify по умолчанию, отключение вне production
@@ -810,6 +879,77 @@ error-findings из статических проверок → exit 4.
 блокирует остальные секции**; отказ обязательного — exit 3 со структурной
 ошибкой (§12.4).
 
+Все адаптеры I/O получают один и тот же `AppConfig` из composition root
+(`build_ctx`): `services_root`, `core_root`, `caddy_conf_d`, `locks_dir`,
+`cache_dir`, `user_config_path` резолвятся один раз до создания адаптеров
+(ADR-007 §1). Конфликтующие `--project-dir` / `OPS_PROJECT_ROOT` /
+`SERVICES_ROOT` не приводят к разным корням в разных адаптерах: `root`
+определяет `--project-dir` > `OPS_PROJECT_ROOT` > маркер > системный конфиг >
+CWD, а `SERVICES_ROOT` меняет только `services_root` внутри `AppConfig`.
+
+**Контракт исходов и деградации (T3.3, ADR-007 §2–4; ADR-008 §7):**
+
+- Порты возвращают `SourceOutcome<T>`: `not_queried` (источник не запрашивался,
+  ≠ пустой успех), `success` (непустые данные), `empty` (успешный пустой
+  результат), `partial` (данные + `failed_items`), `unavailable` (данных нет,
+  `reason`/`failure_kind`). `SourceOutcome` → секция: `success`/`empty` →
+  COMPLETE (для `empty` в `Observation.note` «источник пуст»/секционная заметка),
+  `partial` → PARTIAL, `unavailable` → UNAVAILABLE, `not_queried` → секция не
+  строится; `StatusReport.complete = true` только если все запрошенные секции
+  COMPLETE; `sources` — только запрошенные источники (outcome ≠ `not_queried`)
+  в устойчивом порядке.
+- Обязательный `services_root` отсутствует/нечитаем → `PlatformError(config_not_found)`
+  (exit 3), не успешный пустой список; `info` остаётся lenient (exit 0) и не
+  выдаёт отсутствующий корень за успешный пустой источник.
+- Caddy `conf.d`: отсутствует/нечитаем → `unavailable` (`failure_kind=unknown`,
+  reason с путём); существует и читаем, но `.caddy`-файлов нет → `empty`;
+  нечитаемый отдельный файл при читаемом каталоге → `partial` с `failed_items`.
+- Master: `info(ctx)` — report-модель с `http_status`/`failure_kind`, всегда
+  exit 0; `health_snapshot(ctx)` 404/не-2xx → `unavailable` с reason `404`/
+  `HTTP <код>` и `failure_kind=http_non_2xx`, transport → `transport_unreachable`/`timeout`;
+  `last_backups(ctx)` отказ перечисления/транспорта → `unavailable`, отказ по
+  отдельным сервисам → `partial` с `failed_items` и успешными `data` (X10:
+  батч-эндпоинт Master не добавляется).
+- Docker: `container_facts(ctx)` — `ps` + один `inspect` без stats
+  (`SourceOutcome[list[ContainerFact]]`); `service_stats(matches, ctx)` —
+  отдельный `SourceOutcome[list[ResourceRow]]`; `engine_info()` —
+  `DependencyStatus` с `failure_kind`/`http_status`; `PermissionError` (доступ к
+  docker.sock/CLI) — typed отказ зависимости (T3.8, ADR-009 §4): в
+  `engine_info()` — `DependencyStatus(available=False, failure_kind=unknown,
+  note="permission denied ...")` без путей/секретов (в `info` exit 0); в
+  `container_facts`/`service_stats` — `SourceOutcome.unavailable` с причиной
+  `permission denied` (для `service_stats` при непустых сопоставлениях —
+  `partial`, M4) без исключения; в обязательных Docker-командах —
+  `PlatformError(docker_unavailable)` (exit 3), не `internal_error`. Отказ stats
+  при непустых сопоставлениях → `partial` со строками контейнеров и всеми
+  ресурсными полями `None`; факты `services`/`health`/`problems` остаются
+  полными, а `resources` не становится `complete` (M4).
+- Scope/summary/sources status (M5): `ScopeSelection.explicit_service` —
+  факт наличия аргумента `SERVICE`, а не `len(scope) == 1` (глобальные
+  findings на платформе с одним сервисом не теряются); `summary` считается
+  только по собранным секциям (незапрошенные секции дают нулевой вклад);
+  `sources` — только источники с outcome ≠ `not_queried`.
+- `ServiceStatusRow.reason` заполняется из issue манифеста / причины
+  `aggregate_service_state` / недоступности Docker (unknown всегда несёт
+  причину, M7/X11); issue codes/details (`invalid-name`, `invalid-visibility`,
+  `invalid-routing`, ...) не схлопываются и доходят до `problems`/`Finding`.
+- Health failure taxonomy: `transport_unreachable` (refused/DNS/socket error),
+  `timeout` (timeout/deadline), `http_non_2xx` (код вне 2xx), `not_configured`,
+  `unknown`. Fallback-цель пробы выполняется только если primary `FAILING` и
+  `failure_kind ∈ {transport_unreachable, timeout}`; при `http_non_2xx`
+  primary-результат сохраняется, fallback не запускается. Если fallback
+  выполнен и упал — `reason` содержит обе причины, `failure_kind` — итогового
+  отказа.
+- Сквозной `ExecutionContext` (`Deadline` + `cancel_event`) создаётся в начале
+  каждой команды/use case до любых FS-операций и передаётся во все I/O-порты.
+  Адаптеры используют `min(свой потолок, ctx.remaining())`; при
+  `remaining() <= 0` сразу возвращают `unavailable(failure_kind=timeout, reason
+  «deadline expired») без I/O. `_await_one`/`_await_all` проверяют
+  `expired()/cancel_event` до принятия даже завершённого future, ждут
+  `max(0, remaining)`, при таймауте/отмене отменяют future;
+  `shutdown(wait=False, cancel_futures=True)`. Per-service циклы проб/watch
+  прекращают набор новых задач при истечении/отмене.
+
 ### 11.3 Свежесть по источникам
 
 | Источник | Свежесть |
@@ -820,7 +960,21 @@ error-findings из статических проверок → exit 4.
 | master cache | свежий ≤ `health.stale_after` (90с), дальше `stale: true` |
 
 Кэшированные данные Master никогда не показываются как результат прямой пробы:
-в `observations` источник и возраст видны всегда.
+в `observations` источник и возраст видны всегда. История из Master несёт
+отдельные provenance-поля `HealthResult.history_source` (обычно `master`),
+`history_observed_at` и `history_stale`; `HealthResult.source` остаётся
+результатом прямой пробы (`direct_probe`), а текст показывает
+`<история> (master)` и пометку `устарело` при `history_stale` (M6). Отказы
+Master различаются: 404 (`reason` «404»), HTTP вне 2xx (`HTTP <код>`) и
+transport — `failure_kind` (`http_non_2xx`/`transport_unreachable`/`timeout`)
++ `Observation.note`; `MasterInfo` несёт `http_status`/`failure_kind`.
+
+`SourceOutcome` несёт `observed_at`/`stale` и `failure_kind`: `empty` не
+маскируется под `unavailable` и наоборот; причина деградации (`reason` +
+`failed_items`) и классификация отказа сохраняются в `Observation`/секции.
+Отсутствующий/нечитаемый `conf.d` — `unavailable` (не «свежий пустой стенд»),
+существующий пустой `conf.d` — `empty`; частичный Master `last_backups`
+остаётся `partial` и не превращается в `complete`/успех.
 
 ### 11.4 Правило «не показывать, чего не знаем»
 
@@ -888,10 +1042,21 @@ note валидатора, не error.
 ### 12.1 Форматирование и потоки
 
 - TTY: человекоориентированный вывод; таблицы адаптируются к ширине
-  (60/80/120 — покрыты golden-тестами, §18.2).
+  (60/80/120 — покрыты golden-тестами, §18.2). Текстовый `status` на
+  интерактивном TTY (включая `--watch`) рендерится через `IncrementalStatus`
+  (выбор — композицией по TTY-политике, не командой); non-TTY/`--json` —
+  batch-рендер (`render_status`/JSON).
 - Перенаправление stdout: цвета/анимация убираются, записи построчные
   (пайпы в `grep`/`jq` работают).
 - `NO_COLOR`, `TERM=dumb`, `--no-color` учитываются независимо от presenter'а.
+- Output boundary (ADR-009 §1): `RendererRegistry` — экземпляр в `Ctx`
+  (`build_ctx`/`_build_renderers`), создаётся и наполняется только в
+  composition root (`register_defaults` + регистраторы команд); формат/цвет/
+  ширина/`UserPrefs` (`compact`, `sections`, `deadline`, `stale_after`)
+  передаются в рендеры оттуда же. Команды не мутируют реестр; два `Ctx` с
+  разными `--json`/`compact` независимы; не найденный рендер →
+  `AssertionError` при сборке; рендеры чистые (`RenderedOut`), печатает только
+  `cli.py` (§12.1/§12.2).
 
 ### 12.2 JSON и NDJSON
 
@@ -916,17 +1081,42 @@ note валидатора, не error.
   ]
 }
 
-// platform status --json  (partial: Master недоступен)
+// platform status --json  (partial: Master недоступен; новые поля аддитивны, schema_version=1)
 {
   "schema_version": 1,
   "complete": false,
   "sections": {
-    "services": {"state": "complete", "data": [/* ServiceRef-статусы */]},
+    "services": {"state": "complete", "data": [
+      /* ServiceStatusRow: …, reason: null | "<причина unknown/деградации>" */
+    ]},
     "health":   {"state": "unavailable",
-                 "observations": [{"source": "master", "note": "connection refused"}]},
+                 "observations": [{"source": "master", "note": "connection refused",
+                                   "failure_kind": "transport_unreachable", "stale": false}]},
     "problems": {"state": "complete", "findings": [/* Finding[] */]}
   },
   "summary": {"attention": 2, "problems": 2}
+}
+
+// platform status --json (health-строка с историей Master)
+{
+  "service": "api", "state": "failing", "source": "direct_probe",
+  "observed_at": "2026-10-06T12:00:00Z", "reason": "HTTP 500",
+  "stale": false, "history": "падает 12 мин",
+  "failure_kind": "http_non_2xx",
+  "history_source": "master", "history_observed_at": "2026-10-06T11:59:50Z",
+  "history_stale": false
+}
+
+// platform info --json (paths — резолвленные AppConfig-пути; failure_kind/http_status аддитивны)
+{
+  "schema_version": 1,
+  "paths": {"ops_config": "/apps/.ops-config.yml", "user_config": "~/.config/platform/config.yml",
+            "cache_dir": "~/.cache/platform", "locks_dir": "/apps/.platform-locks",
+            "services_root": "/apps/services", "core_root": "/apps/_core",
+            "caddy_conf_d": "/apps/_core/caddy/conf.d"},
+  "dependencies": [{"name": "master", "version": null, "available": false,
+                    "note": "Master недоступен: HTTP 503.",
+                    "failure_kind": "http_non_2xx", "http_status": 503}]
 }
 
 // platform service deploy api --build --json
@@ -977,6 +1167,7 @@ note валидатора, не error.
 | `section_unknown` | 2 | допустимые секции |
 | `no_tty` | 2 | «операция требует интерактива или --yes/--no-input» |
 | `invalid_value` | 2 | допустимые значения |
+| `command_moved` | 2 | «platform --help; заглушки будут удалены в v2.1» (§7.5) |
 | `config_not_found` | 3 | «запустите ./install.sh или задайте OPS_CONFIG_PATH» |
 | `docker_unavailable` | 3 | «проверьте docker ps» |
 | `master_unavailable` | 3 (для backup) / warning (иначе) | «platform info» |
@@ -992,7 +1183,33 @@ note валидатора, не error.
 | `internal_error` | 1 | «повторите с --verbose и сообщите баг» |
 
 Exit выбирается **по типу причины** (классификация в `core/errors.py`), не по
-общему типу исключения.
+общему типу исключения. Причина `docker_unavailable` (в т.ч. `permission denied`
+при отказе доступа к docker.sock/CLI, T3.8) передаётся в `message`/`note`
+команды/отчёта — это классифицированный отказ зависимости, не `internal_error`;
+реестр кодов не расширяется.
+
+**Совместимость entrypoints `platform` (v1) ↔ `platform2` (v2) (ADR-009 §3).**
+`platform2` (`apps_platform/cli.py`) использует таблицу выше без изменений:
+`0/1/2/3/4/130` (`code → exit` из `core/errors.py`). Entrypoint `platform`
+(`apps_platform/legacy_cli.py`) сохраняет исторический контракт v1 через
+compat-адаптер `legacy_exit_code(exc)`: `0/1/2/130`, без JSON-ошибок.
+
+| Код | `platform` (v1, compat) | `platform2` (v2, §12.4) |
+|---|---|---|
+| `0` | успех | успех; для `status` — возможен явно описанный partial |
+| `1` | любая операционная/доменная ошибка v1: все `PlatformError`, кроме `cancelled` (`config_not_found`, `docker_unavailable`, `snapshot_not_found`, `lock_busy`, `invalid_value`, `internal_error` и т.п.), API/compose-ошибки | ошибка выполнения операции/сервиса (`compose_failed`, `step_failed`, `postcheck_failed`, `internal_error`) |
+| `2` | ошибки разбора argv/usage Click/Typer | ошибки аргументов/конфигурации, исправимые пользователем; нехватка ввода в non-TTY; неизвестная секция; заглушка старой команды |
+| `3` | — (в v1 не используется) | обязательная зависимость недоступна (`config_not_found`, `docker_unavailable`, `master_unavailable`, `master_incompatible`, `environment_mismatch`, `lock_busy`); `--strict` и недоступная секция |
+| `4` | — (в v1 не используется) | `diag validate`/`diag server` findings уровня `--fail-on` |
+| `130` | Ctrl-C (`cancelled`) | Ctrl-C (`cancelled`) |
+
+v1 сохраняет совместимость из-за существующих скриптов/cron/тестов, которые
+зависят от `exit == 1` для ошибок конфигурации/API/бэкапов и от отсутствия
+JSON-ошибок; перевод v1 на §12.4 в этом релизе не утверждается (ADR-009 §3,
+альтернатива 1). Legacy-команды (`legacy_cli`, `commands/backups.py`) не
+печатают JSON-ошибки и не пробрасывают `PlatformError` в v2-boundary:
+compat-граница перехватывает исключение, печатает текст в v1-формате (`❌ …`)
+и завершает процесс по `legacy_exit_code`.
 
 ### 12.5 Матрица интерактивности
 
@@ -1202,6 +1419,15 @@ network inspect, ls, grep, HTTP GET), ничего не меняется.
 Дедлайн — общий на команду, не сумма timeout'ов; по истечении показываются уже
 собранные секции, несобранные отмечены.
 
+`ExecutionContext` создаётся в начале `run` до FS-операций; остаток бюджета
+передаётся во все I/O-порты (`min(потолок адаптера, remaining())`), при нулевом
+остатке адаптер не делает I/O и возвращает `unavailable(timeout)`. Ожидание
+future — `timeout=max(0, remaining)`; deadline/cancel проверяются до принятия
+даже завершённого future; при таймауте/отмене future отменяется,
+пул — `shutdown(wait=False, cancel_futures=True)`, per-service циклы проб
+перестают набирать задачи. Результат, полученный после истечения бюджета, не
+принимается.
+
 ### 17.2 Watch и пробы
 
 - Прямые health-пробы не чаще `watch.probe_min_interval` (30с); между пробами —
@@ -1300,50 +1526,121 @@ tests/dev (таблица §11.1).
 | A15 | Q4: packaging diag server | Решение (a): bash как wheel-asset + тонкая обёртка (§15.3) |
 | A16 | Master API | Дополнения/переписывание отдельных endpoints разрешены оператором; заглушки §11.6.4 |
 | A17 | Утверждение | Спека утверждена оператором 2026-10-06; PRD исправлен и влит (Прил. G/H); настоящий документ — итоговое ТЗ |
+| A18 | C1 ↔ §8.1: health при мёртвом Master (фаза P2) | Владелец правила — §8.1 (primary — прямая проба, Master — только обогащение). Приёмка C1 читается как «health без обогащения Master», `backups` — unavailable. Текст C1 исправлен; источник — tech spec P2 `docs/plans/02_tech_spec_p2_observation.md` §2 п.1 |
 
 ### Приложение B. Контракт манифеста (`service.yml`)
 
-Спека опирается на эти поля; формальная JSON-схема — задача P1 (fixtures).
+Нормативный контракт: `_core/contracts/manifest/manifest-routing.schema.json`
+(схема и правила) и `_core/contracts/manifest/manifest-routing-cases.json`
+(golden-кейсы Master↔CLI; spec-gate — изменение enum/правил требует
+одновременного обновления контракта, этого Приложения и ADR-008).
+Реализации: `_core/master/app/services/routing_contract.py` и
+`_core/platform-cli/apps_platform/core/manifest_contract.py`.
 
 ```yaml
 # services/{public,internal}/<name>/service.yml
-name: <name>                    # обяз.; == имени каталога; [a-z0-9][a-z0-9_-]{0,62}
+name: <name>                    # обяз.; == имени каталога; [a-z0-9][a-z0-9_-]{0,62};
+                                # нарушение — фатальный issue invalid-name (manifest/invalid-name)
 type: docker-compose            # дефолт docker-compose
-visibility: public|internal     # обяз.; должен совпадать с каталогом
-routing: none |                 # явный маркер «HTTP-роутинга нет» (порт-сервис)
-  - type: domain|subfolder|port
-    domain: <domain>            # для domain/subfolder (см. base_domain)
-    base_domain: <domain>       # для subfolder; path по умолчанию /<name>
-    path: <path>                # для subfolder
-    port: <int>                 # для port
-    internal_port: <int>        # порт контейнера, на который проксирует Caddy
-    container_name: <name>      # обяз. для каждой записи
-    auto_subdomain: bool        # опц.; <name>.<base>
+visibility: public|internal     # обяз. (для _core допустима internal или core); отсутствие/вне набора —
+                                # фатальный issue invalid-visibility (manifest/invalid-visibility);
+                                # расхождение с раскладкой — finding manifest/visibility-dir;
+                                # действует effective visibility
+routing: none |                 # "none" — явный маркер «HTTP-роутинга нет» (порт-сервис);
+  - type: domain|subfolder|port|path|auto_subdomain
+                                # отсутствие/пустое поле → warning manifest/routing
+    domain: <domain>            # domain/path: непустой; допускается ${VAR}/${VAR:-default}
+    base_domain: <domain>       # subfolder/auto_subdomain; subfolder path default /<name>;
+                                # auto_subdomain default apps.urfu.online
+    path: <path>                # subfolder/path: /prefix без хвостового /
+    port: <int>                 # port: 1..65535
+    strip_prefix: <bool>        # default true
+    internal_port: <int>        # 1..65535, default 8000
+    container_name: <name>      # обяз. для domain/subfolder/path/auto_subdomain; port — опционален
 health:                         # опц.; без него «health не настроен»
-  endpoint: <path>              # HTTP GET от проксирующей стороны
+  endpoint: <path>              # HTTP GET от проксирующей стороны; должен начинаться с /;
+                                # иначе warning manifest/health-endpoint
 backup:                         # опц.
   enabled: bool
   schedule: <cron>              # интерпретируется Master (croniter)
+  retention_days: <int>         # 1..3650; единственная семантика retention (ADR-005)
 ```
 
-Ограничения/правила:
+**Effective visibility (ADR-008 §3).** `services/public/<name>` → `public`,
+`services/internal/<name>` → `internal`, `_core/<name>` → `core`
+(internal-эквивалент). Visibility из YAML — декларация; расхождение с
+раскладкой даёт finding `manifest/visibility-dir` (для `_core` + `internal`
+расхождения нет). Effective visibility записывается в модель **до** валидации
+cross-field правил (`path` для `internal`/`core` запрещён независимо от YAML).
 
-- Роутинг: **один из** типов на запись; комбинирование не поддерживается.
-- `routing` отсутствует → validate: warning «задайте `routing: none`, если
-  сервис без HTTP-роутинга» (забытое поле ≠ осознанное).
-- Compose-файл: `platform_network: external: true` в `networks`; контейнеры —
-  члены сети; `container_name` обязателен для проксируемых сервисов.
-- Локальные переопределения: `service.local.yml` (не коммитится) — вне скоупа
-  изменений v1, только чтение с deep-merge.
+**Типы routing и cross-field правила (закрытый enum):**
+
+| `type` | Обязательные/значимые поля | Правила |
+|---|---|---|
+| `domain` | `domain`, `container_name` | непустой `domain`; дубли `domain` запрещены |
+| `subfolder` | `base_domain`, `path` (default `/<name>`), `container_name` | `path` начинается с `/`, не заканчивается `/`; дубли `(base_domain, path)` запрещены |
+| `port` | `port` 1..65535; `container_name` опционален | внешний порт; дубли `port` запрещены |
+| `path` | `domain`, `path`, `container_name`, `internal_port` | только при наличии `domain`-маршрута на тот же домен в этом же манифесте; `/prefix` без хвостового `/`; дубли `(domain, path)` запрещены; **запрещён при effective visibility `internal`/`core`**; вложенные/перекрывающиеся префиксы → warning `manifest/path-shadow` (не блокирует, first-match-wins) |
+| `auto_subdomain` | `base_domain` (default `apps.urfu.online`), `container_name` | домен `<service.name>.<base_domain>`; `domain`/`path` не используются (warning `manifest/routing-entry`, поля очищаются); дубли `base_domain` запрещены |
+
+**Обязательные поля записей:** `container_name` обязателен для
+`domain`/`subfolder`/`path`/`auto_subdomain` (отсутствие — error-диагностика
+`manifest/routing-entry`, запись сохраняется); для `port` опционален (fallback
+`host.docker.internal`). `health.endpoint` при наличии должен начинаться с `/`
+(иначе warning `manifest/health-endpoint`).
+
+**Невалидная запись** (нарушение cross-field правила, дубль, неверный тип
+поля, `path` для internal, неизвестный `type`) отбрасывается с диагностикой
+(`manifest/routing-entry`, `manifest/path-for-internal`,
+`manifest/unknown-route-type`); остальные записи и сервис сохраняются.
+`name`/`visibility` обязательны и валидируются по контракту (`invalid-name`/
+`invalid-visibility` — фатальные issue, манифест не публикуется; `name` ≠
+каталог — finding `manifest/name-mismatch`).
+Legacy-нормализация выполняется **до** модели/валидации и одинаково в Master и
+CLI: `auto_subdomain: true` без `type` → canonical `type: auto_subdomain`
+(`auto_subdomain_base` → `base_domain`); `auto_subdomain: false` без `type` →
+skip (`manifest/legacy-auto-subdomain-false`); legacy-поля при явном `type`
+игнорируются (`manifest/legacy-field-ignored`), кроме `auto_subdomain_base` как
+alias для `type: auto_subdomain` без `base_domain`; `type: future` +
+`auto_subdomain: true` → warning+skip, не падение манифеста.
+
+**Env-placeholder'ы:** `${VAR}`/`${VAR:-default}` в `domain`/`base_domain`
+разрешаются безопасно (env, иначе default, одинаково в Master/CLI); если
+placeholder не разрешён — URL не выводится (`None`), finding
+`manifest/unresolved-env`, сырой `${...}` в выводе не появляется.
+
+**Диагностические коды (M7):** `manifest/missing`, `manifest/invalid-yaml`,
+`manifest/invalid-name`, `manifest/invalid-visibility`, `manifest/name-mismatch`,
+`manifest/visibility-dir`, `manifest/routing`, `manifest/routing-entry`,
+`manifest/path-for-internal`, `manifest/path-shadow`,
+`manifest/unknown-route-type`, `manifest/legacy-auto-subdomain-false`,
+`manifest/legacy-field-ignored`, `manifest/unresolved-env`,
+`manifest/health-endpoint`; `ManifestIssue(ref, code, detail)` сохраняет код и
+исходную причину (YAML syntax / not-mapping / no-access различаются detail'ом).
+
+**CaddyRoute (M7):** `origin` (`generated`/`synthetic`/`manual`) и `kind`
+(`proxy_route`/`synthetic_site`); synthetic site (site-блок из handle-маршрутов
+с fallback `respond`) не считается proxy-маршрутом и не даёт ложный
+`caddy/orphan-route`.
+
+**Compose-файл:** `platform_network: external: true` в `networks`; контейнеры —
+члены сети; `container_name` обязателен для проксируемых сервисов.
+**Локальные переопределения:** `service.local.yml` (не коммитится) — чтение с
+deep-merge (списки заменяются целиком).
 
 ### Приложение C. Приёмочные сценарии (Given/When/Then)
 
 C1. **Status при недоступном Master**
 Given Master API недоступен, Docker и ФС доступны
 When `platform status`
-Then exit 0; секции services/problems полные; health: unavailable с причиной
-`Master API недоступен`; вывод содержит «Несобрано: …»; human-вывод не содержит
-traceback.
+Then exit 0; секции services/problems полные; health собирается **прямыми
+пробами** (§8.1) без обогащения Master (observation с причиной «health-snapshot
+недоступен, обогащения нет»); `backups` — unavailable с причиной; вывод содержит
+«Несобрано: …»; human-вывод не содержит traceback.
+
+> Толкование P2 (tech spec P2 §2 п.1): владелец правила health — §8.1, primary —
+> прямая проба, Master только обогащает; `health: unavailable` — лишь когда
+> данных нет ни от одного источника секции. Правка текста согласована с фазой P2.
 
 C2. **Атрибуция упавшего шага деплоя**
 Given у сервиса сломан Dockerfile

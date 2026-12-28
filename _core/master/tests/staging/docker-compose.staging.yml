@@ -1,0 +1,148 @@
+# Staging-харнесс T0.2/T2.8: живой Kopia server (TLS) + repository, Master на
+# platform_network, фикстурный сервис.
+#
+# Запуск обычно через run_e2e.py (он подставляет тома/каталог сервисов и
+# валидирует env), но можно и вручную:
+#   cp .env.example .env  # заполнить STAGING_KOPIA_*_PASSWORD
+#   docker network create platform_network  # если сети ещё нет
+#   docker compose -f docker-compose.staging.yml up -d --build
+#
+# Секреты в этот файл не попадают: только интерполяция env.
+name: platform-staging
+
+services:
+  kopia:
+    image: ${STAGING_KOPIA_IMAGE:-kopia/kopia:0.23.1}
+    restart: "no"
+    environment:
+      # Репозиторий (Kopia читает KOPIA_PASSWORD при открытии repository.config).
+      KOPIA_PASSWORD: ${STAGING_KOPIA_REPOSITORY_PASSWORD:?STAGING_KOPIA_REPOSITORY_PASSWORD is required}
+      KOPIA_REPOSITORY_PATH: /repository
+      KOPIA_CONFIG_PATH: /app/config/repository.config
+      # HTTP basic auth для UI/remote и отдельные credentials для control API
+      # (kopia server status использует control-учётку).
+      KOPIA_SERVER_USERNAME: ${STAGING_KOPIA_USER:-admin}
+      KOPIA_SERVER_PASSWORD: ${STAGING_KOPIA_SERVER_PASSWORD:?STAGING_KOPIA_SERVER_PASSWORD is required}
+      KOPIA_SERVER_CONTROL_USER: ${STAGING_KOPIA_USER:-admin}
+      KOPIA_SERVER_CONTROL_PASSWORD: ${STAGING_KOPIA_SERVER_PASSWORD:?STAGING_KOPIA_SERVER_PASSWORD is required}
+    volumes:
+      - kopia_repository:/repository
+      - kopia_config:/app/config
+      # Общий production entrypoint (T4.2: единый provisioning prod/staging).
+      - ../../../kopia/entrypoint.sh:/usr/local/bin/staging-kopia-entrypoint.sh:ro
+    entrypoint: ["/bin/sh", "/usr/local/bin/staging-kopia-entrypoint.sh"]
+    expose:
+      - "51515"
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "test -f /app/config/client.config && kopia server status --address=https://127.0.0.1:51515 --server-cert-fingerprint=$$(cat /app/config/tls.fingerprint)",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+      start_period: 10s
+    networks:
+      - platform_network
+
+  master:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    image: ${STAGING_MASTER_IMAGE:-platform-master-staging:local}
+    restart: "no"
+    # Как в prod-compose: root нужен для записи в named volume /data и /caddy.
+    user: "0:0"
+    environment:
+      SERVICES_PATH: /services
+      CADDY_CONFIG_PATH: /caddy
+      BACKUP_PATH: /backups
+      DATABASE_URL: sqlite:////data/master.db
+      DATA_DIR: /data
+      ENV: staging
+      APP_ENV: staging
+      DEBUG: "false"
+      AUTH_PROVIDER: builtin
+      PLATFORM_DOMAIN: localhost
+      ALLOWED_ORIGINS: "*"
+      SECRET_KEY: ${STAGING_MASTER_SECRET_KEY:-}
+      TELEGRAM_BOT_TOKEN: ${STAGING_TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_CHAT_IDS: "[]"
+      NOTIFY_URLS: "[]"
+      # Kopia env для gateway/скриптов: BackupConfig не читает env, отсутствие
+      # Kopia-конфига даёт typed not_configured при операции.
+      # KOPIA_CONFIG_PATH — client config, который entrypoint Kopia создаёт в
+      # общем томе kopia_config (TLS + repository user admin@master).
+      KOPIA_SERVER_URL: https://kopia:51515
+      KOPIA_HOST: kopia
+      KOPIA_PORT: "51515"
+      KOPIA_USER: ${STAGING_KOPIA_USER:-admin}
+      KOPIA_SERVER_PASSWORD: ${STAGING_KOPIA_SERVER_PASSWORD:?STAGING_KOPIA_SERVER_PASSWORD is required}
+      KOPIA_REPOSITORY_PASSWORD: ${STAGING_KOPIA_REPOSITORY_PASSWORD:?STAGING_KOPIA_REPOSITORY_PASSWORD is required}
+      KOPIA_REPOSITORY: ${STAGING_KOPIA_REPOSITORY:-filesystem:/repository}
+      KOPIA_CONFIG_PATH: /kopia-client/client.config
+      # Планировщик: в scheduled-сценарии poll interval уменьшается через env.
+      BACKUP_SCHEDULER_POLL_INTERVAL_S: ${STAGING_BACKUP_SCHEDULER_POLL_INTERVAL_S:-60}
+      BACKUP_SCHEDULER_MAX_CONCURRENCY: "2"
+    volumes:
+      - master_db:/data
+      - master_backups:/backups
+      - caddy_config:/caddy
+      # Каталог сервисов: run_e2e подставляет временную writable-копию фикстуры
+      # (restore пишет в authoritative-каталог сервиса). При ручном запуске
+      # используется ./fixtures/services.
+      - ${STAGING_SERVICES_DIR:-./fixtures/services}:/services
+      - ./fixtures:/fixtures:ro
+      - ../../../backup/scripts:/app/_core/backup/scripts:ro
+      - ../../../caddy/templates:/caddy/templates:ro
+      # client config Kopia (read-only) из общего тома kopia_config.
+      - kopia_config:/kopia-client:ro
+      # Docker SDK логи: контейнер staging-sample с label platform.service.
+      - /var/run/docker.sock:/var/run/docker.sock
+    expose:
+      - "8000"
+    depends_on:
+      kopia:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/readyz"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+      start_period: 10s
+    networks:
+      - platform_network
+
+  # Фикстурный «работающий» сервис staging-sample: только источник логов для
+  # export-сценария (Docker SDK ищет контейнеры по label platform.service).
+  staging-sample:
+    image: ${STAGING_KOPIA_IMAGE:-kopia/kopia:0.23.1}
+    restart: "no"
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        echo "staging-sample: service fixture started"
+        echo "staging-sample: ERROR sample log line"
+        while true; do sleep 30; done
+    labels:
+      platform.service: staging-sample
+    networks:
+      - platform_network
+
+volumes:
+  master_db:
+    name: ${STAGING_MASTER_DB_VOLUME:-platform-staging-master-db}
+  master_backups:
+    name: ${STAGING_MASTER_BACKUPS_VOLUME:-platform-staging-master-backups}
+  caddy_config:
+    name: ${STAGING_CADDY_VOLUME:-platform-staging-caddy-config}
+  kopia_repository:
+    name: ${STAGING_KOPIA_REPOSITORY_VOLUME:-platform-staging-kopia-repository}
+  kopia_config:
+    name: ${STAGING_KOPIA_CONFIG_VOLUME:-platform-staging-kopia-config}
+
+networks:
+  platform_network:
+    external: true
+    name: platform_network

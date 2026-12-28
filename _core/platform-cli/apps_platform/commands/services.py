@@ -3,16 +3,16 @@
 Команды ``list`` и ``new`` вынесены в подмодули ``services_listing`` и
 ``services_create`` соответственно. Хелперы (``get_services``,
 ``compose_cmd``, ``get_service_or_fail``, ``get_service_status``, ...) остаются
-в ``apps_platform.cli``; обращения к ним идут через ``_cli`` для совместимости
-с патчами ``apps_platform.cli.<helper>`` в тестах.
+в ``apps_platform.legacy_cli``; обращения к ним идут через ``_cli`` для совместимости
+с патчами ``apps_platform.legacy_cli.<helper>`` в тестах.
 """
 
 from __future__ import annotations
 
-from apps_platform import cli as _cli
+from apps_platform import legacy_cli as _cli
 
 # Импорт подмодулей с тяжёлыми командами нужен для регистрации декораторов
-# @app.command на ``apps_platform.cli.app`` при загрузке пакета ``commands``.
+# @app.command на ``apps_platform.legacy_cli.app`` при загрузке пакета ``commands``.
 from . import services_create, services_listing  # noqa: F401
 
 app = _cli.app
@@ -41,8 +41,7 @@ def deploy(
 
         if dry_run:
             _cli.console.print(
-                f"[yellow]DRY-RUN:[/yellow] deploy '{service}' ({service_path}) "
-                f"c командами: {' '.join(args)}"
+                f"[yellow]DRY-RUN:[/yellow] deploy '{service}' ({service_path}) c командами: {' '.join(args)}"
             )
             _cli.compose_cmd(service_path, *args, dry_run=True)
             return
@@ -106,9 +105,7 @@ def status(service: str | None = _cli.typer.Argument(None, help="Имя серв
                         if "usage" in memory and "limit" in memory:
                             memory_mb = memory["usage"] / (1024 * 1024)
                             memory_limit_mb = memory["limit"] / (1024 * 1024)
-                            _cli.console.print(
-                                f"[bold]Память:[/bold] {memory_mb:.1f}MB / {memory_limit_mb:.1f}MB"
-                            )
+                            _cli.console.print(f"[bold]Память:[/bold] {memory_mb:.1f}MB / {memory_limit_mb:.1f}MB")
         except Exception as exc:
             _cli.logger.debug("memory stats skipped: %s", exc)
     else:

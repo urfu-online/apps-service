@@ -8,7 +8,7 @@
 - не являются сами по себе командами CLI, а обслуживают команды из
   ``apps_platform.commands`` (особенно ``list_services``).
 
-Чтобы тесты с патчами вида ``apps_platform.cli._matches_service`` продолжали
+Чтобы тесты с патчами вида ``apps_platform.legacy_cli._matches_service`` продолжали
 работать, в ``cli.py`` эти имена ре-экспортируются.
 """
 
@@ -197,9 +197,7 @@ def _expand_env_vars(value: str, *, max_depth: int = 5) -> str:
 
 
 _PORT_MAPPING_HOST_CONTAINER_RE = re.compile(r"^(?P<host>\d+):(?P<container>\d+)$")
-_PORT_MAPPING_IP_HOST_CONTAINER_RE = re.compile(
-    r"^(?P<ip>(?:\[[^\]]+\])|[^:]+):(?P<host>\d+):(?P<container>\d+)$"
-)
+_PORT_MAPPING_IP_HOST_CONTAINER_RE = re.compile(r"^(?P<ip>(?:\[[^\]]+\])|[^:]+):(?P<host>\d+):(?P<container>\d+)$")
 
 
 def _parse_compose_port_mapping(port_mapping: str) -> int | None:
@@ -241,7 +239,7 @@ def _get_actual_service_urls(
     """Получение URL сервиса из Caddy / docker-compose / service.yml routing.
 
     ``project_root`` инжектируется вызывающей стороной, чтобы избежать
-    циклической зависимости от ``apps_platform.cli.get_project_root``.
+    циклической зависимости от ``apps_platform.legacy_cli.get_project_root``.
     """
     import yaml
 

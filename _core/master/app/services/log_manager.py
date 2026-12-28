@@ -9,6 +9,7 @@ from collections import deque
 
 from app.services.discovery import ServiceManifest
 from app.services.docker_manager import DockerManager
+from app.services.tail_spec import TailSpec
 from app.config import settings
 
 # Настройка логирования
@@ -17,6 +18,11 @@ logger = logging.getLogger(__name__)
 
 class LogManager:
     """Управление логами сервисов через Docker API с кэшированием.
+
+    Количество строк задаётся ``TailSpec`` (ADR-006 §9, T2.5): ``TailSpec.All``
+    означает все строки (в Docker SDK — ``tail="all"``), ``TailSpec.Lines(n)`` —
+    последние ``n`` строк (``n >= 1``). Сентинел ``tail=0`` не используется и
+    в Docker SDK не передаётся.
 
     ⚠️ КРИТИЧНО: Docker SDK синхронный. Все вызовы docker_manager.get_logs()
     должны выполняться через await asyncio.to_thread() чтобы не блокировать event loop.
@@ -51,31 +57,51 @@ class LogManager:
         ansi_re = re.compile(r'\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])')
         return ansi_re.sub('', line)
 
+    @staticmethod
+    def _apply_tail(lines: List[str], tail: TailSpec) -> List[str]:
+        """Применить ``TailSpec`` к списку строк логов."""
+        return tail.apply(lines)
+
     async def get_service_logs(
         self,
         service: ServiceManifest,
-        tail: int = 100,
+        tail: TailSpec,
         since: Optional[str] = None,
-        skip_cache: bool = False  # ✅ Флаг для полного сканирования
+        skip_cache: bool = False,  # ✅ Флаг для полного сканирования
     ) -> List[str]:
-        """Получение логов сервиса.
+        """Получение логов сервиса с учётом ``TailSpec``.
+
+        Parameters
+        ----------
+        service:
+            Манифест сервиса.
+        tail:
+            ``TailSpec.All`` — все строки; ``TailSpec.Lines(n)`` — последние
+            ``n`` строк (``n >= 1``). ``tail=0`` не допускается.
+        since:
+            Необязательное время начала выборки для Docker SDK.
+        skip_cache:
+            Если ``True`` — игнорировать кэш и запросить Docker заново.
 
         ⚠️ Docker SDK синхронный — используем asyncio.to_thread().
         """
+        if not isinstance(tail, TailSpec):
+            raise TypeError("tail must be a TailSpec (TailSpec.All or TailSpec.Lines(n))")
+
         cache_key = service.name
 
         # Проверяем кэш (если не требуется полное сканирование)
         if not skip_cache:
             cached = await self._get_cached_logs(cache_key)
             if cached is not None:
-                return cached[-tail:] if tail > 0 else cached
+                return self._apply_tail(cached, tail)
 
         # ✅ КРИТИЧНО: используем to_thread чтобы не заблокировать event loop
         raw_logs_str = await asyncio.to_thread(
             self.docker_manager.get_logs,
             service,
-            tail=tail if not skip_cache else 0,  # 0 = все логи для full_scan
-            since=since
+            tail=tail,
+            since=since,
         )
 
         # Парсим строки, очищаем от ANSI-кодов
@@ -88,7 +114,7 @@ class LogManager:
 
         # Обновляем кэш
         await self._update_cache(cache_key, cleaned_lines)
-        return cleaned_lines[-tail:] if tail > 0 else cleaned_lines
+        return self._apply_tail(cleaned_lines, tail)
 
     async def search_logs(
         self,
@@ -106,8 +132,8 @@ class LogManager:
         """
         logs = await self.get_service_logs(
             service,
-            tail=1000,
-            skip_cache=full_scan
+            tail=TailSpec.All if full_scan else TailSpec.Lines(1000),
+            skip_cache=full_scan,
         )
 
         # Поиск
@@ -132,8 +158,8 @@ class LogManager:
         """
         logs = await self.get_service_logs(
             service,
-            tail=1000,
-            skip_cache=full_scan
+            tail=TailSpec.Lines(1000),
+            skip_cache=full_scan,
         )
 
         stats = {
@@ -160,13 +186,21 @@ class LogManager:
     async def export_logs(
         self,
         service: ServiceManifest,
-        export_path: Optional[Path] = None
+        tail: TailSpec = TailSpec.All,
+        export_path: Optional[Path] = None,
     ) -> Path:
         """Экспорт логов сервиса в файл.
+
+        По умолчанию экспортируются все логи (``TailSpec.All`` → Docker SDK
+        ``tail="all"``); ``TailSpec.Lines(n)`` ограничивает экспорт последними
+        ``n`` строками. Кэш при экспорте игнорируется.
 
         ⚠️ Path traversal защита: экспорт только в разрешённую директорию.
         ⚠️ Использует volume-mounted путь, чтобы файлы не удалялись при рестарте.
         """
+        if not isinstance(tail, TailSpec):
+            raise TypeError("tail must be a TailSpec (TailSpec.All or TailSpec.Lines(n))")
+
         # Генерируем имя файла если не указано
         if export_path is None:
             timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
@@ -177,8 +211,8 @@ class LogManager:
         if not export_path.is_relative_to(self.safe_export_path.resolve()):
             raise ValueError(f"Export path {export_path} is not allowed. Must be inside {self.safe_export_path}")
 
-        # Получаем все логи (игнорируем кэш для экспорта)
-        logs = await self.get_service_logs(service, tail=0, skip_cache=True)
+        # Получаем логи (по умолчанию все — TailSpec.All, кэш игнорируем)
+        logs = await self.get_service_logs(service, tail=tail, skip_cache=True)
 
         async with aiofiles.open(export_path, 'w') as f:
             for log in logs:

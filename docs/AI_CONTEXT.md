@@ -14,8 +14,8 @@
 
 | Сервис      | Порт | Назначение                     | Примечание |
 | ----------- | ---- | ------------------------------ | ---------- |
-| Master API  | 8000 | REST API                       | Внутри контейнера; наружу пробрасывается через Caddy |
-| Master UI   | 8001 | NiceGUI интерфейс              | Проброс host:8001 → container:8000 |
+| Master API  | 8000 | REST API                       | Внутри контейнера; в production наружу через Caddy `/admin` |
+| Master UI   | 8000 | NiceGUI интерфейс              | Тот же порт контейнера; в production не публикуется (Caddy `/admin`), dev loopback `127.0.0.1:8001` |
 | Caddy HTTP  | 80   | Входящий трафик                | |
 | Caddy HTTPS | 443  | TLS трафик                     | |
 | Caddy Admin | 2019 | Caddy API (только localhost)   | Проброс 127.0.0.1:2019 → container:2019 |
@@ -72,14 +72,9 @@ health:
 backup:
   enabled: false
   schedule: "0 2 * * *"         # cron-формат
-  retention_days: 30            # Дней хранения (используется для пометки в БД)
+  retention_days: 30            # Единственная семантика хранения: 1..3650 дней
   paths: []                     # Пути для бэкапа
   databases: []                 # Конфиг БД
-  kopia_policy:                 # Политики хранения в Kopia
-    keep-daily: 7
-    keep-weekly: 4
-    keep-monthly: 6
-    keep-annual: 2
   storage_type: filesystem      # filesystem, s3, sftp
 tags: []
 ```
@@ -147,7 +142,7 @@ tags: []
 
 - **Kopia** — система резервного копирования с дедупликацией и шифрованием. Репозиторий инициализируется в `_core/kopia/`.
 - **Переменные окружения:** `KOPIA_REPOSITORY`, `KOPIA_REPOSITORY_PASSWORD`, `KOPIA_STORAGE_TYPE` (filesystem, s3, sftp).
-- **Политики хранения:** управляются через `kopia_policy` в конфигурации сервиса (keep-daily, keep-weekly и т.д.).
+- **Политики хранения:** `backup.retention_days` (`1..3650`) в `service.yml` — единственная семантика; `kopia_policy` deprecated и игнорируется (warning).
 - **Уведомления:** отправляются через ntfy.sh/Apprise при успехе/ошибке бэкапа.
 - **Старые бэкапы:** локальные бэкапы в `backups/` больше не создаются.
 

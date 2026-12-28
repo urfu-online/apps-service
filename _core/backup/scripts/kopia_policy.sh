@@ -1,4 +1,10 @@
 #!/bin/bash
+# DEPRECATED (ADR-006 §7, T2.3): скрипт выведен из runtime-пути Master.
+# Retention применяется через KopiaGateway.apply_retention (kopia snapshot
+# list/delete с retention_days и правилом «минимум один свежий»).
+# Флаги --prune/--keep-within не поддерживаются контрактом; Master этот файл
+# не вызывает. Файл оставлен для ручного использования до подтверждения
+# отсутствия внешних вызовов и будет удалён в одном из следующих релизов.
 set -euo pipefail
 
 # Source common functions

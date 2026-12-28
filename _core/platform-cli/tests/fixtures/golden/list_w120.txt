@@ -1,0 +1,5 @@
+  NAME        VIS       ROUTING    URL
+  api         public    domain     https://api.example.test
+  web         public    subfolder  https://example.test/web
+  imap-proxy  internal  none       (порт-сервис, HTTP-роутинга нет)
+  legacy      public    —          URL отсутствует

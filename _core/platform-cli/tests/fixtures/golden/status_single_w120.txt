@@ -1,0 +1,1 @@
+api: ● running, health ✔ ok, проверено только что

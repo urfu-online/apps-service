@@ -126,8 +126,8 @@ sudo docker logs platform-master --tail 20
 ### Шаг 7: Проверка после обновления
 
 ```bash
-# Master UI
-curl -s http://localhost:8001/healthz
+# Master health (порт Master на хост не публикуется — проверяем изнутри контейнера)
+docker exec platform-master curl -s http://127.0.0.1:8000/healthz
 
 # Caddy
 curl -s http://localhost:80/ -o /dev/null -w "%{http_code}"
@@ -194,9 +194,9 @@ cd /apps
 
 ### Проблема 2: Caddy не генерирует конфиги для новых сервисов
 **Симптомы:** Сервис добавлен, но недоступен по домену.
-**Решение:** Перезапустить Caddy через API master или пересоздать конфиги:
+**Решение:** Перезапустить Caddy через CLI или пересоздать конфиги:
 ```bash
-curl -X POST http://localhost:8001/api/caddy/reload
+cd /apps && platform reload
 ```
 Если не помогает, проверить логи Caddy:
 ```bash

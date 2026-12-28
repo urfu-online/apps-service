@@ -1,21 +1,28 @@
 """
-Тесты для CLI модуля apps_platform.cli
+Тесты для CLI модуля apps_platform.legacy_cli
 """
 
 import os
-from datetime import UTC
+import signal
+import subprocess
+import sys
+import time
+from collections.abc import Mapping
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
+import typer
 import yaml
-from click.exceptions import Exit
 from typer.testing import CliRunner
 
+from apps_platform import legacy_cli as legacy_cli_module
+from apps_platform.api_client import APIClientError
 from apps_platform.caddy_parser import parse_caddy_config
+from apps_platform.core.errors import ERROR_REGISTRY, PlatformError
 
 # Импортируем функции для тестирования
-from apps_platform.cli import (
+from apps_platform.legacy_cli import (
     AVAILABILITY_TIMEOUT,
     CADDY_DEFAULT_CONTAINER_NAME,
     DOCKER_TIMEOUT,
@@ -27,10 +34,69 @@ from apps_platform.cli import (
     _parse_caddy_config,
     _parse_compose_port_mapping,
     app,
+    legacy_exit_code,
     validate_service_name,
 )
 
+# typer.Exit (v2: ``typer.exceptions.Exit``, не ``click.exceptions.Exit``)
+Exit = typer.Exit
+
 runner = CliRunner()
+
+#: Корень пакета — ``PYTHONPATH`` subprocess-прогонов v1 entrypoint.
+PKG_ROOT: Path = Path(__file__).resolve().parent.parent
+
+#: Мини-драйвер v1 entrypoint: импорт как у console-script ``platform`` +
+#: изоляция от системных кандидатов ops-конфига (patch до вызова ``main``).
+_LEGACY_ENTRY = (
+    "from apps_platform import legacy_cli; legacy_cli._SYSTEM_CONFIG_PATHS = (); raise SystemExit(legacy_cli.main())"
+)
+
+#: Переменные окружения конфига, которые изолируются в subprocess-прогонах.
+_ENV_ISOLATE = (
+    "OPS_PROJECT_ROOT",
+    "OPS_CONFIG_PATH",
+    "SERVICES_ROOT",
+    "PLATFORM_ENV",
+    "PLATFORM_SSL_VERIFY",
+    "PLATFORM_API_TOKEN",
+    "PLATFORM_INSECURE",
+)
+
+
+def _isolated_env(tmp_path: Path, **overrides: str) -> dict[str, str]:
+    """Детерминированное окружение v1 subprocess-прогона."""
+    env = {key: value for key, value in os.environ.items() if key not in _ENV_ISOLATE}
+    env.update(
+        {
+            "HOME": str(tmp_path / "home"),
+            "XDG_CONFIG_HOME": str(tmp_path / "xdg-config"),
+            "XDG_CACHE_HOME": str(tmp_path / "xdg-cache"),
+            "XDG_RUNTIME_DIR": str(tmp_path / "xdg-runtime"),
+            "NO_COLOR": "1",
+            "PYTHONUTF8": "1",
+            "PYTHONPATH": str(PKG_ROOT),
+        }
+    )
+    env.update(overrides)
+    return env
+
+
+def _run_legacy(
+    args: list[str],
+    *,
+    cwd: Path,
+    env: Mapping[str, str],
+) -> subprocess.CompletedProcess[str]:
+    """Запуск v1 entrypoint ``platform`` отдельным процессом (как console-script)."""
+    return subprocess.run(  # noqa: S603 — свой процесс, без shell
+        [sys.executable, "-c", _LEGACY_ENTRY, *args],
+        cwd=cwd,
+        env=dict(env),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
 
 
 class TestConstants:
@@ -292,10 +358,10 @@ class TestListAvailabilityIntegration:
     def test_list_check_insecure_ignored_in_production(self):
         with (
             patch.dict(os.environ, {"PLATFORM_ENV": "production"}, clear=False),
-            patch("apps_platform.cli.get_services") as get_services_mock,
-            patch("apps_platform.cli._get_all_container_statuses") as statuses_mock,
-            patch("apps_platform.cli._get_actual_service_urls") as urls_mock,
-            patch("apps_platform.cli.requests.get") as get_mock,
+            patch("apps_platform.legacy_cli.get_services") as get_services_mock,
+            patch("apps_platform.legacy_cli._get_all_container_statuses") as statuses_mock,
+            patch("apps_platform.legacy_cli._get_actual_service_urls") as urls_mock,
+            patch("apps_platform.legacy_cli.requests.get") as get_mock,
         ):
             get_services_mock.return_value = {"demo": {"path": Path("/tmp/demo"), "type": "public"}}
             statuses_mock.return_value = {"demo": "Up 10 seconds"}
@@ -311,10 +377,10 @@ class TestListAvailabilityIntegration:
     def test_list_check_insecure_disables_verify_in_dev(self):
         with (
             patch.dict(os.environ, {"PLATFORM_ENV": "development"}, clear=False),
-            patch("apps_platform.cli.get_services") as get_services_mock,
-            patch("apps_platform.cli._get_all_container_statuses") as statuses_mock,
-            patch("apps_platform.cli._get_actual_service_urls") as urls_mock,
-            patch("apps_platform.cli.requests.get") as get_mock,
+            patch("apps_platform.legacy_cli.get_services") as get_services_mock,
+            patch("apps_platform.legacy_cli._get_all_container_statuses") as statuses_mock,
+            patch("apps_platform.legacy_cli._get_actual_service_urls") as urls_mock,
+            patch("apps_platform.legacy_cli.requests.get") as get_mock,
         ):
             get_services_mock.return_value = {"demo": {"path": Path("/tmp/demo"), "type": "public"}}
             statuses_mock.return_value = {"demo": "Up 10 seconds"}
@@ -344,7 +410,22 @@ class TestListAvailabilityIntegration:
 
 
 class TestBackupCommands:
-    """Тесты команд управления бэкапами Kopia."""
+    """Тесты команд управления бэкапами Kopia (``commands/backups.py``).
+
+    Контракт v2:
+
+    - диспетч группы: подкоманды ``create``/``list``/``restore``/``delete``
+      + устаревший синтаксис ``backup <service>`` (скрытая команда
+      ``__legacy__``; первый токен больше не съедается позиционным
+      аргументом callback'а — см. ``_BackupGroup.resolve_command``);
+    - клиент берётся через ``commands.backups.get_api_client`` (async-CM),
+      ответы — dict; ``create_backup`` без ``dry_run``;
+    - ``_ensure_backup_enabled`` читает реальный ``service.yml``
+      (патятся ``legacy_cli.get_services``/``get_service_or_fail``);
+    - exit-коды: успех 0; бэкап не включён 1; API-ошибка 1; пустой список 0
+      (предупреждение + return, не Exit); ``delete`` без ``--force``
+      спрашивает подтверждение.
+    """
 
     @pytest.fixture
     def runner(self):
@@ -353,116 +434,145 @@ class TestBackupCommands:
 
     @pytest.fixture
     def mock_backup_api_client(self) -> AsyncMock:
-        """Мок BackupAPIClient."""
-        client = AsyncMock()
-        return client
+        """Мок v2-клиента бэкапов."""
+        return AsyncMock()
 
     @pytest.fixture
     def patch_backup_client(self, mock_backup_api_client: AsyncMock) -> None:
-        """Патч для получения BackupAPIClient."""
-        with patch("apps_platform.cli.BackupAPIClient") as mock_client_class:
-            mock_client_class.return_value.__aenter__.return_value = mock_backup_api_client
+        """Патч ``commands.backups.get_api_client`` (async-CM → мок-клиент)."""
+        with patch("apps_platform.commands.backups.get_api_client") as mock_get_client:
+            mock_get_client.return_value.__aenter__.return_value = mock_backup_api_client
             yield
 
-    @pytest.fixture
-    def mock_service_exists(self) -> None:
-        """Мок проверки существования сервиса."""
-        with patch("apps_platform.cli._service_exists", return_value=True) as mock:
-            yield mock
+    @staticmethod
+    def _write_service_project(tmp_path: Path, *, enabled: bool) -> Path:
+        """Каталог ``test-service`` с ``service.yml`` (секция backup)."""
+        svc_dir = tmp_path / "services" / "public" / "test-service"
+        svc_dir.mkdir(parents=True)
+        (svc_dir / "service.yml").write_text(
+            yaml.safe_dump({"backup": {"enabled": enabled}}),
+            encoding="utf-8",
+        )
+        return svc_dir
 
     @pytest.fixture
-    def mock_backup_enabled(self) -> None:
-        """Мок проверки включённого бэкапа."""
-        with patch("apps_platform.cli._get_backup_enabled", return_value=True) as mock:
-            yield mock
+    def backup_project_enabled(self, tmp_path: Path):
+        """Сервис с включённым бэкапом (реальный ``service.yml``)."""
+        svc_dir = self._write_service_project(tmp_path, enabled=True)
+        with (
+            patch(
+                "apps_platform.legacy_cli.get_services",
+                return_value={"test-service": {"path": svc_dir, "type": "public"}},
+            ),
+            patch("apps_platform.legacy_cli.get_service_or_fail", return_value=svc_dir),
+        ):
+            yield svc_dir
 
     @pytest.fixture
-    def mock_backup_disabled(self) -> None:
-        """Мок проверки отключённого бэкапа."""
-        with patch("apps_platform.cli._get_backup_enabled", return_value=False) as mock:
-            yield mock
+    def backup_project_disabled(self, tmp_path: Path):
+        """Сервис с выключенным бэкапом (реальный ``service.yml``)."""
+        svc_dir = self._write_service_project(tmp_path, enabled=False)
+        with (
+            patch(
+                "apps_platform.legacy_cli.get_services",
+                return_value={"test-service": {"path": svc_dir, "type": "public"}},
+            ),
+            patch("apps_platform.legacy_cli.get_service_or_fail", return_value=svc_dir),
+        ):
+            yield svc_dir
 
-    @pytest.mark.asyncio
     def test_backup_create_success(
         self,
         runner: CliRunner,
         patch_backup_client: None,
-        mock_service_exists: None,
-        mock_backup_enabled: None,
+        backup_project_enabled: Path,
         mock_backup_api_client: AsyncMock,
     ) -> None:
-        """backup create <svc> → stdout с ✅, код 0."""
-        mock_backup_api_client.create_backup.return_value = MagicMock(
-            snapshot_id="k123456789",
-            status="success",
-            message="Backup created successfully",
-            dry_run=False,
-        )
+        """backup create <svc> → stdout с ✅ и snapshot_id, код 0."""
+        mock_backup_api_client.create_backup.return_value = {
+            "snapshot_id": "k123456789",
+            "status": "success",
+            "message": "Backup created successfully",
+        }
 
         result = runner.invoke(app, ["backup", "create", "test-service"])
 
         assert result.exit_code == 0
-        assert "✅" in result.output or "success" in result.output.lower()
+        assert "✅" in result.output
         assert "k123456789" in result.output
-        mock_backup_api_client.create_backup.assert_called_once_with("test-service", dry_run=False)
+        # v2: dry_run убран — вызов без тела/флагов
+        mock_backup_api_client.create_backup.assert_called_once_with("test-service")
 
-    @pytest.mark.asyncio
     def test_backup_create_disabled(
         self,
         runner: CliRunner,
         patch_backup_client: None,
-        mock_service_exists: None,
-        mock_backup_disabled: None,
+        backup_project_disabled: Path,
     ) -> None:
-        """backup create <svc> → stdout с ❌ "disabled", код 1."""
+        """backup create <svc> → «не включены», код 1."""
         result = runner.invoke(app, ["backup", "create", "test-service"])
 
         assert result.exit_code == 1
-        assert "disabled" in result.output.lower() or "не включены" in result.output.lower()
-        assert "❌" in result.output or "error" in result.output.lower()
+        assert "не включены" in result.output.lower()
 
-    @pytest.mark.asyncio
     def test_backup_create_api_error(
         self,
         runner: CliRunner,
         patch_backup_client: None,
-        mock_service_exists: None,
-        mock_backup_enabled: None,
+        backup_project_enabled: Path,
         mock_backup_api_client: AsyncMock,
     ) -> None:
-        """backup create <svc> → stdout с ❌ "API error", код 1."""
-        from platform_cli.api.backup_client import APIClientError
-
-        mock_backup_api_client.create_backup.side_effect = APIClientError("Connection failed", 500)
+        """backup create <svc> → ❌ ошибка API, код 1."""
+        mock_backup_api_client.create_backup.side_effect = APIClientError("Connection failed")
 
         result = runner.invoke(app, ["backup", "create", "test-service"])
 
         assert result.exit_code == 1
-        assert "api" in result.output.lower() or "error" in result.output.lower() or "failed" in result.output
         assert "❌" in result.output
+        assert "Connection failed" in result.output
 
-    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("code", "expected_exit"),
+        [("master_unavailable", 1), ("cancelled", 130)],
+    )
+    def test_backup_create_platform_error_v1_exit(
+        self,
+        runner: CliRunner,
+        backup_project_enabled: Path,
+        code: str,
+        expected_exit: int,
+    ) -> None:
+        """PlatformError из v1-команды → текст v1, exit по legacy_exit_code, без JSON."""
+        with patch(
+            "apps_platform.commands.backups.get_api_client",
+            side_effect=PlatformError(code=code, message=f"Сбой: {code}"),
+        ):
+            result = runner.invoke(app, ["backup", "create", "test-service"])
+
+        assert result.exit_code == expected_exit
+        assert f"Сбой: {code}" in result.output
+        assert "schema_version" not in result.output
+        assert not result.output.lstrip().startswith("{")
+
     def test_backup_list_success(
         self,
         runner: CliRunner,
         patch_backup_client: None,
-        mock_service_exists: None,
+        backup_project_enabled: Path,
         mock_backup_api_client: AsyncMock,
     ) -> None:
-        """backup list <svc> → таблица Rich/текст с данными, код 0."""
-        from datetime import datetime
-
+        """backup list <svc> → таблица с данными, код 0."""
         mock_backup_api_client.list_backups.return_value = [
             {
                 "snapshot_id": "k123456789",
-                "created_at": datetime(2024, 1, 1, 12, 0, 0, tzinfo=UTC).isoformat(),
+                "created_at": "2024-01-01T12:00:00+00:00",
                 "size_bytes": 1024 * 1024,
                 "retention_days": 7,
                 "status": "completed",
             },
             {
                 "snapshot_id": "k987654321",
-                "created_at": datetime(2024, 1, 2, 12, 0, 0, tzinfo=UTC).isoformat(),
+                "created_at": "2024-01-02T12:00:00+00:00",
                 "size_bytes": 2048 * 1024,
                 "retention_days": 14,
                 "status": "completed",
@@ -474,54 +584,49 @@ class TestBackupCommands:
         assert result.exit_code == 0
         assert "k123456789" in result.output
         assert "k987654321" in result.output
-        assert "1.0 MB" in result.output or "1024" in result.output
+        assert "1.00 MB" in result.output
         mock_backup_api_client.list_backups.assert_called_once_with("test-service")
 
-    @pytest.mark.asyncio
     def test_backup_list_empty(
         self,
         runner: CliRunner,
         patch_backup_client: None,
-        mock_service_exists: None,
+        backup_project_enabled: Path,
         mock_backup_api_client: AsyncMock,
     ) -> None:
-        """backup list <svc> → "не найдено", код 1."""
+        """backup list <svc> → «не найдено», код 0 (v2: предупреждение + return)."""
         mock_backup_api_client.list_backups.return_value = []
 
         result = runner.invoke(app, ["backup", "list", "test-service"])
 
-        assert result.exit_code == 1
-        assert "not found" in result.output.lower() or "не найдено" in result.output or "empty" in result.output.lower()
+        assert result.exit_code == 0
+        assert "не найдено" in result.output.lower()
         mock_backup_api_client.list_backups.assert_called_once_with("test-service")
 
-    @pytest.mark.asyncio
     def test_backup_list_api_error(
         self,
         runner: CliRunner,
         patch_backup_client: None,
-        mock_service_exists: None,
+        backup_project_enabled: Path,
         mock_backup_api_client: AsyncMock,
     ) -> None:
-        """backup list <svc> → ошибка API, код 1."""
-        from platform_cli.api.backup_client import APIClientError
-
-        mock_backup_api_client.list_backups.side_effect = APIClientError("Service unavailable", 503)
+        """backup list <svc> → ❌ ошибка API, код 1."""
+        mock_backup_api_client.list_backups.side_effect = APIClientError("Service unavailable")
 
         result = runner.invoke(app, ["backup", "list", "test-service"])
 
         assert result.exit_code == 1
-        assert "api" in result.output.lower() or "error" in result.output.lower() or "503" in result.output
         assert "❌" in result.output
+        assert "Service unavailable" in result.output
 
-    @pytest.mark.asyncio
     def test_backup_restore_with_force(
         self,
         runner: CliRunner,
         patch_backup_client: None,
-        mock_service_exists: None,
+        backup_project_enabled: Path,
         mock_backup_api_client: AsyncMock,
     ) -> None:
-        """backup restore <svc> <id> --force → вызов API с force=true, код 0."""
+        """backup restore <svc> <id> --force --target → API с target/force, код 0."""
         mock_backup_api_client.restore_backup.return_value = {
             "success": True,
             "message": "Restoration started",
@@ -534,23 +639,23 @@ class TestBackupCommands:
         )
 
         assert result.exit_code == 0
-        assert "restoration" in result.output.lower() or "started" in result.output.lower() or "✅" in result.output
+        assert "restore-op-123" in result.output
+        # v2: команда передаёт аргументы позиционно (service, snapshot, target, force)
         mock_backup_api_client.restore_backup.assert_called_once_with(
             "test-service",
             "k123456789",
-            target="/tmp/restore",
-            force=True,
+            "/tmp/restore",
+            True,
         )
 
-    @pytest.mark.asyncio
     def test_backup_restore_without_force(
         self,
         runner: CliRunner,
         patch_backup_client: None,
-        mock_service_exists: None,
+        backup_project_enabled: Path,
         mock_backup_api_client: AsyncMock,
     ) -> None:
-        """backup restore <svc> <id> (без --force) → вызов API с force=false."""
+        """backup restore <svc> <id> (без --force) → force=False."""
         mock_backup_api_client.restore_backup.return_value = {
             "success": True,
             "message": "Restoration started",
@@ -565,46 +670,89 @@ class TestBackupCommands:
         mock_backup_api_client.restore_backup.assert_called_once_with(
             "test-service",
             "k123456789",
-            target="/tmp/restore",
-            force=False,
+            "/tmp/restore",
+            False,
         )
 
-    @pytest.mark.asyncio
     def test_backup_delete_success(
         self,
         runner: CliRunner,
         patch_backup_client: None,
         mock_backup_api_client: AsyncMock,
     ) -> None:
-        """Удаление снапшота успешно."""
+        """Удаление снапшота с --force (без подтверждения), код 0."""
         mock_backup_api_client.delete_backup.return_value = {
             "success": True,
             "message": "Snapshot deleted",
         }
 
-        result = runner.invoke(app, ["backup", "delete", "k123456789"])
+        result = runner.invoke(app, ["backup", "delete", "k123456789", "--force"])
 
         assert result.exit_code == 0
-        assert "deleted" in result.output.lower() or "удалён" in result.output or "✅" in result.output
+        assert "Snapshot deleted" in result.output
         mock_backup_api_client.delete_backup.assert_called_once_with("k123456789")
 
-    @pytest.mark.asyncio
     def test_backup_delete_not_found(
         self,
         runner: CliRunner,
         patch_backup_client: None,
         mock_backup_api_client: AsyncMock,
     ) -> None:
-        """Удаление несуществующего снапшота."""
-        from platform_cli.api.backup_client import APIClientError
+        """Удаление несуществующего снапшота → ❌, код 1."""
+        mock_backup_api_client.delete_backup.side_effect = APIClientError("Snapshot not found")
 
-        mock_backup_api_client.delete_backup.side_effect = APIClientError("Snapshot not found", 404)
-
-        result = runner.invoke(app, ["backup", "delete", "invalid-id"])
+        result = runner.invoke(app, ["backup", "delete", "invalid-id", "--force"])
 
         assert result.exit_code == 1
-        assert "not found" in result.output.lower() or "404" in result.output or "❌" in result.output
+        assert "❌" in result.output
+        assert "Snapshot not found" in result.output
         mock_backup_api_client.delete_backup.assert_called_once_with("invalid-id")
+
+    def test_backup_delete_confirm_yes(
+        self,
+        runner: CliRunner,
+        patch_backup_client: None,
+        mock_backup_api_client: AsyncMock,
+    ) -> None:
+        """backup delete <id> без --force + ввод «y» → подтверждение, код 0."""
+        mock_backup_api_client.delete_backup.return_value = {
+            "success": True,
+            "message": "Snapshot deleted",
+        }
+
+        result = runner.invoke(app, ["backup", "delete", "k123456789"], input="y\n")
+
+        assert result.exit_code == 0
+        assert "Вы уверены" in result.output
+        mock_backup_api_client.delete_backup.assert_called_once_with("k123456789")
+
+    def test_backup_legacy_syntax_creates_backup(
+        self,
+        runner: CliRunner,
+        patch_backup_client: None,
+        backup_project_enabled: Path,
+        mock_backup_api_client: AsyncMock,
+    ) -> None:
+        """Устаревший синтаксис ``backup <service>`` → предупреждение + create."""
+        mock_backup_api_client.create_backup.return_value = {"snapshot_id": "k123456789"}
+
+        result = runner.invoke(app, ["backup", "test-service"])
+
+        assert result.exit_code == 0
+        assert "устарела" in result.output
+        assert "k123456789" in result.output
+        mock_backup_api_client.create_backup.assert_called_once_with("test-service")
+
+    def test_backup_bare_shows_group_help(
+        self,
+        runner: CliRunner,
+    ) -> None:
+        """Голый ``platform backup`` → help группы, код 0."""
+        result = runner.invoke(app, ["backup"])
+
+        assert result.exit_code == 0
+        assert "Usage" in result.output
+        assert "create" in result.output
 
 
 class TestDryRun:
@@ -626,11 +774,12 @@ class TestDryRun:
         cfg.write_text(yaml.safe_dump({"services_path": "services"}))
 
         monkeypatch.setenv("OPS_PROJECT_ROOT", str(project_root))
-        from apps_platform.cli import get_config, get_project_root
+        from apps_platform.legacy_cli import get_config, get_project_root
+
         get_project_root.cache_clear()
         get_config.cache_clear()
 
-        with patch("apps_platform.cli.subprocess.run") as mock_run:
+        with patch("apps_platform.legacy_cli.subprocess.run") as mock_run:
             result = runner.invoke(app, ["deploy", "mysvc", "--dry-run"])
 
         assert result.exit_code == 0
@@ -652,7 +801,8 @@ class TestDryRun:
         )
 
         monkeypatch.setenv("OPS_PROJECT_ROOT", str(project_root))
-        from apps_platform.cli import get_config, get_project_root
+        from apps_platform.legacy_cli import get_config, get_project_root
+
         get_project_root.cache_clear()
         get_config.cache_clear()
 
@@ -673,7 +823,7 @@ class TestPlatformLock:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """``platform_lock`` захватывает и освобождает блокировку."""
-        from apps_platform.cli import platform_lock
+        from apps_platform.legacy_cli import platform_lock
 
         monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
         with platform_lock():
@@ -693,15 +843,13 @@ class TestPlatformLock:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """Второй non-blocking ``platform_lock`` → ``typer.Exit(1)``."""
-        from apps_platform import cli as _cli
-        from apps_platform.cli import platform_lock
+        from apps_platform import legacy_cli as _cli
+        from apps_platform.legacy_cli import platform_lock
 
         monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
 
-        with platform_lock():
-            with pytest.raises(_cli.typer.Exit):
-                with platform_lock():
-                    pass  # pragma: no cover
+        with platform_lock(), pytest.raises(_cli.typer.Exit), platform_lock():
+            pass  # pragma: no cover
 
     def test_blocking_lock_waits_until_released(
         self,
@@ -712,7 +860,7 @@ class TestPlatformLock:
         import threading
         import time
 
-        from apps_platform.cli import platform_lock
+        from apps_platform.legacy_cli import platform_lock
 
         monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
 
@@ -755,8 +903,8 @@ class TestPlatformLock:
         """``blocking=True`` с малым ``timeout`` → ``typer.Exit(1)`` при таймауте."""
         import threading
 
-        from apps_platform import cli as _cli
-        from apps_platform.cli import platform_lock
+        from apps_platform import legacy_cli as _cli
+        from apps_platform.legacy_cli import platform_lock
 
         monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
 
@@ -773,12 +921,252 @@ class TestPlatformLock:
         try:
             assert holder_entered.wait(timeout=2.0)
 
-            with pytest.raises(_cli.typer.Exit):
-                with platform_lock(blocking=True, timeout=0.2):
-                    pass  # pragma: no cover
+            with pytest.raises(_cli.typer.Exit), platform_lock(blocking=True, timeout=0.2):
+                pass  # pragma: no cover
         finally:
             holder_release.set()
             t.join(timeout=3.0)
+
+
+class TestLegacyExitCode:
+    """Unit-тесты compat-адаптера exit-кодов v1 (ADR-009 §3, T3.7)."""
+
+    def test_success_is_zero(self) -> None:
+        """Успех (нет исключения) → 0."""
+        assert legacy_exit_code(None) == 0
+
+    @pytest.mark.parametrize("code", sorted(code for code in ERROR_REGISTRY if code != "cancelled"))
+    def test_all_other_platform_errors_map_to_1(self, code: str) -> None:
+        """Любой PlatformError кроме cancelled → 1 (v1-контракт, не реестр §12.4)."""
+        assert legacy_exit_code(PlatformError(code=code, message="m")) == 1
+
+    def test_config_not_found_v1_1_vs_v2_3(self) -> None:
+        """config_not_found: v1 → 1, при этом v2 exit_code из реестра остаётся 3."""
+        err = PlatformError(code="config_not_found", message="m")
+        assert err.exit_code == 3
+        assert legacy_exit_code(err) == 1
+
+    def test_cancelled_platform_error_is_130(self) -> None:
+        """PlatformError(cancelled) → 130."""
+        err = PlatformError(code="cancelled", message="m")
+        assert err.exit_code == 130
+        assert legacy_exit_code(err) == 130
+
+    def test_keyboard_interrupt_and_abort_are_130(self) -> None:
+        """Ctrl-C (KeyboardInterrupt) и Abort → 130."""
+        assert legacy_exit_code(KeyboardInterrupt()) == 130
+        assert legacy_exit_code(typer.Abort()) == 130
+
+    def test_usage_and_click_errors_are_2(self) -> None:
+        """Ошибки разбора argv/usage Click/Typer → 2."""
+        from typer._click.exceptions import ClickException, UsageError
+
+        assert legacy_exit_code(UsageError("bad")) == 2
+        assert legacy_exit_code(ClickException("bad")) == 2
+        assert legacy_exit_code(typer.BadParameter("bad")) == 2
+
+        click = pytest.importorskip("click")
+        assert legacy_exit_code(click.UsageError("bad")) == 2
+
+    def test_typer_exit_and_system_exit_keep_own_code(self) -> None:
+        """typer.Exit/SystemExit сохраняют собственный код."""
+        assert legacy_exit_code(typer.Exit(0)) == 0
+        assert legacy_exit_code(typer.Exit(1)) == 1
+        assert legacy_exit_code(typer.Exit(2)) == 2
+        assert legacy_exit_code(SystemExit(0)) == 0
+        assert legacy_exit_code(SystemExit(None)) == 0
+        assert legacy_exit_code(SystemExit(2)) == 2
+
+    def test_unknown_exception_is_1(self) -> None:
+        """Прочие неожиданные исключения на v1-границе → 1."""
+        assert legacy_exit_code(ValueError("boom")) == 1
+
+
+class TestLegacyCliBoundary:
+    """Compat-граница entrypoint ``platform`` (v1): текстовый вывод без JSON."""
+
+    def test_usage_error_exit_2_subprocess(self, tmp_path: Path) -> None:
+        """Ошибка argv (нет аргумента) → exit 2, вывод Click, без JSON."""
+        result = _run_legacy(["deploy"], cwd=tmp_path, env=_isolated_env(tmp_path))
+        combined = result.stdout + result.stderr
+        assert result.returncode == 2
+        assert "Missing argument" in combined
+        assert "schema_version" not in combined
+        assert not combined.lstrip().startswith("{")
+
+    def test_config_not_found_exit_1_subprocess(self, tmp_path: Path) -> None:
+        """Отсутствие ops-конфига → exit 1 (v1), текст «❌ …», без JSON."""
+        work = tmp_path / "work"
+        work.mkdir()
+        result = _run_legacy(["info"], cwd=work, env=_isolated_env(tmp_path))
+        combined = result.stdout + result.stderr
+        assert result.returncode == 1
+        assert "❌" in result.stdout
+        assert "Конфиг не найден" in result.stdout
+        assert "schema_version" not in combined
+        assert not result.stdout.lstrip().startswith("{")
+
+    def test_backup_disabled_exit_1_subprocess(self, tmp_path: Path) -> None:
+        """Бэкап выключен в service.yml → exit 1, v1-сообщение, без JSON."""
+        project = tmp_path / "project"
+        svc = project / "services" / "public" / "test-service"
+        svc.mkdir(parents=True)
+        (project / ".ops-root").write_text("", encoding="utf-8")
+        (project / ".ops-config.yml").write_text("master_url: http://master.test\n", encoding="utf-8")
+        (svc / "service.yml").write_text(yaml.safe_dump({"backup": {"enabled": False}}), encoding="utf-8")
+        (svc / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
+
+        env = _isolated_env(tmp_path, OPS_PROJECT_ROOT=str(project))
+        result = _run_legacy(["backup", "create", "test-service"], cwd=project, env=env)
+        combined = result.stdout + result.stderr
+        assert result.returncode == 1
+        assert "не включены" in result.stdout.lower()
+        assert "schema_version" not in combined
+        assert not result.stdout.lstrip().startswith("{")
+
+    def test_platform_error_caught_by_boundary_exit_1(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """PlatformError из v1-команды ловится границей: текст v1, exit 1, без JSON."""
+
+        def boom() -> dict[str, object]:
+            raise PlatformError(code="docker_unavailable", message="Docker недоступен")
+
+        monkeypatch.setattr(legacy_cli_module, "get_services", boom)
+        code = legacy_cli_module.main(["list"])
+        captured = capsys.readouterr()
+        assert code == 1
+        assert "❌ Docker недоступен" in captured.out
+        assert "schema_version" not in captured.out + captured.err
+        assert not captured.out.lstrip().startswith("{")
+
+    def test_config_not_found_in_process_exit_1(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """get_config → PlatformError(config_not_found) → v1 exit 1 через main."""
+        work = tmp_path / "work"
+        work.mkdir()
+        monkeypatch.chdir(work)
+        monkeypatch.setenv("OPS_PROJECT_ROOT", str(work))
+        monkeypatch.delenv("OPS_CONFIG_PATH", raising=False)
+        legacy_cli_module.get_project_root.cache_clear()
+        legacy_cli_module.get_config.cache_clear()
+        try:
+            with patch.object(legacy_cli_module, "_SYSTEM_CONFIG_PATHS", ()):
+                code = legacy_cli_module.main(["info"])
+        finally:
+            legacy_cli_module.get_project_root.cache_clear()
+            legacy_cli_module.get_config.cache_clear()
+
+        captured = capsys.readouterr()
+        assert code == 1
+        assert "❌ Конфиг не найден" in captured.out
+        assert "schema_version" not in captured.out + captured.err
+
+    def test_cancelled_platform_error_exit_130(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """PlatformError(cancelled) → 130 без JSON."""
+
+        def boom() -> dict[str, object]:
+            raise PlatformError(code="cancelled", message="Операция прервана по Ctrl-C; ничего не изменено.")
+
+        monkeypatch.setattr(legacy_cli_module, "get_services", boom)
+        code = legacy_cli_module.main(["list"])
+        captured = capsys.readouterr()
+        assert code == 130
+        assert "прервана" in captured.out
+        assert "schema_version" not in captured.out + captured.err
+
+    def test_keyboard_interrupt_exit_130(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Ctrl-C внутри команды → exit 130, v1-сообщение, без traceback/JSON."""
+        interrupt_app = typer.Typer(add_completion=False)
+
+        @interrupt_app.command()
+        def boom() -> None:
+            raise KeyboardInterrupt
+
+        @interrupt_app.command()
+        def noop() -> None:
+            pass
+
+        monkeypatch.setattr(legacy_cli_module, "app", interrupt_app)
+        code = legacy_cli_module.main(["boom"])
+        captured = capsys.readouterr()
+        assert code == 130
+        assert "Ctrl-C" in captured.out
+        assert "Traceback" not in captured.out + captured.err
+        assert "schema_version" not in captured.out + captured.err
+
+    def test_sigint_subprocess_exit_130(self, tmp_path: Path) -> None:
+        """Реальный SIGINT висящей v1-команде → exit 130 без traceback/JSON."""
+        driver = tmp_path / "hang_v1.py"
+        driver.write_text(
+            (
+                "import sys\n"
+                "import time\n"
+                "from pathlib import Path\n"
+                "import typer\n"
+                "from apps_platform import legacy_cli\n"
+                "marker = Path(sys.argv[1])\n"
+                "app = typer.Typer(add_completion=False)\n"
+                "@app.command()\n"
+                "def hang() -> None:\n"
+                "    marker.write_text('ready', encoding='utf-8')\n"
+                "    time.sleep(60)\n"
+                "@app.command()\n"
+                "def noop() -> None:\n"
+                "    pass\n"
+                "legacy_cli.app = app\n"
+                "raise SystemExit(legacy_cli.main(['hang']))\n"
+            ),
+            encoding="utf-8",
+        )
+        marker = tmp_path / "ready"
+        proc = subprocess.Popen(  # noqa: S603 — собственный драйвер, без shell
+            [sys.executable, str(driver), str(marker)],
+            cwd=tmp_path,
+            env=_isolated_env(tmp_path),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            deadline = time.monotonic() + 15.0
+            ready = False
+            while time.monotonic() < deadline:
+                if marker.exists():
+                    ready = True
+                    break
+                if proc.poll() is not None:
+                    break
+                time.sleep(0.05)
+            if not ready:
+                out, err = proc.communicate(timeout=5)
+                pytest.fail(f"драйвер не добрался до висящей команды (exit={proc.returncode}): {out!r} {err!r}")
+
+            proc.send_signal(signal.SIGINT)
+            stdout, stderr = proc.communicate(timeout=15.0)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate()
+
+        assert proc.returncode == 130
+        assert "Ctrl-C" in stdout
+        assert "Traceback" not in stdout + stderr
+        assert "schema_version" not in stdout + stderr
 
 
 if __name__ == "__main__":

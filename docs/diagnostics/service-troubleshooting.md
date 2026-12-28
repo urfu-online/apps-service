@@ -25,7 +25,7 @@
 | `SERVICES_ROOT` | корень сервисов на сервере | `/apps/services` |
 | `REFERENCE_DOMAIN` | домен заведомо работающего сервиса (для сравнения) | `course-archive-explorer.apps.urfu.online` |
 
-Платформенные (обычно не меняются): `CADDY_CONTAINER=caddy`, `MASTER_CONTAINER=platform-master`, `PLATFORM_NETWORK=platform_network`, `MASTER_API_URL=http://localhost:8001`, `CADDY_ADMIN_URL=http://localhost:2019`.
+Платформенные (обычно не меняются): `CADDY_CONTAINER=caddy`, `MASTER_CONTAINER=platform-master`, `PLATFORM_NETWORK=platform_network`, `MASTER_INTERNAL_URL=http://127.0.0.1:8000` (внутри контейнера; в prod порт 8001 на хост не публикуется, запросы идут через `docker exec`), `CADDY_ADMIN_URL=http://localhost:2019`. `MASTER_API_URL` — опциональный override для dev/port-forward.
 
 ## 2. Краткий список проблем
 
@@ -40,11 +40,11 @@
 | 7 | Контейнеры не запущены / не задеплоены | Ошибка сборки или деплоя | А2 |
 | 8 | Сайт открывается, но API падает | `CORS_ORIGINS` не содержит боевой домен; `KEYCLOAK_REDIRECT_URI` указывает на localhost | А10 |
 | 9 | curl работает, браузер нет | Клиентский прокси/кэш/HSTS/расширения | Б0, Б7 |
-| 10 | Пропали маршруты НЕСКОЛЬКИХ сервисов сразу | Манифест(ы) не прошли валидацию `ServiceManifest` и **молча отброшены** discovery'ем; master перегенерировал Caddy без них. Исторически: `backup.enabled: true` без `KOPIA_*` в окружении master, лишние поля в `backup:` (`extra`), неизвестные `routing[].type` (например `path`) | А6b |
+| 10 | Пропали маршруты НЕСКОЛЬКИХ сервисов сразу | Манифест(ы) не прошли валидацию `ServiceManifest` и **молча отброшены** discovery'ем; master перегенерировал Caddy без них. Причины: фатальные `invalid-name`/`invalid-visibility`, ошибки валидации `BackupConfig` (невалидный `backup.schedule`, `storage_type: s3` без `s3_endpoint`/`s3_bucket`), некорректный YAML | А6b |
 
 ## 3. Блок А — диагностика на сервере
 
-Выполнять на хосте сервера, где есть доступ к Docker и проброшены порты Caddy admin (2019) и master (8001).
+Выполнять на хосте сервера, где есть доступ к Docker и проброшен порт Caddy admin (2019); master в production доступен только изнутри контейнера (`docker exec platform-master curl ...`, порт 8001 не публикуется).
 
 ### А1. Манифест
 ```bash
@@ -85,19 +85,19 @@ docker exec caddy sh -c "wget -S -T 5 -O /dev/null http://<CONTAINER_NAME>:<INTE
 
 ### А6. Master: разрешение on-demand TLS
 ```bash
-curl -s -w '\nHTTP %{http_code}\n' "http://localhost:8001/api/tls/validate?domain=<SERVICE_DOMAIN>"
-curl -s http://localhost:8001/api/tls/allowed | grep <SERVICE_DOMAIN>
+docker exec platform-master curl -s -w '\nHTTP %{http_code}\n' "http://127.0.0.1:8000/api/tls/validate?domain=<SERVICE_DOMAIN>"
+docker exec platform-master curl -s http://127.0.0.1:8000/api/tls/allowed | grep <SERVICE_DOMAIN>
 ```
-`200` → Caddy может выпускать сертификат. `403` → master не знает домен (discovery не увидел сервис; рестарт master, логи). Master недоступен → проверять `docker ps` и маппинг портов.
+`200` → Caddy может выпускать сертификат. `403` → master не знает домен (discovery не увидел сервис; рестарт master, логи). Master недоступен → проверять `docker ps` (контейнер `platform-master`); порт 8001 в production не публикуется.
 
 ### А6b. Discovery: манифест загружен master'ом (канарейка инцидента)
 ```bash
 platform list                                        # штатный вид: что видит платформа
 docker logs platform-master --since 24h 2>&1 | grep -i "error loading" | tail -20
 # то же через API (нужен токен — id пользователя):
-curl -s -H "Authorization: Bearer <API_TOKEN>" http://localhost:8001/api/services/ | grep -o '"name": *"[^"]*"'
+docker exec platform-master curl -s -H "Authorization: Bearer <API_TOKEN>" http://127.0.0.1:8000/api/services/ | grep -o '"name": *"[^"]*"'
 ```
-`Error loading .../service.yml` → манифест **отброшен целиком**, сервис пропал из Caddy-маршрутов. В сообщении валидации — точная причина (например `backup.enabled` требует `KOPIA_REPOSITORY`/`KOPIA_REPOSITORY_PASSWORD` в окружении master; лишние поля в `backup:`; `routing[].type` вне `domain|subfolder|port|auto_subdomain`). После исправления `service.yml` watcher пересканирует сервис сам, без рестарта.
+`Error loading .../service.yml` (или `invalid-name`/`invalid-visibility` в логах) → манифест **отброшен целиком**, сервис пропал из Caddy-маршрутов. В сообщении валидации — точная причина (например невалидное `name`/`visibility`, невалидный `backup.schedule`, `storage_type: s3` без `s3_endpoint`/`s3_bucket`, синтаксическая ошибка YAML). `backup.enabled: true` **не требует** `KOPIA_REPOSITORY`/`KOPIA_REPOSITORY_PASSWORD` в окружении master для валидности манифеста: `BackupConfig` не читает env, а при отсутствии Kopia-конфига операция возвращает типизированную ошибку `not_configured` (HTTP 503). После исправления `service.yml` watcher пересканирует сервис сам, без рестарта.
 
 ### А7. Сертификат в хранилище Caddy
 ```bash

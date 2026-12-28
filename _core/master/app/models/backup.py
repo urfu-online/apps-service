@@ -62,12 +62,20 @@ class RestoreJob(BaseModel):
 
 
 class BackupRecord(BaseModel):
-    """Запись о резервной копии Kopia."""
+    """Authoritative запись о резервной копии Kopia (T1.5, ADR-005/ADR-006).
+
+    Статусы (закрытый набор): ``created``, ``uploaded``, ``failed``,
+    ``deleted``. ``deleted`` — soft-delete: строка не удаляется, история
+    сохраняется для аудита, а ``list``/``list_snapshots`` её фильтруют.
+    ``created_at``/``size_bytes``/``retention_days`` — операционная история;
+    restore/delete работают только по authoritative записи (``snapshot_id``).
+    """
     __tablename__ = "backup_records"
 
     service_name = Column(String(255), nullable=False, index=True)  # Имя сервиса
     snapshot_id = Column(String(255), unique=True, nullable=False)  # ID манифеста Kopia
-    status = Column(String(50), default="created")  # Статус: created, uploaded, failed, deleted
+    # Статус: created, uploaded, failed, deleted (deleted — soft-delete, строка остаётся)
+    status = Column(String(50), default="created")
     created_at = Column(DateTime, default=datetime.utcnow())  # Время создания записи
     size_bytes = Column(BigInteger, nullable=True)  # Размер в байтах
     retention_days = Column(Integer, default=7)  # Дней хранения

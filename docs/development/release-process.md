@@ -369,7 +369,7 @@ gh release create v$(poetry version -s) --generate-notes
 **Решение:** `docker compose build --no-cache` и `poetry lock`.
 
 ### Caddy не генерирует конфиги
-**Решение:** Перезапустить Caddy через API: `curl -X POST http://localhost:8001/api/caddy/reload`
+**Решение:** Перезапустить Caddy через CLI: `cd /apps && platform reload`
 
 ### Health checks не работают
 **Проверка:** У всех сервисов должен быть `health_check.endpoint` в `service.yml`.

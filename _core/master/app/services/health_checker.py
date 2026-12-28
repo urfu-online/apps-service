@@ -4,10 +4,14 @@ from typing import Dict, Optional
 import logging
 from datetime import datetime, timezone
 
+from app.core.env_resolver import resolve_env_placeholder, unresolved_placeholder_names
 from app.services.discovery import ServiceManifest
 
 # Настройка логирования
 logger = logging.getLogger(__name__)
+
+# ``resolve_env_placeholder`` реэкспортируется для обратной совместимости
+# импортов из этого модуля; реализация — общий резолвер app.core.env_resolver.
 
 
 def _parse_timeout(timeout_str: str) -> float:
@@ -53,12 +57,16 @@ class HealthChecker:
         if not service.health.enabled:
             return HealthStatus(is_healthy=True, error="Health check disabled")
 
-        await self._ensure_session()
-
-        # Определяем URL для проверки
-        url = await self._get_health_url(service)
+        # Определяем URL для проверки (до создания сессии: неразрешённый
+        # env-placeholder в домене — понятная причина без HTTP-попытки)
+        url, url_error = self._resolve_health_url(service)
         if not url:
-            return HealthStatus(is_healthy=False, error="Could not determine health check URL")
+            return HealthStatus(
+                is_healthy=False,
+                error=url_error or "Could not determine health check URL",
+            )
+
+        await self._ensure_session()
 
         # Выполняем проверку
         timeout_seconds = _parse_timeout(service.health.timeout)
@@ -101,22 +109,52 @@ class HealthChecker:
         return status
     
     async def _get_health_url(self, service: ServiceManifest) -> Optional[str]:
-        """Получение URL для проверки здоровья"""
-        # В упрощенной реализации возвращаем базовый URL + endpoint
-        # В реальной реализации нужно определить правильный URL на основе маршрутизации
-        
-        # Проверяем маршруты сервиса
-        for route in service.routing:
+        """Получение URL для проверки здоровья (None — URL не выводится)."""
+        url, _error = self._resolve_health_url(service)
+        return url
+
+    def _resolve_health_url(
+        self, service: ServiceManifest
+    ) -> tuple[Optional[str], Optional[str]]:
+        """URL health-эндпоинта по маршрутам сервиса; ``(url, error)``.
+
+        ``route.domain``/``route.base_domain`` проходят безопасный
+        env-резолвер ``${VAR}``/``${VAR:-default}`` (как CaddyManager):
+        неразрешённый placeholder не попадает в URL, а даёт причину
+        ошибки без сырого ``${...}``.
+        """
+        unresolved_error: Optional[str] = None
+        for route in service.routing or []:
             if route.type == "domain" and route.domain:
-                return f"https://{route.domain}{service.health.endpoint}"
+                host = resolve_env_placeholder(route.domain)
+                if host:
+                    return f"https://{host}{service.health.endpoint}", None
+                unresolved_error = self._unresolved_env_error(service, route.domain)
             elif route.type == "subfolder" and route.base_domain and route.path:
-                return f"https://{route.base_domain}{route.path}{service.health.endpoint}"
+                host = resolve_env_placeholder(route.base_domain)
+                if host:
+                    return f"https://{host}{route.path}{service.health.endpoint}", None
+                unresolved_error = self._unresolved_env_error(
+                    service, route.base_domain
+                )
             elif route.type == "port" and route.port:
-                return f"http://localhost:{route.port}{service.health.endpoint}"
-        
-        # Если не нашли подходящий маршрут, возвращаем None
-        return None
+                return (
+                    f"http://localhost:{route.port}{service.health.endpoint}",
+                    None,
+                )
+        return None, unresolved_error
+
+    @staticmethod
+    def _unresolved_env_error(service: ServiceManifest, raw_value: str) -> str:
+        """Понятная причина неразрешённого placeholder'а (без ``${...}``)."""
+        names = ", ".join(sorted(set(unresolved_placeholder_names(raw_value))))
+        detail = f" (variables: {names})" if names else ""
+        return (
+            f"Unresolved env placeholder in health-check domain "
+            f"for service {service.name}{detail}"
+        )
     
     async def close(self):
         """Закрытие сессии"""
-        await self.session.close()
+        if self.session is not None:
+            await self.session.close()

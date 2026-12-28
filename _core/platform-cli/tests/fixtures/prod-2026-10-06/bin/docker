@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Фейковый ``docker`` для CLI-subprocess-тестов на прод-срезе (T12, P2).
+#
+# Возвращает записанные выводы среза 2026-10-06 из каталога уровня выше
+# (``tests/fixtures/prod-2026-10-06/``). Диспетчер — по подкоманде (argv[1]);
+# этого достаточно для ``DockerReader`` (T4): ps / inspect / stats / version.
+#
+# Тесты кладут этот каталог (``bin/``) первым в PATH, поэтому реальный
+# ``docker`` не вызывается — продуктовая логика (``sources/docker.py``) не
+# меняется.
+set -euo pipefail
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+# Режим имитации недоступного Docker (матрица деградации §11.2, T12).
+if [[ -n "${FAKE_DOCKER_FAIL:-}" ]]; then
+    echo "fake docker: forced failure (FAKE_DOCKER_FAIL)" >&2
+    exit 1
+fi
+
+case "${1:-}" in
+    ps)
+        cat "$here/docker-ps.jsonl"
+        ;;
+    inspect)
+        cat "$here/docker-inspect.json"
+        ;;
+    stats)
+        cat "$here/docker-stats.jsonl"
+        ;;
+    version)
+        cat "$here/docker-version.json"
+        ;;
+    *)
+        echo "fake docker: unsupported subcommand '${1:-}'" >&2
+        exit 1
+        ;;
+esac

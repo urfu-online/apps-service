@@ -1,0 +1,8 @@
+{
+  "fixture": "staging-sample",
+  "purpose": "non-empty snapshot source for staging backup E2E",
+  "records": [
+    {"id": 1, "name": "alpha"},
+    {"id": 2, "name": "beta"}
+  ]
+}

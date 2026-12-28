@@ -56,6 +56,17 @@ sudo apt install docker-compose-plugin
 2. **`.ops-config.local.yml`** — ваш локальный override (gitignored, не коммитится)
 3. Установит CLI `platform` (опционально, через pipx)
 
+При серверной установке (`install-server.sh`) дополнительно:
+
+- **`master_url: https://<PLATFORM_DOMAIN>/admin`** в `.ops-config.local.yml` —
+  CLI ходит в Master API через Caddy (порт 8001 на хост больше не публикуется);
+- **`.platform-credentials`** — учётные данные admin (API-токен = id
+  пользователя, `ADMIN_PASSWORD`) и `MASTER_URL` через `/admin`.
+
+!!! note "Self-signed сертификат (стенды)"
+    На стендах с внутренним CA Caddy CLI-верификацию TLS отключает
+    `PLATFORM_SSL_VERIFY=false`.
+
 ### Проверка
 
 ```bash

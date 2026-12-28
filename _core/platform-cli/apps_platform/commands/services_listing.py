@@ -1,13 +1,13 @@
 """Команда ``platform list`` — отображение всех сервисов платформы.
 
 Хелперы (``get_services``, ``_get_all_container_statuses``, ``_matches_service``,
-``_get_actual_service_urls``, ``_get_ssl_verify``) остаются в ``apps_platform.cli``;
+``_get_actual_service_urls``, ``_get_ssl_verify``) остаются в ``apps_platform.legacy_cli``;
 обращения к ним идут через ссылку ``_cli`` для совместимости с патчами тестов.
 """
 
 from __future__ import annotations
 
-from apps_platform import cli as _cli
+from apps_platform import legacy_cli as _cli
 
 app = _cli.app
 
@@ -17,12 +17,8 @@ def list_services(
     visibility: str | None = _cli.typer.Option(
         None, "--visibility", "-v", help="Фильтр по видимости (public/internal)"
     ),
-    status_filter: str | None = _cli.typer.Option(
-        None, "--status", "-s", help="Фильтр по статусу (running/stopped)"
-    ),
-    check_availability: bool = _cli.typer.Option(
-        False, "--check", "-c", help="Проверять доступность сервисов"
-    ),
+    status_filter: str | None = _cli.typer.Option(None, "--status", "-s", help="Фильтр по статусу (running/stopped)"),
+    check_availability: bool = _cli.typer.Option(False, "--check", "-c", help="Проверять доступность сервисов"),
     insecure: bool = _cli.typer.Option(
         False,
         "--insecure",
@@ -105,9 +101,7 @@ def list_services(
 
         status_style = "green" if "running" in svc_status else "red"
         avail_style = (
-            "green"
-            if availability_status == "✓"
-            else ("red" if availability_status.startswith("✗") else "white")
+            "green" if availability_status == "✓" else ("red" if availability_status.startswith("✗") else "white")
         )
         table.add_row(
             name,

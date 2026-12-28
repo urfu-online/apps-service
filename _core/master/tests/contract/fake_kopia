@@ -1,0 +1,197 @@
+#!/usr/bin/env python3
+"""Фейковый ``kopia`` CLI для контрактных тестов manager↔скрипты (T2.7, ADR-006 §8).
+
+Устанавливается впереди ``PATH`` как исполняемый файл ``kopia`` (см.
+``README.md`` в этом каталоге). Каждый вызов:
+
+- дописывает одну JSONL-строку в ``$FAKE_KOPIA_LOG``: ``argv``/``args``, полный
+  ``env``, ``pid``, ``ppid``, ``cwd``;
+- имитирует ответ Kopia 0.23 по сценарию из ``FAKE_KOPIA_*`` (режим ``ok`` по
+  умолчанию): ``server status``/``repository status`` → 0,
+  ``snapshot create`` → канонический JSON ``{"id": "<manifest-id-hex>",
+  "rootEntry": {"obj": ...}}``, ``snapshot list`` → JSON-массив
+  (``FAKE_KOPIA_SNAPSHOTS_JSON`` или дефолтный снапшот), ``snapshot delete`` /
+  ``restore`` → 0 (``restore`` дополнительно создаёт marker-файл в целевом
+  каталоге).
+
+Режимы ``FAKE_KOPIA_MODE``:
+
+- ``ok`` — позитивный сценарий;
+- ``fail`` — ненулевой exit на команде ``FAKE_KOPIA_FAIL_COMMAND`` (по
+  умолчанию ``snapshot create``, ``any`` — на любой), код ``FAKE_KOPIA_EXIT``
+  (по умолчанию ``7``), текст в stderr — ``FAKE_KOPIA_STDERR``;
+- ``connection_error`` — exit 1 с сообщением об отказе соединения;
+- ``secret_leak`` — печатает пароли из ``KOPIA_*`` в stderr и завершается с
+  exit 1 (проверка redaction в gateway/логах);
+- ``invalid_manifest`` — ``snapshot create`` возвращает exit 0 с
+  невалидным/пустым ``id`` из ``FAKE_KOPIA_MANIFEST_ID``;
+- ``hang`` — любая команда, кроме ``server status``/``repository status``, спит
+  ``FAKE_KOPIA_HANG_SECONDS`` (по умолчанию 60), чтобы тест поймал
+  timeout/kill процесса;
+- ``not_found`` — ``snapshot delete`` возвращает exit 1 ``manifest not found``.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+DEFAULT_MANIFEST_ID = "0123456789abcdef0123456789abcdef"
+DEFAULT_HANG_SECONDS = "60"
+DEFAULT_FAIL_COMMAND = "snapshot create"
+DEFAULT_FAIL_EXIT = "7"
+
+
+def _matches(prefix: str, args: list[str]) -> bool:
+    """Совпадает ли начало argv с префиксом (пробелоразделённым)."""
+    parts = prefix.split()
+    return bool(parts) and args[: len(parts)] == parts
+
+
+def _log_call() -> None:
+    """Дописать вызов в JSONL-журнал (до sleep/fail, чтобы timeout был виден)."""
+    log_path = os.environ.get("FAKE_KOPIA_LOG")
+    if not log_path:
+        return
+    program = os.path.basename(sys.argv[0])
+    record = {
+        "program": program,
+        "argv": [program, *sys.argv[1:]],
+        "args": list(sys.argv[1:]),
+        "env": dict(os.environ),
+        "cwd": os.getcwd(),
+        "pid": os.getpid(),
+        "ppid": os.getppid(),
+    }
+    try:
+        with open(log_path, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+    except OSError:
+        # Контрактный тест сам проверяет журнал; отсутствие записи не должно
+        # подменять сценарий ошибкой самого fake.
+        pass
+
+
+def _host_from_args(args: list[str]) -> str:
+    if "--host" in args:
+        index = args.index("--host")
+        if index + 1 < len(args):
+            return args[index + 1]
+    return "demo"
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    _log_call()
+
+    mode = (os.environ.get("FAKE_KOPIA_MODE") or "ok").strip() or "ok"
+
+    if mode == "hang":
+        if _matches("server status", args) or _matches("repository status", args):
+            return 0
+        seconds = float(os.environ.get("FAKE_KOPIA_HANG_SECONDS", DEFAULT_HANG_SECONDS))
+        sys.stdout.flush()
+        sys.stderr.flush()
+        time.sleep(max(seconds, 0.0))
+        return 0
+
+    if mode == "connection_error":
+        print(
+            "ERROR: cannot connect to Kopia server: connection refused",
+            file=sys.stderr,
+        )
+        return 1
+
+    if mode == "secret_leak":
+        server_password = os.environ.get("KOPIA_SERVER_PASSWORD", "")
+        repository_password = os.environ.get("KOPIA_REPOSITORY_PASSWORD", "")
+        print(
+            "fatal: auth failed "
+            f"server={server_password} repository={repository_password}",
+            file=sys.stderr,
+        )
+        return 1
+
+    if mode == "fail":
+        target = os.environ.get("FAKE_KOPIA_FAIL_COMMAND", DEFAULT_FAIL_COMMAND)
+        if target == "any" or _matches(target, args):
+            print(
+                os.environ.get("FAKE_KOPIA_STDERR", "fake kopia: forced failure"),
+                file=sys.stderr,
+            )
+            return int(os.environ.get("FAKE_KOPIA_EXIT", DEFAULT_FAIL_EXIT))
+
+    if mode == "invalid_manifest" and _matches("snapshot create", args):
+        manifest_id = os.environ.get("FAKE_KOPIA_MANIFEST_ID", "not-a-valid-id")
+        print(json.dumps({"id": manifest_id, "rootEntry": {"obj": "kFakeRoot123"}}))
+        return 0
+
+    if mode == "not_found" and _matches("snapshot delete", args):
+        print("manifest not found: fake snapshot", file=sys.stderr)
+        return 1
+
+    # Позитивный (или восстановленный после нерелевантного режима) путь.
+    if _matches("server status", args):
+        print("status: ok (fake kopia)")
+        return 0
+
+    if _matches("repository status", args):
+        print("status: ok (fake kopia repository)")
+        return 0
+
+    if _matches("snapshot create", args):
+        manifest_id = os.environ.get("FAKE_KOPIA_MANIFEST_ID", DEFAULT_MANIFEST_ID)
+        # Реальный Kopia 0.23: manifest ID в поле "id" (hex), root obj — отдельно.
+        print(json.dumps({"id": manifest_id, "rootEntry": {"obj": "kFakeRoot123"}}))
+        return 0
+
+    if _matches("snapshot list", args):
+        raw = os.environ.get("FAKE_KOPIA_SNAPSHOTS_JSON")
+        if raw:
+            print(raw)
+            return 0
+        print(
+            json.dumps(
+                [
+                    {
+                        "id": "kFakeList1",
+                        "host": _host_from_args(args),
+                        "startTime": "2026-12-20T00:00:00Z",
+                        "size_bytes": 128,
+                    }
+                ]
+            )
+        )
+        return 0
+
+    if _matches("snapshot delete", args):
+        return 0
+
+    if _matches("restore", args):
+        # kopia restore <manifest> <target>
+        if len(args) >= 3:
+            target = Path(args[2])
+            try:
+                target.mkdir(parents=True, exist_ok=True)
+                (target / "fake-restore-marker.txt").write_text(
+                    f"{args[1]}\n", encoding="utf-8"
+                )
+            except OSError as exc:
+                print(f"fake kopia restore failed: {exc}", file=sys.stderr)
+                return 1
+        return 0
+
+    print(
+        f"fake kopia: unsupported command: {' '.join(args)}",
+        file=sys.stderr,
+    )
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
