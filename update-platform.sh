@@ -26,6 +26,9 @@ fi
 # PLATFORM_DOMAIN из .env (для master_url в .ops-config.local.yml); по умолчанию localhost.
 PLATFORM_DOMAIN=$(grep '^PLATFORM_DOMAIN=' "$ENV_FILE" 2>/dev/null | tail -1 | cut -d= -f2- | tr -d ' "' || true)
 PLATFORM_DOMAIN="${PLATFORM_DOMAIN:-localhost}"
+APP_ENV_VALUE=$(grep '^APP_ENV=' "$ENV_FILE" 2>/dev/null | tail -1 | cut -d= -f2- | tr -d ' "' || true)
+APP_ENV_VALUE="${APP_ENV_VALUE:-prod}"
+BRANCH=""
 
 check_directory() {
     if [[ ! -d "$PROJECT_ROOT/_core" ]] || [[ ! -d "$PROJECT_ROOT/services" ]]; then
@@ -78,6 +81,8 @@ create_backups() {
     SERVICES_BACKUP="/tmp/services-backup.$(date +%Y%m%d_%H%M%S).tgz"
     log "Backing up services to $SERVICES_BACKUP..."
     tar --exclude='*/postgres/data' \
+        --exclude='*/data/redis' \
+        --exclude='*/logs' \
         --exclude='*/node_modules' \
         --exclude='*/.git' \
         --exclude='*/__pycache__' \
@@ -98,19 +103,61 @@ create_backups() {
 pull_latest_code() {
     log "Pulling latest code..."
     cd "$PROJECT_ROOT"
-    if ! git status --porcelain | grep -q .; then
-        log "No local changes detected"
-    else
-        warn "Local changes detected:"
-        git status --short
-        log "Stashing local changes..."
-        git stash
+    local target_branch="${BRANCH:-$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)}"
+    if [[ -z "$target_branch" || "$target_branch" == "HEAD" ]]; then
+        error "Не удалось определить ветку для обновления (detached HEAD?) — используйте --branch NAME"
+        exit 1
     fi
-    git fetch origin main
-    git pull origin main
+    log "Ветка обновления: $target_branch"
+    if [[ -n "$(git status --porcelain --untracked-files=no)" ]]; then
+        warn "Есть локальные изменения tracked-файлов:"
+        git status --short
+        log "Сохраняю их в git stash (вернуть при необходимости: git stash pop)..."
+        git stash push -m "update-platform $(date +%Y%m%d-%H%M%S)"
+        log "Сохранено: $(git stash list | head -1)"
+    else
+        log "No local changes detected"
+    fi
+    if ! git fetch origin "$target_branch"; then
+        error "git fetch origin $target_branch не удался — обновление остановлено"
+        exit 1
+    fi
+    if ! git pull --ff-only origin "$target_branch"; then
+        error "git pull --ff-only origin $target_branch не удался — обновление остановлено"
+        exit 1
+    fi
     log "Successfully pulled latest code"
     log "Last commits:"
     git log --oneline -5
+}
+
+update_cli() {
+    log "Обновление platform CLI..."
+    local cli_dir="$PROJECT_ROOT/_core/platform-cli"
+    if [[ ! -f "$cli_dir/install.sh" ]]; then
+        warn "platform-cli/install.sh не найден — пропускаю обновление CLI"
+        return 0
+    fi
+    # Системный pipx из install-server (новый, понимает metadata 0.13) лежит
+    # в /opt/pipx/bin/pipx; системный /usr/bin/pipx может быть старым.
+    local pipx_bin="/opt/pipx/bin/pipx"
+    if [[ -x "$pipx_bin" ]]; then
+        if [[ $EUID -eq 0 ]]; then
+            PIPX_HOME=/opt/pipx PIPX_BIN_DIR=/usr/local/bin "$pipx_bin" install --force "$cli_dir" || warn "Не удалось обновить системный platform CLI"
+        elif sudo -n true 2>/dev/null || [[ -t 0 ]]; then
+            sudo env PIPX_HOME=/opt/pipx PIPX_BIN_DIR=/usr/local/bin "$pipx_bin" install --force "$cli_dir" || warn "Не удалось обновить системный platform CLI"
+        else
+            warn "Нет sudo для обновления системного CLI — обновляю пользовательскую установку"
+            bash "$cli_dir/install.sh" || warn "Не удалось обновить platform CLI"
+        fi
+    elif [[ $EUID -eq 0 ]]; then
+        bash "$cli_dir/install.sh" --system || warn "Не удалось обновить системный platform CLI"
+    elif sudo -n true 2>/dev/null || [[ -t 0 ]]; then
+        sudo bash "$cli_dir/install.sh" --system || warn "Не удалось обновить системный platform CLI"
+    else
+        warn "Нет sudo для обновления системного CLI — обновляю пользовательскую установку"
+        bash "$cli_dir/install.sh" || warn "Не удалось обновить platform CLI"
+    fi
 }
 
 restart_core() {
@@ -120,27 +167,71 @@ restart_core() {
     docker ps --filter "status=running" --format "table {{.Names}}\t{{.Status}}" | grep -E "(master|caddy)" || warn "Core services not detected"
 }
 
+wait_admin_route() {
+    local domain="${PLATFORM_DOMAIN:-localhost}" code="000" i
+    for i in $(seq 1 30); do
+        if [[ "$domain" == "localhost" ]]; then
+            code=$(curl -sk --noproxy '*' -m 5 -o /dev/null -w '%{http_code}' "https://localhost/admin/" 2>/dev/null || true)
+        else
+            code=$(curl -sk --noproxy '*' -m 5 --resolve "${domain}:443:127.0.0.1" \
+                -o /dev/null -w '%{http_code}' "https://${domain}/admin/" 2>/dev/null || true)
+        fi
+        if [[ "$code" =~ ^(200|301|302|303|307|308)$ ]]; then
+            log "/admin доступен (HTTP $code)"
+            return 0
+        fi
+        sleep 2
+    done
+    warn "/admin не ответил 200/3xx (последний HTTP $code)"
+    return 1
+}
+
 verify_update() {
     log "Verifying the update..."
-    # Production не публикует порт Master на хост (expose 8000): проверяем изнутри контейнера.
-    MASTER_HEALTH_URL="http://127.0.0.1:8000/healthz"
-    log "Checking master health at $MASTER_HEALTH_URL (docker exec platform-master)..."
-    MASTER_STATUS=$(docker exec platform-master curl -s --noproxy '*' -o /dev/null -w "%{http_code}" "$MASTER_HEALTH_URL") || warn "Master health check failed"
-    [[ "$MASTER_STATUS" =~ ^20[0-9]$ ]] && log "Master health check OK (Status: $MASTER_STATUS)" || warn "Master health check failed (Status: $MASTER_STATUS)"
+    local master_status="000" ready_status="000" i
+    for i in $(seq 1 60); do
+        master_status=$(docker exec platform-master curl -s --noproxy '*' -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/healthz 2>/dev/null || true)
+        [[ "$master_status" == "200" ]] && break
+        sleep 3
+    done
+    if [[ "$master_status" == "200" ]]; then
+        log "Master /healthz OK (200)"
+    else
+        error "Master /healthz HTTP $master_status — обновление не прошло проверку"
+        docker logs platform-master --tail 50 || true
+        return 1
+    fi
+    ready_status=$(docker exec platform-master curl -s --noproxy '*' -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/readyz 2>/dev/null || true)
+    if [[ "$ready_status" == "200" ]]; then
+        log "Master /readyz OK (200)"
+    else
+        error "Master /readyz HTTP $ready_status — обновление не прошло проверку"
+        docker logs platform-master --tail 50 || true
+        return 1
+    fi
 
-    WEB_STATUS=$(curl -s -o /dev/null -w "%{http_code}" "http://localhost/") || warn "Web check failed"
-    [[ "$WEB_STATUS" =~ ^20[0-9]$ ]] && log "Web endpoint accessible (Status: $WEB_STATUS)" || warn "Web endpoint not accessible (Status: $WEB_STATUS)"
+    wait_admin_route || true
 
-    log "Checking master logs..."
-    docker logs platform-master --tail 50 || warn "Could not fetch master logs"
+    if command -v platform2 >/dev/null 2>&1; then
+        local cli_env=(NO_COLOR=1)
+        if [[ "$APP_ENV_VALUE" == "dev" ]]; then
+            cli_env+=(PLATFORM_SSL_VERIFY=false)
+        fi
+        log "platform2 info:"
+        env "${cli_env[@]}" platform2 info || warn "platform2 info завершился с ошибкой"
+        log "platform2 status:"
+        env "${cli_env[@]}" platform2 status || warn "platform2 status завершился с ошибкой"
+    else
+        warn "platform2 не найден в PATH — проверьте установку CLI"
+    fi
 }
 
 show_checklist() {
     log "Update completed. Remember to check:"
     echo "
-- ${YELLOW}[ ]${NC} Confirm all services are running properly
-- ${YELLOW}[ ]${NC} Verify key functionalities
-- ${YELLOW}[ ]${NC} Monitor logs for any unusual activity
+- ${YELLOW}[ ]${NC} platform2 status / platform2 info — состояние платформы
+- ${YELLOW}[ ]${NC} UI: https://${PLATFORM_DOMAIN}/admin
+- ${YELLOW}[ ]${NC} Проверить ключевые сервисы и логи при необходимости
 "
 }
 
@@ -154,6 +245,7 @@ main() {
 
     create_backups
     pull_latest_code
+    update_cli
     ensure_cli_master_url
     restart_core
     verify_update
@@ -161,8 +253,27 @@ main() {
     log "Platform update process completed!"
 }
 
-usage() { echo "Usage: $0"; exit 0; }
-case "${1:-}" in
-    -h|--help) usage ;;
-    *) main ;;
-esac
+usage() { echo "Usage: $0 [--branch NAME]"; exit 0; }
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --branch)
+            if [[ $# -lt 2 || -z "${2:-}" || "$2" == -* ]]; then
+                error "Опция --branch требует имя ветки"
+                exit 2
+            fi
+            BRANCH="$2"
+            shift 2
+            ;;
+        --branch=*)
+            BRANCH="${1#*=}"
+            if [[ -z "$BRANCH" ]]; then
+                error "Опция --branch требует имя ветки"
+                exit 2
+            fi
+            shift
+            ;;
+        -h|--help) usage ;;
+        *) error "Unknown argument: $1"; exit 2 ;;
+    esac
+done
+main
